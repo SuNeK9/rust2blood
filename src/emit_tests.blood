@@ -3775,3 +3775,42 @@ test "emit and e2e blood check wave 60 drop cstr never turbofish nested opt macr
         check_emitted_pkg("wave60_drop_cstr_never_opt_macro", src)?
     }
 }
+
+test "emit and e2e blood check wave 61 same file inline mod dup tests and assoc output" {
+    let src = """
+    pub fn is_cyclic(x: i32) -> bool { x > 0 }
+
+    mod mod_a {
+        #[test]
+        fn size() {
+            let a: i32 = 1;
+            assert_eq!(a, a);
+        }
+    }
+
+    mod mod_b {
+        #[test]
+        fn size() {
+            let b: i32 = 2;
+            assert_eq!(b, b);
+        }
+    }
+
+    pub trait Vis {
+        type Result;
+    }
+
+    pub fn run_vis<V: Vis>(_v: V) -> V::Result {
+        V::Result::output()
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions { emit_tests: true })
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("test \"size\"")
+    assert out.code.contains("test \"size__2\"")
+    assert out.code.contains("assert(false)")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave61_inline_mod_dup_tests_assoc", src)?
+    }
+}

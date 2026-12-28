@@ -1585,3 +1585,43 @@ test "e2e wave 60 colliding test names across files and mod alias local shadow g
         assert m1_b.contains("pub fn id(ty: i32) -> i32 {\n    ty\n}")
     }
 }
+
+test "e2e wave 61 test collides with top fn dep submod bare var and mod alias variant pat" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave61_ws_test"
+        let in_dir = "${base}/in"
+        let out_j1 = "${base}/out_j1"
+        let out_j4 = "${base}/out_j4"
+        let a_src = "${in_dir}/crate_a/src"
+        let b_src = "${in_dir}/crate_b/src"
+        std.sys.Fs.make_dir_all(a_src) catch { _ => {} }
+        std.sys.Fs.make_dir_all(b_src) catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[workspace]\nmembers = [\"crate_a\", \"crate_b\"]\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_a/Cargo.toml", "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\n") catch { _ => {} }
+        std.sys.write_text("${a_src}/lib.rs", "pub enum Kind { Opaque { id: i32 }, Plain }\npub use Kind::*;\npub mod ty { pub fn tag() -> i32 { 1 } }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_b/Cargo.toml", "[package]\nname = \"crate_b\"\nversion = \"0.1.0\"\n[dependencies]\ncrate_a = { path = \"../crate_a\" }\n") catch { _ => {} }
+        std.sys.write_text("${b_src}/m1.rs", "pub fn is_cyclic(x: i32) -> bool { x > 0 }\n") catch { _ => {} }
+        std.sys.write_text("${b_src}/m2.rs", "#[test]\nfn is_cyclic() { assert!(super::m1::is_cyclic(1)); }\n") catch { _ => {} }
+        std.sys.write_text("${b_src}/lib.rs", "pub mod m1;\npub mod m2;\nuse crate_a as mod_a;\npub fn match_it(k: crate_a::Kind) -> i32 {\n    match k { mod_a::Opaque { id } => id, _ => 0 }\n}\n") catch { _ => {} }
+
+        let rep1 = run_workspace(in_dir, out_j1, WorkspaceOptions {
+            namespace_name: "ws_root",
+            check: true,
+            emit_tests: true,
+            jobs: 1,
+        }) catch { _ => { assert false; return } }
+        let rep4 = run_workspace(in_dir, out_j4, WorkspaceOptions {
+            namespace_name: "ws_root",
+            check: true,
+            emit_tests: true,
+            jobs: 4,
+        }) catch { _ => { assert false; return } }
+        assert rep1.check_ok
+        assert rep4.check_ok
+        let m2_out = std.sys.Fs.read_text("${out_j4}/crate_b/src/m2.blood") catch { _ => "" }
+        let lib_a = std.sys.Fs.read_text("${out_j1}/crate_b/src/lib.blood") catch { _ => "" }
+        let lib_b = std.sys.Fs.read_text("${out_j4}/crate_b/src/lib.blood") catch { _ => "" }
+        assert m2_out.contains("test \"m2__is_cyclic\"")
+        assert lib_a == lib_b
+    }
+}

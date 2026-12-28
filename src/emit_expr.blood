@@ -419,9 +419,37 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
                         }
                     } else if fparts.len() == 2 && ctx.dep_crates.contains(fparts[0]) && ctx.reexport_map.get_view(flat_p) is .Some(re_flat) {
                         ctx.out.push_str(strip_generic_args(re_flat.to_owned()))
-                    } else if fparts.len() == 2 && (ctx.dep_mod_aliases.contains_str(parts[0]) || ctx.local_mod_set.contains(parts[0])) && ctx.wildcard_enum_variants.contains_str(fparts[1]) && !sema.structs.contains_str(flat_p) {
-                        ctx.out.push_byte('.')
-                        ctx.out.push_str(fparts[1])
+                    } else if fparts.len() == 2 && (ctx.dep_mod_aliases.contains_str(parts[0]) || ctx.local_mod_set.contains(parts[0])) && !sema.structs.contains_str(flat_p) {
+                        let resolved_v = false
+                        if ctx.wildcard_enum_variants.contains_str(fparts[1]) {
+                            ctx.out.push_byte('.')
+                            ctx.out.push_str(fparts[1])
+                            resolved_v = true
+                        } else if ctx.dep_mod_aliases.get_view(parts[0]) is .Some(dcrate) {
+                            let dkey = "${dcrate}.${fparts[1]}"
+                            if ctx.reexport_map.get_view(dkey) is .Some(re_v) {
+                                ctx.out.push_str(strip_generic_args(re_v.to_owned()))
+                                resolved_v = true
+                            } else {
+                                let dpfx = "${dcrate}."
+                                for (ek, evs) in ctx.enum_variants_map.entries() {
+                                    if ek.starts_with(dpfx) {
+                                        for vi in 0..evs.len() {
+                                            if evs[vi] == fparts[1] {
+                                                ctx.out.push_byte('.')
+                                                ctx.out.push_str(fparts[1])
+                                                resolved_v = true
+                                                break
+                                            }
+                                        }
+                                        if resolved_v { break }
+                                    }
+                                }
+                            }
+                        }
+                        if !resolved_v {
+                            ctx.out.push_str(flat_p)
+                        }
                     } else {
                         ctx.out.push_str(flat_p)
                     }
@@ -1500,7 +1528,30 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
         } else if ctx.wildcard_enum_variants.get_view(raw) is .Some(qname) {
             ctx.out.push_str(qname)
         } else if !ctx.locals.contains_str(raw) && !ctx.local_mod_set.contains(raw) && ctx.dep_imports.get_view(raw) is .Some(qname) {
-            ctx.out.push_str(qname)
+            let is_dep_submod = false
+            if qname.contains(".") {
+                let qdot = qname.find(".") catch { NotFound => qname.len() }
+                if qdot > 0 && qdot + 1 < qname.len() {
+                    let qdep_v: view str = qname[0..qdot]
+                    let qsym_v: view str = qname[(qdot + 1)..qname.len()]
+                    let qsym = qsym_v.to_owned()
+                    if !qsym.contains(".") {
+                        if ctx.dep_pub_mod_lists.get_view(qdep_v.to_owned()) is .Some(pmods) {
+                            for pmi in 0..pmods.len() {
+                                if pmods[pmi] == qsym {
+                                    is_dep_submod = true
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if is_dep_submod {
+                ctx.out.push_str(escape_blood_ident(raw))
+            } else {
+                ctx.out.push_str(qname)
+            }
         } else {
             ctx.out.push_str(escape_blood_ident(raw))
         }
@@ -1854,12 +1905,14 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
     if try_emit_std_wrapper_call(mut ctx, ast, sema, raw_callee, args) {
         return
     }
-    // Lower `<TypeParam>::<Assoc>::output()` (0 args) to `panic("unimplemented")` (`Never` coerces to any return type).
-    if args.len == 0 && raw_callee.contains("::") {
+    // Lower `<TypeParam>::<Assoc>::output()` / `<TypeParam>::<Assoc>::<method>(...)` (opaque assoc call) to `assert(false)`.
+    if raw_callee.contains("::") {
         let cparts = raw_callee.split("::")
-        if cparts.len() == 3 && cparts[2] == "output" {
+        if cparts.len() == 3 {
             let assoc_k = "${cparts[0]}::${cparts[1]}"
-            if ctx.fn_param_assoc_substs.contains_str(assoc_k) || cparts[1] == "Result" {
+            if (args.len == 0 && cparts[2] == "output" && (ctx.fn_param_assoc_substs.contains_str(assoc_k) || cparts[1] == "Result"))
+                || (ctx.fn_param_assoc_substs.contains_str(assoc_k) && cparts[2] == "output")
+            {
                 ctx.out.push_str("assert(false)")
                 return
             }

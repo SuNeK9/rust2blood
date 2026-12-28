@@ -109,6 +109,7 @@ pub struct EmitCtx {
     pub impl_extra_generics: Vec<str>
     pub pre_expanded_macros: Map<str, str>
     pub colliding_tests: Set<str>
+    pub emitted_test_names: Map<str, u64>
     pub local_mod_set: Set<str>
     pub base_local_mod_set: Set<str>
     pub dirty_local_mods: bool
@@ -456,6 +457,7 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         impl_extra_generics: []
         pre_expanded_macros: pre_mac_map
         colliding_tests: col_tests
+        emitted_test_names: Map.new<str, u64>()
         local_mod_set: lm_set
         base_local_mod_set: base_lm
         dirty_local_mods: false
@@ -529,6 +531,7 @@ pub fn EmitCtx.reset_for_file(mut ctx: EmitCtx) {
     ctx.fn_param_assoc_substs.clear()
     ctx.fn_param_bounds.clear()
     ctx.impl_extra_generics.clear()
+    ctx.emitted_test_names.clear()
     if ctx.dirty_local_mods {
         let s = Set.new<str>()
         for lm in ctx.base_local_mod_set.items() { let _ = s.insert(lm.clone()) }
@@ -3525,12 +3528,21 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     ctx.push_doc(ast, fn_d.doc)
     ctx.write_indent()
     if fn_d.derives.is_test {
-        ctx.out.push_str("test \"")
-        if ctx.colliding_tests.contains(raw_name) && !ctx.opts.unit_name.is_empty() {
-            ctx.out.push_str(ctx.opts.unit_name)
-            ctx.out.push_str("__")
+        let base_tname = if ctx.colliding_tests.contains(raw_name) && !ctx.opts.unit_name.is_empty() {
+            "${ctx.opts.unit_name}__${raw_name}"
+        } else {
+            raw_name.clone()
         }
-        ctx.out.push_str(raw_name)
+        let final_tname = if ctx.emitted_test_names.get_view(base_tname) is .Some(prev_c) {
+            let next_c = prev_c + 1
+            ctx.emitted_test_names.insert(base_tname.clone(), next_c)
+            "${base_tname}__${next_c}"
+        } else {
+            ctx.emitted_test_names.insert(base_tname.clone(), 1)
+            base_tname
+        }
+        ctx.out.push_str("test \"")
+        ctx.out.push_str(final_tname)
         ctx.out.push_str("\" {\n")
         ctx.out.push_str(rendered_body)
         ctx.out.push_str("}\n\n")
