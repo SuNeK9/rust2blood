@@ -10,6 +10,7 @@ pub struct VerifyOptions {
     pub edges: bool = false
     pub bench: bool = false
     pub edition: str = "2024"
+    pub compiler: str = "rustc"
 }
 
 pub struct VerifyResult {
@@ -394,7 +395,7 @@ pub fn run_verify(
     let verify_rs_path = std.path.join(pkg_dir, "verify.rs")
     let verify_bin = std.path.join(pkg_dir, "verify_bin")
     std.sys.write_text(verify_rs_path, verify_code)?
-    let rustc_cmd = std.sys.command("rustc")
+    let rustc_cmd = std.sys.command(opts.compiler.clone())
     rustc_cmd.args = ["--edition", opts.edition.clone(), "-C", "overflow-checks=yes", "verify.rs", "-L", ".", "-o", verify_bin.clone()]
     rustc_cmd.cwd = pkg_dir.clone()
     let _c = std.sys.Process.run(rustc_cmd)?
@@ -408,7 +409,7 @@ pub fn run_verify(
         let timing_rs_path = std.path.join(pkg_dir, "timing.rs")
         let timing_bin = std.path.join(pkg_dir, "timing_bin")
         std.sys.write_text(timing_rs_path, timing_code)?
-        let rustc_t = std.sys.command("rustc")
+        let rustc_t = std.sys.command(opts.compiler.clone())
         rustc_t.args = ["--edition", opts.edition.clone(), "-O", "-C", "overflow-checks=yes", "timing.rs", "-L", ".", "-o", timing_bin.clone()]
         rustc_t.cwd = pkg_dir.clone()
         let _tc = std.sys.Process.run(rustc_t)?

@@ -625,7 +625,9 @@ priv fn emit_float_lit(mut ctx: EmitCtx, raw: str) {
 priv fn emit_str_lit(mut ctx: EmitCtx, raw: str, is_raw: bool) {
     if is_raw {
         let start: u64 = 0
-        if raw.starts_with("r") {
+        if raw.starts_with("cr") {
+            start = 2
+        } else if raw.starts_with("r") {
             start = 1
         }
         let hashes: u64 = 0
@@ -1147,6 +1149,92 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
             emit_expr(mut ctx, ast, sema, receiver)
             ctx.out.push_str(" ?? ")
             emit_arg_list(mut ctx, ast, sema, args, "")
+            return
+        }
+        "is_some_and" => {
+            if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                let aid = ast.id_pool[args.start.to_u64()]
+                let (p, b) = unpack_closure1(ast, aid)
+                let bind = if p.is_empty() { "_" } else { escape_blood_ident(p) }
+                ctx.out.push_str("(if ")
+                emit_expr(mut ctx, ast, sema, receiver)
+                ctx.out.push_str(" is .Some(")
+                ctx.out.push_str(bind)
+                ctx.out.push_str(") { ")
+                if b != NO_ID {
+                    emit_expr(mut ctx, ast, sema, b)
+                } else {
+                    emit_expr(mut ctx, ast, sema, aid)
+                }
+                ctx.out.push_str(" } else { false })")
+                return
+            }
+        }
+        "is_none_or" => {
+            if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                let aid = ast.id_pool[args.start.to_u64()]
+                let (p, b) = unpack_closure1(ast, aid)
+                let bind = if p.is_empty() { "_" } else { escape_blood_ident(p) }
+                ctx.out.push_str("(if ")
+                emit_expr(mut ctx, ast, sema, receiver)
+                ctx.out.push_str(" is .Some(")
+                ctx.out.push_str(bind)
+                ctx.out.push_str(") { ")
+                if b != NO_ID {
+                    emit_expr(mut ctx, ast, sema, b)
+                } else {
+                    emit_expr(mut ctx, ast, sema, aid)
+                }
+                ctx.out.push_str(" } else { true })")
+                return
+            }
+        }
+        "div_ceil" => {
+            if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                let b_arg = ast.id_pool[args.start.to_u64()]
+                ctx.out.push_str("((")
+                emit_expr(mut ctx, ast, sema, receiver)
+                ctx.out.push_str(" + ")
+                emit_expr(mut ctx, ast, sema, b_arg)
+                ctx.out.push_str(" - 1) / ")
+                emit_expr(mut ctx, ast, sema, b_arg)
+                ctx.out.push_byte(')')
+                return
+            }
+        }
+        "midpoint" => {
+            if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                let b_arg = ast.id_pool[args.start.to_u64()]
+                ctx.out.push_str("((")
+                emit_expr(mut ctx, ast, sema, receiver)
+                ctx.out.push_str(" & ")
+                emit_expr(mut ctx, ast, sema, b_arg)
+                ctx.out.push_str(") + ((")
+                emit_expr(mut ctx, ast, sema, receiver)
+                ctx.out.push_str(" ^ ")
+                emit_expr(mut ctx, ast, sema, b_arg)
+                ctx.out.push_str(") >> 1))")
+                return
+            }
+        }
+        "cast_signed" => {
+            let rty = infer_expr_type(ast, sema, ctx.locals, receiver)
+            let mod_ty = if rty == "u32" || rty == "u64" { rty } else { "u64" }
+            ctx.out.push_str("std.")
+            ctx.out.push_str(mod_ty)
+            ctx.out.push_str(".cast_signed(")
+            emit_expr(mut ctx, ast, sema, receiver)
+            ctx.out.push_byte(')')
+            return
+        }
+        "cast_unsigned" => {
+            let rty = infer_expr_type(ast, sema, ctx.locals, receiver)
+            let mod_ty = if rty == "i32" || rty == "i64" { rty } else { "i64" }
+            ctx.out.push_str("std.")
+            ctx.out.push_str(mod_ty)
+            ctx.out.push_str(".cast_unsigned(")
+            emit_expr(mut ctx, ast, sema, receiver)
+            ctx.out.push_byte(')')
             return
         }
         "unwrap" | "expect" => {

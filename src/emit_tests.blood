@@ -918,3 +918,47 @@ test "e2e blood check issue 21 underscore type placeholder" {
         check_emitted_pkg("issue21_infer_type", src)?
     }
 }
+
+test "e2e blood check rust 1.101 edition 2024 features" {
+    let src = """
+    pub fn take_n<const N: usize>(x: usize) -> usize { x + N }
+    pub fn use_n(x: usize) -> usize { take_n::<4>(x) }
+
+    pub fn both(a: Option<i32>, b: Option<i32>) -> i32 {
+        if let Some(x) = a && let Some(y) = b { x + y } else { 0 }
+    }
+
+    pub fn const_blk() -> u32 { const { 1 + 2 } }
+
+    pub fn collect_infer(xs: &[i32]) -> Vec<i32> {
+        let out: Vec<_> = xs.iter().map(|&x| x + 1).collect();
+        out
+    }
+
+    pub fn raw_cstr() -> &'static str { cr#"hello"# }
+
+    #[unsafe(no_mangle)]
+    pub fn opt_preds(o: Option<i32>) -> bool {
+        o.is_some_and(|x| x > 0) && o.is_none_or(|x| x < 10)
+    }
+
+    pub fn num_helpers(a: u64, b: u64) -> i64 {
+        let c = a.div_ceil(b);
+        let m = a.midpoint(b);
+        (c + m).cast_signed()
+    }
+
+    pub fn unsigned_cast(x: i32) -> u32 {
+        x.cast_unsigned()
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("\"hello\"")
+    assert out.code.contains("is .Some(")
+    assert out.code.contains("std.u64.cast_signed(")
+    assert out.code.contains("std.i32.cast_unsigned(")
+    provide { std.sys.Host } {
+        check_emitted_pkg("rust_1_101_ed2024", src)?
+    }
+}

@@ -23,6 +23,7 @@ pub struct CliArgs {
     pub count: u64 = 32
     pub seed: u64 = 42
     pub iters: u64 = 50
+    pub compiler: str = "rustc"
     pub show_help: bool = false
     pub show_version: bool = false
     pub error: str = ""
@@ -59,6 +60,7 @@ pub fn cli_help_text() -> str {
     out.push_str("  --no-tests        Omit translated #[test] functions\n")
     out.push_str("  --no-docs         Omit doc comments\n")
     out.push_str("  --iters N         Iterations for bench command (default: 50)\n")
+    out.push_str("  --compiler PATH   Rust compiler for --verify (default: rustc)\n")
     out.to_str() catch { std.Malformed { .. } => "" }
 }
 
@@ -112,6 +114,13 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs {
             }
             i += 1
             parsed.namespace_name = args[i].clone()
+        } else if a == "--compiler" {
+            if i + 1 >= args.len() {
+                parsed.error = "missing value for --compiler"
+                return parsed
+            }
+            i += 1
+            parsed.compiler = args[i].clone()
         } else if a == "--count" {
             if i + 1 >= args.len() {
                 parsed.error = "missing value for --count"
@@ -291,6 +300,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host } {
                     edges: cfg.edges,
                     bench: cfg.do_bench,
                     edition: "2024",
+                    compiler: cfg.compiler.clone(),
                 }
                 let vres = run_verify(
                     cfg.out_dir,
