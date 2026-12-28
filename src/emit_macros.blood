@@ -40,6 +40,10 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
             ctx.out.push_str(".None")
             return
         }
+        "thread_local" => {
+            ctx.out.push_str("{}")
+            return
+        }
         "vec" | "smallvec" | "thin_vec" => {
             emit_vec_macro(mut ctx, ast, sema, body_start, body_end, args)
             return

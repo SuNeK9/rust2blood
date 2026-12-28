@@ -98,6 +98,7 @@ pub struct EmitCtx {
     pub mod_reexport_map: Map<str, str>
     pub local_def_set: Set<str>
     pub struct_impl_assocs: Map<str, Map<str, str>>
+    pub trait_default_assocs: Map<str, str>
     pub fn_param_assoc_substs: Map<str, str>
     pub is_foreign_impl: bool
     pub base_dep_mod_aliases: Map<str, str>
@@ -418,6 +419,7 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         mod_reexport_map: mod_rx_map
         local_def_set
         struct_impl_assocs: Map.new<str, Map<str, str>>()
+        trait_default_assocs: Map.new<str, str>()
         fn_param_assoc_substs: Map.new<str, str>()
         is_foreign_impl: false
         base_dep_mod_aliases: base_dma
@@ -485,6 +487,7 @@ pub fn EmitCtx.reset_for_file(mut ctx: EmitCtx) {
     ctx.return_as_break = false
     ctx.macro_expand_depth = 0
     ctx.struct_impl_assocs.clear()
+    ctx.trait_default_assocs.clear()
     ctx.fn_param_assoc_substs.clear()
     ctx.is_foreign_impl = false
     if ctx.dirty_dep_mod_aliases {
@@ -832,7 +835,7 @@ priv fn EmitCtx.emit_type_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty
             }
         }
         .Path { path, args } => {
-            let raw_path = span_str(ast.src, path)
+            let raw_path = strip_rel_mod_prefix(span_str(ast.src, path))
             if args.len == 0 && !ctx.fn_param_assoc_substs.is_empty() {
                 if ctx.fn_param_assoc_substs.get_view(raw_path) is .Some(mapped_assoc) {
                     ctx.out.push_str(mapped_assoc)
@@ -1102,6 +1105,16 @@ priv fn subst_impl_assoc_types(ctx: EmitCtx, raw: str) -> str {
         }
     }
     out.to_str() catch { std.Malformed => raw.clone() }
+}
+
+pub fn strip_rel_mod_prefix(raw: str) -> str {
+    let s = raw.clone()
+    while s.starts_with("self::") || s.starts_with("super::") {
+        let cut: u64 = if s.starts_with("self::") { 6 } else { 7 }
+        let v: view str = s[cut..s.len()]
+        s = v.to_owned()
+    }
+    s
 }
 
 pub fn strip_self_prefix(path: str) -> str {
@@ -2612,6 +2625,16 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
     }
     ctx.is_foreign_impl = is_foreign
     let next_assoc = Map.new<str, str>()
+    // Seed defaulted trait associated types (RFC 2532) before sibling/current impl overrides.
+    if !trait_raw.is_empty() {
+        let t_prefix = "${strip_generic_args(trait_raw)}."
+        for (dk, dv) in ctx.trait_default_assocs.entries() {
+            if dk.starts_with(t_prefix) && dk.len() > t_prefix.len() {
+                let anm_v: view str = dk[t_prefix.len()..dk.len()]
+                next_assoc.insert(anm_v.to_owned(), dv.clone())
+            }
+        }
+    }
     // Seed from sibling `impl` blocks for the same target type (e.g. `impl IndexMut` inheriting `Index::Output`).
     if ctx.struct_impl_assocs.get_view(base_for_check) is .Some(sib_map) {
         for (sk, sv) in sib_map.entries() {
@@ -3642,6 +3665,10 @@ priv fn emit_item(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, item_id: u32, mu
                 emit_bitflags_items(mut ctx, full_raw)
                 return
             }
+            if full_raw.contains("thread_local!") {
+                emit_thread_local_items(mut ctx, full_raw, mut reports, mut uses_stdio, mut uses_env)
+                return
+            }
             if is_extern_block_text(full_raw) {
                 emit_extern_block_stubs(mut ctx, full_raw)
                 return
@@ -3760,6 +3787,36 @@ priv fn collect_ctx_items(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, item_id:
                                 if fid.to_u64() < ast.fns.len() {
                                     let fname = span_str(ast.src, ast.fns[fid.to_u64()].name)
                                     let _ = ctx.builtin_impl_members.insert("${m_owner}_${strip_r_hash_ident(escape_reserved_method(fname))}")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .Trait(tid) => {
+            if tid.to_u64() < ast.traits.len() {
+                let tr = ast.traits[tid.to_u64()]
+                let tname = escape_blood_ident(span_str(ast.src, tr.name))
+                for i in 0..tr.items.len {
+                    let idx = (tr.items.start + i).to_u64()
+                    if idx >= ast.id_pool.len() {
+                        continue
+                    }
+                    let sub_id = ast.id_pool[idx]
+                    if sub_id.to_u64() < ast.items.len() && ast.items[sub_id.to_u64()].kind is .TypeAlias(ta_id) {
+                        if ta_id.to_u64() < ast.type_aliases.len() {
+                            let ta = ast.type_aliases[ta_id.to_u64()]
+                            if ta.ty != NO_ID {
+                                let anm = escape_blood_ident(span_str(ast.src, ta.name))
+                                let abuf = std.bytes.Bytes.with_capacity(64)
+                                let saved_out = std.mem.replace(mut ctx.out, abuf)
+                                ctx.emit_type(ast, sema, ta.ty)
+                                let rendered = ctx.out.to_str() catch { std.Malformed => "" }
+                                ctx.out = saved_out
+                                let arhs = strip_lifetimes_in_bound(rendered)
+                                if !anm.is_empty() && !arhs.is_empty() && arhs != anm {
+                                    ctx.trait_default_assocs.insert("${tname}.${anm}", arhs)
                                 }
                             }
                         }
@@ -4342,22 +4399,28 @@ pub fn qualify_dep_ident(ctx: EmitCtx, raw: str) -> str {
 }
 
 pub fn collapse_dep_crate_path(ctx: EmitCtx, dot_path: str) -> str {
-    let parts = dot_path.split(".")
+    let cur = dot_path.clone()
+    while cur.starts_with("self.") || cur.starts_with("super.") {
+        let cut: u64 = if cur.starts_with("self.") { 5 } else { 6 }
+        let v: view str = cur[cut..cur.len()]
+        cur = v.to_owned()
+    }
+    let parts = cur.split(".")
     if parts.len() == 0 {
-        return dot_path.clone()
+        return cur
     }
     let root = parts[0].replace("-", "_")
     // Resolve module alias (e.g. `use dep::token;` -> `token.Type` => `dep.Type`).
     if parts.len() >= 2 && ctx.dep_mod_aliases.get_view(root) is .Some(aliased_crate) {
-        let rest_v: view str = dot_path[(parts[0].len() + 1)..dot_path.len()]
+        let rest_v: view str = cur[(parts[0].len() + 1)..cur.len()]
         return collapse_dep_crate_path(ctx, "${aliased_crate}.${rest_v}")
     }
     // Same-crate prefix or `crate.` prefix: strip root and intermediate lowercase submodule segments.
     if root == ctx.opts.namespace_name || root == "crate" {
         if parts.len() == 1 {
-            return dot_path.clone()
+            return cur
         }
-        let out = std.bytes.Bytes.with_capacity(dot_path.len())
+        let out = std.bytes.Bytes.with_capacity(cur.len())
         let skip_lower = true
         let wrote: u64 = 0
         let first_kept = ""
@@ -4682,6 +4745,152 @@ pub fn extract_newtype_index_names(raw: str) -> Vec<str> {
         i += 1
     }
     names
+}
+
+pub fn extract_thread_local_names(raw: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let seen = Set.new<str>()
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        if i + 6 < n && raw.byte(i) == 's' && raw.byte(i + 1) == 't' && raw.byte(i + 2) == 'a'
+            && raw.byte(i + 3) == 't' && raw.byte(i + 4) == 'i' && raw.byte(i + 5) == 'c'
+            && !is_ident_byte(raw.byte(i + 6))
+        {
+            let prev_ok = i == 0 || !is_ident_byte(raw.byte(i - 1))
+            if prev_ok {
+                let j = i + 6
+                while j < n && (raw.byte(j) == ' ' || raw.byte(j) == '\t' || raw.byte(j) == '\n' || raw.byte(j) == '\r') {
+                    j += 1
+                }
+                let start = j
+                while j < n && is_ident_byte(raw.byte(j)) {
+                    j += 1
+                }
+                if j > start {
+                    let nm_v: view str = raw[start..j]
+                    let nm = nm_v.to_owned()
+                    if !seen.contains(nm) {
+                        seen.insert(nm.clone())
+                        names.push(nm)
+                    }
+                    i = j
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    names
+}
+
+priv fn emit_thread_local_items(mut ctx: EmitCtx, raw: str, mut reports: Vec<FnReport>, mut uses_stdio: bool, mut uses_env: bool) {
+    let lbrace = raw.find("{") catch { NotFound => raw.len() }
+    if lbrace + 1 >= raw.len() {
+        return
+    }
+    let body_end = raw.len()
+    while body_end > lbrace + 1 && raw.byte(body_end - 1) != '}' {
+        body_end -= 1
+    }
+    if body_end <= lbrace + 1 {
+        return
+    }
+    let body_v: view str = raw[(lbrace + 1)..(body_end - 1)]
+    let body = body_v.to_owned()
+    // Rewrite `static NAME: Ty = [const] { init };` as `pub const NAME: Ty = init;` for real Rust parsing.
+    let buf = std.bytes.Bytes.with_capacity(body.len() + 32)
+    let n = body.len()
+    let i: u64 = 0
+    while i < n {
+        if i + 6 < n && body.byte(i) == 's' && body.byte(i + 1) == 't' && body.byte(i + 2) == 'a'
+            && body.byte(i + 3) == 't' && body.byte(i + 4) == 'i' && body.byte(i + 5) == 'c'
+            && !is_ident_byte(body.byte(i + 6))
+        {
+            let prev_ok = i == 0 || !is_ident_byte(body.byte(i - 1))
+            if prev_ok {
+                let j = i + 6
+                while j < n && (body.byte(j) == ' ' || body.byte(j) == '\t' || body.byte(j) == '\n' || body.byte(j) == '\r') {
+                    j += 1
+                }
+                let nm_start = j
+                while j < n && is_ident_byte(body.byte(j)) {
+                    j += 1
+                }
+                let nm_end = j
+                while j < n && (body.byte(j) == ' ' || body.byte(j) == '\t' || body.byte(j) == '\n' || body.byte(j) == '\r') {
+                    j += 1
+                }
+                if nm_end > nm_start && j < n && body.byte(j) == ':' {
+                    let ty_start = j + 1
+                    let depth: u32 = 0
+                    while j < n && !(depth == 0 && body.byte(j) == '=') {
+                        let ch = body.byte(j)
+                        if ch == '<' || ch == '(' || ch == '[' { depth += 1 }
+                        else if (ch == '>' || ch == ')' || ch == ']') && depth > 0 { depth -= 1 }
+                        j += 1
+                    }
+                    if j < n && body.byte(j) == '=' {
+                        let ty_v: view str = body[ty_start..j]
+                        let eq_end = j + 1
+                        while eq_end < n && (body.byte(eq_end) == ' ' || body.byte(eq_end) == '\t' || body.byte(eq_end) == '\n' || body.byte(eq_end) == '\r') {
+                            eq_end += 1
+                        }
+                        let init_start = eq_end
+                        let bdepth: u32 = 0
+                        let p = eq_end
+                        let in_s = false
+                        while p < n && !(bdepth == 0 && !in_s && body.byte(p) == ';') {
+                            let ch = body.byte(p)
+                            if in_s {
+                                if ch == '\\' && p + 1 < n { p += 2; continue }
+                                if ch == '"' { in_s = false }
+                            } else if ch == '"' {
+                                in_s = true
+                            } else if ch == '{' || ch == '(' || ch == '[' {
+                                bdepth += 1
+                            } else if (ch == '}' || ch == ')' || ch == ']') && bdepth > 0 {
+                                bdepth -= 1
+                            }
+                            p += 1
+                        }
+                        let init_v: view str = body[init_start..p]
+                        let init_s = init_v.to_owned().trim()
+                        if init_s.starts_with("const") {
+                            let rest_c: view str = init_s[5..init_s.len()]
+                            let rc = rest_c.to_owned().trim()
+                            if rc.starts_with("{") && rc.ends_with("}") && rc.len() >= 2 {
+                                let inner_c: view str = rc[1..(rc.len() - 1)]
+                                init_s = inner_c.to_owned().trim()
+                            }
+                        }
+                        let nm_v: view str = body[nm_start..nm_end]
+                        buf.push_str("pub const ")
+                        buf.push_str(nm_v)
+                        buf.push_str(": ")
+                        buf.push_str(ty_v)
+                        buf.push_str(" = ")
+                        buf.push_str(init_s)
+                        buf.push_str(";\n")
+                        i = p + 1
+                        continue
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    let synth = buf.to_str() catch { std.Malformed => "" }
+    if synth.trim().is_empty() {
+        return
+    }
+    let sub_ast = parse_rust(move synth)
+    if sub_ast.parse_errors.len() == 0 && sub_ast.root_items.len() > 0 {
+        let sub_sema = analyze_ast(sub_ast)
+        for si in 0..sub_ast.root_items.len() {
+            emit_item(mut ctx, sub_ast, sub_sema, sub_ast.root_items[si], mut reports, mut uses_stdio, mut uses_env)
+        }
+    }
 }
 
 pub fn extract_newtype_index_consts(raw: str) -> Vec<str> {

@@ -761,6 +761,15 @@ priv fn ws_collect_index_item(
                         defs.insert(nm)
                     }
                 }
+            } else if raw.contains("thread_local!") {
+                let tl_names = extract_thread_local_names(raw)
+                for ti in 0..tl_names.len() {
+                    let nm = escape_blood_ident(tl_names[ti])
+                    if !defs.contains(nm) {
+                        def_list.push(nm.clone())
+                        defs.insert(nm)
+                    }
+                }
             } else if is_extern_block_text(raw) {
                 let ext_names = extract_extern_block_names(raw)
                 for ei in 0..ext_names.len() {

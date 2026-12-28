@@ -378,7 +378,7 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
             ctx.out.push_byte(')')
         }
         .Struct { path, fields, has_rest } => {
-            let praw = span_str(ast.src, path)
+            let praw = strip_rel_mod_prefix(span_str(ast.src, path))
             let self_base = strip_generic_args(ctx.current_self_ty)
             let pclean = replace_self_ty(strip_generic_args(praw), self_base)
             let is_range_pat = pclean == "Range" || pclean == "core::ops::Range" || pclean == "std::ops::Range"
@@ -1223,6 +1223,10 @@ priv fn emit_collapsed_path_with_alias(mut ctx: EmitCtx, collapsed: str) {
 }
 
 priv fn emit_path(mut ctx: EmitCtx, raw: str) {
+    if raw.starts_with("self::") || raw.starts_with("super::") {
+        emit_path(mut ctx, strip_rel_mod_prefix(raw))
+        return
+    }
     if raw == "self" {
         ctx.out.push_str(ctx.self_ident)
         return
@@ -1776,6 +1780,17 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
     }
     if try_emit_std_wrapper_call(mut ctx, ast, sema, raw_callee, args) {
         return
+    }
+    // Lower `<TypeParam>::<Assoc>::output()` (0 args) to `panic("unimplemented")` (`Never` coerces to any return type).
+    if args.len == 0 && raw_callee.contains("::") {
+        let cparts = raw_callee.split("::")
+        if cparts.len() == 3 && cparts[2] == "output" {
+            let assoc_k = "${cparts[0]}::${cparts[1]}"
+            if ctx.fn_param_assoc_substs.contains_str(assoc_k) || cparts[1] == "Result" {
+                ctx.out.push_str("assert(false)")
+                return
+            }
+        }
     }
     match raw_callee {
         "Location::caller" | "panic::Location::caller" | "std::panic::Location::caller" | "core::panic::Location::caller" => {
@@ -2532,7 +2547,7 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
 }
 
 priv fn emit_struct_lit(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, path: Span, fields: IdRange, rest: u32) {
-    let praw = span_str(ast.src, path)
+    let praw = strip_rel_mod_prefix(span_str(ast.src, path))
     if praw == "Self" {
         if !ctx.current_self_ty.is_empty() {
             ctx.out.push_str(ctx.current_self_ty)

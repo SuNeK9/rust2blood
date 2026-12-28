@@ -3545,3 +3545,63 @@ test "emit and e2e blood check wave 55 rfc3086 ignore lifetime pat_param and sma
         check_emitted_pkg("wave55_rfc3086_ignore_lt_pat_vec", src)?
     }
 }
+
+test "emit and e2e blood check wave 56 self super strip trait assoc defaults thread local and output" {
+    let src = """
+    use std::cell::Cell;
+
+    pub struct Literal { pub x: i32 }
+    pub struct MyNode { pub v: i32 }
+
+    pub fn helper(n: i32) -> i32 { n + 1 }
+
+    pub fn use_rel_paths(l: self::Literal) -> i32 {
+        match l {
+            self::Literal { x } => super::helper(x),
+        }
+    }
+
+    pub trait MyVis<V> {
+        type Extra = ();
+        fn visit(&mut self, v: &mut V, e: Self::Extra);
+    }
+
+    impl<V> MyVis<V> for MyNode {
+        fn visit(&mut self, _v: &mut V, e: Self::Extra) {
+            let _ = e;
+        }
+    }
+
+    thread_local! {
+        pub static FLAG: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub fn local_tl() -> i32 {
+        thread_local! {
+            static LOCAL_F: Cell<i32> = Cell::new(1);
+        }
+        1
+    }
+
+    pub trait HasResult {
+        type Result;
+    }
+
+    pub fn walk<V: HasResult>(_v: V) -> V::Result {
+        V::Result::output()
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("Literal { x }")
+    assert !out.code.contains("self.Literal")
+    assert !out.code.contains("super.helper")
+    assert out.code.contains("helper(x)")
+    assert out.code.contains("e: ()")
+    assert out.code.contains("pub const FLAG: bool = false")
+    assert out.code.contains("assert(false)")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave56_rel_paths_defaults_tl_output", src)?
+    }
+}
