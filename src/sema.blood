@@ -49,7 +49,7 @@ priv fn push_unique_u32(mut xs: Vec<u32>, needle: u32) -> bool {
     true
 }
 
-/// Maps a Rust AST type node to its Blood v0.0.25 type name.
+/// Maps a Rust AST type node to its Blood v0.0.26 type name.
 pub fn map_rust_type(ast: Ast, sema: SemaResult, ty_id: u32) -> str {
     map_rust_type_depth(ast, sema, ty_id, 0)
 }

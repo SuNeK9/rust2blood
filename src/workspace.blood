@@ -3198,19 +3198,21 @@ pub fn run_workspace(
         Vec.drain_with(move emit_opts_list, { move o => e_opts_slots.push(.Some(move o)) })
         let ej_idx: u64 = 0
         Vec.drain_with(move parsed_by_idx, { move pm =>
+            let pm_mpkg = move pm.mpkg
+            let pm_files = move pm.files
             let opt_t = std.mem.replace(mut e_opts_slots[ej_idx], .None)
-            if opt_t is .Some(to) && !pm.files.is_empty() {
+            if opt_t is .Some(to) && !pm_files.is_empty() {
                 let mout = emit_mouts[ej_idx].clone()
                 let cur_slice: Vec<SliceEmitFile> = []
                 let cur_bytes: u64 = 0
                 let fi_cur: u64 = 0
-                Vec.drain_with(move pm.files, { move pf =>
+                Vec.drain_with(move pm_files, { move pf =>
                     let fbytes = pf.ast.src.len() + 256
                     if !cur_slice.is_empty() && cur_bytes + fbytes > target_slice_bytes {
                         let flushed = std.mem.replace(mut cur_slice, [])
                         slice_jobs.push(SliceEmitJob {
                             member_idx: ej_idx,
-                            mpkg: pm.mpkg.clone(),
+                            mpkg: pm_mpkg.clone(),
                             mout: mout.clone(),
                             files: move flushed,
                             t_opts: to.clone(),
@@ -3225,7 +3227,7 @@ pub fn run_workspace(
                 if !cur_slice.is_empty() {
                     slice_jobs.push(SliceEmitJob {
                         member_idx: ej_idx,
-                        mpkg: move pm.mpkg,
+                        mpkg: move pm_mpkg,
                         mout,
                         files: move cur_slice,
                         t_opts: move to,
@@ -3309,16 +3311,17 @@ pub fn run_workspace(
         Vec.drain_with(move emit_flat, { move rf =>
             ef_slots[rf.member_idx][rf.file_idx] = .Some(move rf)
         })
-        let eu_i: u64 = 0
-        Vec.drain_with(move ef_slots, { move fslots =>
-            let mpkg = member_pkgs[eu_i].clone()
-            let mout = std.path.join(out_dir, mpkg)
-            let out_src = std.path.join(mout, "src")
-            std.sys.Fs.make_dir_all(out_src)?
+        for i in 0..member_pkgs.len() {
+            let mout = std.path.join(out_dir, member_pkgs[i])
+            std.sys.Fs.make_dir_all(std.path.join(mout, "src"))?
+        }
+        for ei in 0..ef_slots.len() {
+            let fslots = std.mem.replace(mut ef_slots[ei], [])
             let seen_fns = Set.new<str>()
             let seen_types = Set.new<str>()
             let seen_consts = Set.new<str>()
-            Vec.drain_with(move fslots, { move opt_rf =>
+            for fi in 0..fslots.len() {
+                let opt_rf = std.mem.replace(mut fslots[fi], .None)
                 if opt_rf is .Some(rf) {
                     let deduped = dedup_workspace_code(rf.code, rf.unit, mut seen_fns, mut seen_types, mut seen_consts)
                     ws_write_text_fast(rf.blood_abs, move deduped)?
@@ -3327,7 +3330,11 @@ pub fn run_workspace(
                     total_blocked += rf.blocked_count
                     reports.push(move rf.report)
                 }
-            })
+            }
+        }
+        for wi in 0..member_pkgs.len() {
+            let mpkg = member_pkgs[wi].clone()
+            let mout = std.path.join(out_dir, mpkg)
             let dep_crates_for_pkg: Vec<str> = []
             if dep_graph.get_view(mpkg) is .Some(ds) {
                 for di in 0..ds.len() { dep_crates_for_pkg.push(ds[di].clone()) }
@@ -3350,8 +3357,7 @@ pub fn run_workspace(
                 }
             }
             ws_write_text_fast(std.path.join(mout, "package.blood"), ws_emit_package_blood(mpkg, dep_crates_for_pkg))?
-            eu_i += 1
-        })
+        }
         ws_write_text_fast(std.path.join(out_dir, "workspace.blood"), ws_emit_workspace_blood(member_pkgs))?
         let check_ok = true
         let check_output = ""

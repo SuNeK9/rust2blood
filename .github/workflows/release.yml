@@ -20,12 +20,12 @@ jobs:
         include:
           - target: linux-x86_64
             runner: ubuntu-24.04
-            blood_archive: blood-0.0.25-linux-x86_64.tar.gz
-            blood_sha: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+            blood_archive: blood-0.0.26-linux-x86_64.tar.gz
+            blood_sha: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
           - target: linux-arm64
             runner: ubuntu-24.04-arm
-            blood_archive: blood-0.0.25-linux-arm64.tar.gz
-            blood_sha: 68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249
+            blood_archive: blood-0.0.26-linux-arm64.tar.gz
+            blood_sha: 5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -36,12 +36,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang lld curl ca-certificates
 
-      - name: Install Blood 0.0.25 (SHA-256 verified)
+      - name: Install Blood 0.0.26 (SHA-256 verified)
         run: |
           set -eu
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
-          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.25/${{ matrix.blood_archive }}" -o "$tmp/blood.tar.gz"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.26/${{ matrix.blood_archive }}" -o "$tmp/blood.tar.gz"
           echo "${{ matrix.blood_sha }}  $tmp/blood.tar.gz" | sha256sum -c -
           install_dir="$HOME/.local/blood"
           rm -rf "$install_dir"
