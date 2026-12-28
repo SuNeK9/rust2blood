@@ -4670,7 +4670,7 @@ priv fn normalize_qualified_std_collections(raw: str) -> str {
 }
 
 priv fn expand_qualified_non_generic_aliases(ctx: EmitCtx, raw: str) -> str {
-    if ctx.non_generic_aliases.is_empty() || !raw.contains(".") {
+    if (ctx.non_generic_aliases.is_empty() && ctx.reexport_map.is_empty()) || !raw.contains(".") {
         return raw.clone()
     }
     let cur = raw.clone()
@@ -4700,6 +4700,14 @@ priv fn expand_qualified_non_generic_aliases(ctx: EmitCtx, raw: str) -> str {
                             let rhs = rhs_v.to_owned()
                             if !rhs.is_empty() && rhs.trim() != key && strip_generic_args(rhs).trim() != key {
                                 out.push_str(rhs)
+                                i = k
+                                changed = true
+                                continue
+                            }
+                        } else if ctx.reexport_map.get_view(key) is .Some(re_v) {
+                            let re_s = re_v.to_owned()
+                            if !re_s.is_empty() && re_s != key && re_s.split(".").len() == 2 {
+                                out.push_str(re_s)
                                 i = k
                                 changed = true
                                 continue
