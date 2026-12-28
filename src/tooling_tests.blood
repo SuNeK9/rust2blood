@@ -942,3 +942,35 @@ test "e2e wave 41 braced local def guard bare alias lit default param and mod gl
         assert ws_rep.check_ok
     }
 }
+
+test "e2e wave 42 pat alias foreign impl and enum self use" {
+    provide { std.sys.Host } {
+        let base = "/tmp/r2b_wave42_ws_test"
+        let in_dir = "${base}/in"
+        let out_dir = "${base}/out"
+        let a_src = "${in_dir}/crate_a/src"
+        let b_src = "${in_dir}/crate_b/src"
+        let c_src = "${in_dir}/crate_c/src"
+        std.sys.Fs.make_dir_all(a_src) catch { _ => {} }
+        std.sys.Fs.make_dir_all(b_src) catch { _ => {} }
+        std.sys.Fs.make_dir_all(c_src) catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[workspace]\nmembers = [\"crate_a\", \"crate_b\", \"crate_c\"]\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_a/Cargo.toml", "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\n") catch { _ => {} }
+        std.sys.write_text("${a_src}/lib.rs", "pub mod defs;\npub struct ForeignId { pub v: u32 }\npub struct Clause<T> { pub x: T }\n") catch { _ => {} }
+        std.sys.write_text("${a_src}/defs.rs", "pub enum MyNs { TypeNs, ValueNs }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_b/Cargo.toml", "[package]\nname = \"crate_b\"\nversion = \"0.1.0\"\n[dependencies]\ncrate_a = { path = \"../crate_a\" }\n") catch { _ => {} }
+        std.sys.write_text("${b_src}/lib.rs", "use crate_a as a;\npub type MyClause = a::Clause<u32>;\npub use crate_a::defs::MyNs::{self, *};\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_c/Cargo.toml", "[package]\nname = \"crate_c\"\nversion = \"0.1.0\"\n[dependencies]\ncrate_a = { path = \"../crate_a\" }\ncrate_b = { path = \"../crate_b\" }\n") catch { _ => {} }
+        std.sys.write_text("${c_src}/lib.rs", "use crate_a::ForeignId;\nuse crate_b::{MyClause, MyNs};\npub trait LocalPrint { fn print_id(&self) -> u32; }\nimpl LocalPrint for ForeignId { fn print_id(&self) -> u32 { self.v } }\npub fn take_ns(ns: MyNs) -> MyNs { ns }\npub fn match_alias(c: MyClause) -> u32 { match c { MyClause { x } => x } }\n") catch { _ => {} }
+
+        let ws_rep = run_workspace(in_dir, out_dir, WorkspaceOptions {
+            namespace_name: "ws_root",
+            check: true,
+        }) catch { _ => { assert false; return } }
+        let code_c = std.sys.Fs.read_text("${out_dir}/crate_c/src/lib.blood") catch { _ => "" }
+        assert code_c.contains("crate_a_ForeignId_print_id(val: crate_a.ForeignId)")
+        assert code_c.contains("ns: crate_a.MyNs")
+        assert code_c.contains("crate_a.Clause { x }")
+        assert ws_rep.check_ok
+    }
+}

@@ -792,9 +792,13 @@ priv fn ws_collect_pub_use_syms_prefixed(tree: str, prefix: str, owner_crate: st
     }
     if orig_part == "self" {
         let parent_seg = if !prefix.is_empty() { strip_self_prefix(prefix) } else { "" }
-        let mod_alias = if !alias_part.is_empty() && alias_part != "_" { alias_part.clone() } else { parent_seg }
-        if !mod_alias.is_empty() && mod_alias.byte(0) >= 'a' && mod_alias.byte(0) <= 'z' {
-            reexports.insert("${owner_crate}.${escape_blood_ident(mod_alias)}", "${target_crate}.${escape_blood_ident(mod_alias)}")
+        let mod_alias = if !alias_part.is_empty() && alias_part != "_" { alias_part.clone() } else { parent_seg.clone() }
+        if !mod_alias.is_empty() && !parent_seg.is_empty() {
+            if parent_seg.byte(0) >= 'A' && parent_seg.byte(0) <= 'Z' {
+                reexports.insert("${owner_crate}.${escape_blood_ident(mod_alias)}", "${target_crate}.${escape_blood_ident(parent_seg)}")
+            } else if mod_alias.byte(0) >= 'a' && mod_alias.byte(0) <= 'z' {
+                reexports.insert("${owner_crate}.${escape_blood_ident(mod_alias)}", "${target_crate}.${escape_blood_ident(mod_alias)}")
+            }
         }
         return
     }

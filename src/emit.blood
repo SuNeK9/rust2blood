@@ -97,6 +97,8 @@ pub struct EmitCtx {
     pub trait_assocs_map: Map<str, Vec<str>>
     pub mod_reexport_map: Map<str, str>
     pub local_def_set: Set<str>
+    pub struct_impl_assocs: Map<str, Map<str, str>>
+    pub is_foreign_impl: bool
     pub opts: TranspileOptions
 }
 
@@ -380,6 +382,8 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         trait_assocs_map: ta_map
         mod_reexport_map: mod_rx_map
         local_def_set
+        struct_impl_assocs: Map.new<str, Map<str, str>>()
+        is_foreign_impl: false
         opts: TranspileOptions {
             namespace_name: opts.namespace_name.clone()
             emit_tests: opts.emit_tests
@@ -522,7 +526,7 @@ pub fn EmitCtx.emit_type(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty_id: u3
     ctx.emit_type_inner(ast, sema, ty_id)
     let rendered = ctx.out.to_str() catch { std.Malformed => "()" }
     ctx.out = saved_out
-    ctx.out.push_str(unwrap_cow_in_type_str(strip_self_crate_prefix(ctx, rendered)))
+    ctx.out.push_str(unwrap_cow_in_type_str(strip_self_crate_prefix(ctx, expand_generic_type_aliases(ctx, rendered))))
 }
 
 priv fn EmitCtx.emit_type_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty_id: u32) {
@@ -2287,7 +2291,25 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
         ""
     }
     let saved_self = ctx.current_self_ty.clone()
+    let saved_foreign = ctx.is_foreign_impl
+    let is_foreign = false
+    let base_for_check = strip_generic_args(target_ty)
+    if !base_for_check.is_empty() && !sema.structs.contains_str(base_for_check) && !sema.enums.contains_str(base_for_check) && !ctx.local_def_set.contains(base_for_check) && !is_builtin_prelude_owner(base_for_check) {
+        if ctx.dep_imports.get_view(base_for_check) is .Some(qimp) {
+            if qimp.contains(".") && !qimp.starts_with("${ctx.opts.namespace_name}.") {
+                target_ty = qimp.to_owned()
+                is_foreign = true
+            }
+        }
+    }
+    ctx.is_foreign_impl = is_foreign
     let next_assoc = Map.new<str, str>()
+    // Seed from sibling `impl` blocks for the same target type (e.g. `impl IndexMut` inheriting `Index::Output`).
+    if ctx.struct_impl_assocs.get_view(base_for_check) is .Some(sib_map) {
+        for (sk, sv) in sib_map.entries() {
+            next_assoc.insert(sk.clone(), sv.clone())
+        }
+    }
     ctx.current_self_ty = target_ty.clone()
     for i in 0..imp.items.len {
         let idx = imp.items.start + i
@@ -2340,6 +2362,7 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
         }
     }
     ctx.current_self_ty = saved_self
+    ctx.is_foreign_impl = saved_foreign
     ctx.impl_assoc_types = saved_assoc
 }
 
@@ -2719,7 +2742,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     let method_name = if owner_ty.is_empty() { escape_blood_ident(raw_name) } else { escape_reserved_method(raw_name) }
     let blood_name = if owner_ty.is_empty() {
         method_name
-    } else if !is_simple_blood_ident(owner_base) || is_builtin_prelude_owner(owner_base) {
+    } else if ctx.is_foreign_impl || !is_simple_blood_ident(owner_base) || is_builtin_prelude_owner(owner_base) {
         let mangled = if is_simple_blood_ident(owner_base) { owner_base.clone() } else { mangle_owner_ident(owner_base) }
         "${mangled}_${strip_r_hash_ident(method_name)}"
     } else if trait_name == "Display" && raw_name == "fmt" {
@@ -3254,7 +3277,26 @@ priv fn collect_ctx_items(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, item_id:
                         let sub_id = ast.id_pool[idx]
                         if sub_id.to_u64() < ast.items.len() {
                             let sk = ast.items[sub_id.to_u64()].kind
-                            if sk is .Const(cid) {
+                            if sk is .TypeAlias(ta_id) {
+                                if ta_id.to_u64() < ast.type_aliases.len() {
+                                    let ta = ast.type_aliases[ta_id.to_u64()]
+                                    if ta.ty != NO_ID {
+                                        let anm = escape_blood_ident(span_str(ast.src, ta.name))
+                                        let arhs = replace_self_ty(strip_lifetimes_in_bound(map_rust_type(ast, sema, ta.ty)), tty)
+                                        if !anm.is_empty() && !arhs.is_empty() && arhs != anm {
+                                            let existing_m = if ctx.struct_impl_assocs.get_view(tty) is .Some(em) {
+                                                let nm = Map.new<str, str>()
+                                                for (ek, ev) in em.entries() { nm.insert(ek.clone(), ev.clone()) }
+                                                nm
+                                            } else {
+                                                Map.new<str, str>()
+                                            }
+                                            existing_m.insert(anm, arhs)
+                                            ctx.struct_impl_assocs.insert(tty.clone(), existing_m)
+                                        }
+                                    }
+                                }
+                            } else if sk is .Const(cid) {
                                 if cid.to_u64() < ast.consts.len() {
                                     let cname = span_str(ast.src, ast.consts[cid.to_u64()].name)
                                     ctx.assoc_consts.insert("${tty}.${cname}")
@@ -3531,12 +3573,21 @@ priv fn parse_use_tree_into_rel(mut ctx: EmitCtx, sema: SemaResult, prefix: str,
     }
     if orig_part == "self" {
         let parent_seg = if !prefix.is_empty() { strip_self_prefix(prefix) } else { "" }
-        let mod_alias = if !alias_part.is_empty() && alias_part != "_" { alias_part.clone() } else { parent_seg }
+        let mod_alias = if !alias_part.is_empty() && alias_part != "_" { alias_part.clone() } else { parent_seg.clone() }
         if !mod_alias.is_empty() && mod_alias.byte(0) >= 'a' && mod_alias.byte(0) <= 'z' && !is_local_symbol(sema, mod_alias) {
             if is_self_ns {
                 let _ = ctx.local_mod_aliases.insert(mod_alias)
             } else {
                 ctx.dep_mod_aliases.insert(mod_alias, root_crate.clone())
+            }
+        } else if !parent_seg.is_empty() && parent_seg.byte(0) >= 'A' && parent_seg.byte(0) <= 'Z' && !is_local_symbol(sema, mod_alias) && !(is_crate_rel && ctx.local_def_set.contains(mod_alias)) {
+            let key = "${root_crate}.${escape_blood_ident(parent_seg)}"
+            if ctx.reexport_map.get_view(key) is .Some(target) {
+                ctx.dep_imports.insert(mod_alias, target.to_owned())
+            } else if is_self_ns && ctx.prelude_import_map.get_view(parent_seg) is .Some(ptarget) {
+                ctx.dep_imports.insert(mod_alias, ptarget.to_owned())
+            } else if !is_self_ns {
+                ctx.dep_imports.insert(mod_alias, key)
             }
         }
         return

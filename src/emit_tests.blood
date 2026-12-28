@@ -3124,3 +3124,20 @@ test "emit and e2e blood check wave 41 for bind subpat iter zip and priv strip" 
         check_emitted_pkg("wave41_for_bind_iter_priv", src)?
     }
 }
+
+test "emit and e2e blood check wave 42 sibling impl assoc type inheritance" {
+    let src = """
+    pub struct Ring<T> { pub item: T }
+    impl<T> Index<usize> for Ring<T> {
+        type Output = T;
+        fn index(&self, _i: usize) -> &Self::Output { &self.item }
+    }
+    impl<T> IndexMut<usize> for Ring<T> {
+        fn index_mut(&mut self, _i: usize) -> &mut Self::Output { &mut self.item }
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("-> T")
+    assert !out.code.contains("Output")
+}

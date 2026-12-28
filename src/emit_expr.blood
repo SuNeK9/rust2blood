@@ -367,10 +367,14 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
                 ctx.out.push_str("std.Range")
             } else if pclean.contains("::") {
                 let converted = pclean.replace("::", ".")
-                ctx.out.push_str(strip_generic_args(collapse_dep_crate_path(ctx, converted)))
+                let flat_p = strip_generic_args(collapse_dep_crate_path(ctx, converted))
+                let alias_p = resolve_alias_base(ctx, flat_p)
+                ctx.out.push_str(if !alias_p.is_empty() { strip_generic_args(alias_p) } else { flat_p })
             } else {
                 let base_pat = replace_self_ty(strip_generic_args(lower_pat_path(praw, ctx.current_self_ty)), self_base)
-                ctx.out.push_str(strip_generic_args(qualify_dep_ident(ctx, base_pat)))
+                let qual_p = strip_generic_args(qualify_dep_ident(ctx, base_pat))
+                let alias_p = resolve_alias_base(ctx, qual_p)
+                ctx.out.push_str(if !alias_p.is_empty() { strip_generic_args(alias_p) } else { qual_p })
             }
             ctx.out.push_str(" { ")
             for i in 0..fields.len {
@@ -1327,13 +1331,22 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
                 }
                 return
             }
-            let qalias = "${parts[0].replace("-", "_")}.${escape_blood_ident(parts[1])}"
-            let alias_head = resolve_alias_base(ctx, qalias)
+            let alias_head = resolve_alias_base(ctx, reexp_enum_key)
             if !alias_head.is_empty() {
                 ctx.out.push_str(alias_head)
                 ctx.out.push_byte('.')
                 ctx.out.push_str(escape_blood_ident(parts[2]))
                 return
+            }
+            if ctx.dep_mod_aliases.get_view(parts[0]) is .Some(dcrate) {
+                let mkey = "${dcrate}.${escape_blood_ident(parts[1])}"
+                let ma_head = resolve_alias_base(ctx, mkey)
+                if !ma_head.is_empty() {
+                    ctx.out.push_str(ma_head)
+                    ctx.out.push_byte('.')
+                    ctx.out.push_str(escape_blood_ident(parts[2]))
+                    return
+                }
             }
         }
         for i in 0..parts.len() {
