@@ -6,6 +6,12 @@ pub struct TranspileOptions {
     pub emit_docs: bool = true
     pub strict: bool = false
     pub dep_crates: Vec<str> = []
+    pub reexports: Vec<str> = []
+}
+
+priv struct GenericTypeAlias {
+    pub params: Vec<str>
+    pub rhs: str
 }
 
 pub struct FnReport {
@@ -51,6 +57,8 @@ pub struct EmitCtx {
     pub wildcard_enum_variants: Map<str, str>
     pub dep_crates: Set<str>
     pub dep_imports: Map<str, str>
+    pub reexport_map: Map<str, str>
+    pub generic_aliases: Map<str, GenericTypeAlias>
     pub static_assert_counter: u64
     pub self_ident: str
     pub return_as_break: bool
@@ -64,6 +72,18 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         let dc = opts.dep_crates[i].replace("-", "_")
         dep_set.insert(dc.clone())
         dep_vec.push(dc)
+    }
+    let rx_map = Map.new<str, str>()
+    let rx_vec: Vec<str> = []
+    for i in 0..opts.reexports.len() {
+        let entry = opts.reexports[i]
+        let eq = entry.find("=") catch { NotFound => entry.len() }
+        if eq > 0 && eq + 1 < entry.len() {
+            let k_v: view str = entry[0..eq]
+            let v_v: view str = entry[(eq + 1)..entry.len()]
+            rx_map.insert(k_v.to_owned(), v_v.to_owned())
+        }
+        rx_vec.push(entry.clone())
     }
     EmitCtx {
         out: std.bytes.Bytes.with_capacity(4096)
@@ -87,6 +107,8 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         wildcard_enum_variants: Map.new<str, str>()
         dep_crates: dep_set
         dep_imports: Map.new<str, str>()
+        reexport_map: rx_map
+        generic_aliases: Map.new<str, GenericTypeAlias>()
         static_assert_counter: 0
         self_ident: "val"
         return_as_break: false
@@ -96,6 +118,7 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
             emit_docs: opts.emit_docs
             strict: opts.strict
             dep_crates: dep_vec
+            reexports: rx_vec
         }
     }
 }
@@ -233,12 +256,13 @@ pub fn EmitCtx.emit_type(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty_id: u3
     } else {
         ctrim
     }
-    if mapped == "Self" && !ctx.current_self_ty.is_empty() {
+    let expanded = expand_generic_type_aliases(ctx, mapped)
+    if expanded == "Self" && !ctx.current_self_ty.is_empty() {
         ctx.out.push_str(ctx.current_self_ty)
-    } else if !ctx.current_self_ty.is_empty() && mapped.contains("Self") {
-        ctx.out.push_str(qualify_dep_ident(ctx, replace_self_ty(mapped, ctx.current_self_ty)))
+    } else if !ctx.current_self_ty.is_empty() && expanded.contains("Self") {
+        ctx.out.push_str(qualify_dep_ident(ctx, replace_self_ty(expanded, ctx.current_self_ty)))
     } else {
-        ctx.out.push_str(qualify_dep_ident(ctx, mapped))
+        ctx.out.push_str(qualify_dep_ident(ctx, expanded))
     }
 }
 
@@ -1350,7 +1374,7 @@ priv fn emit_param_list(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, params: Id
                 } else {
                     bty
                 }
-                let final_ty = qualify_dep_ident(ctx, strip_lifetimes_in_bound(mapped_bty))
+                let final_ty = qualify_dep_ident(ctx, expand_generic_type_aliases(ctx, strip_lifetimes_in_bound(mapped_bty)))
                 let is_ref = if p.ty != NO_ID && p.ty.to_u64() < ast.tys.len() {
                     ast.tys[p.ty.to_u64()].kind is .Ref { is_mut: _, inner: _ }
                 } else {
@@ -1666,7 +1690,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     ctx.current_fn_has_fail = !sig_fails.is_empty()
     ctx.blocked_reason = ""
     let ret_str = if fn_d.ret_ty != NO_ID {
-        let r = qualify_dep_ident(ctx, strip_lifetimes_in_bound(map_rust_type(ast, sema, fn_d.ret_ty)))
+        let r = qualify_dep_ident(ctx, expand_generic_type_aliases(ctx, strip_lifetimes_in_bound(map_rust_type(ast, sema, fn_d.ret_ty))))
         if r == "Self" && !owner_ty.is_empty() {
             owner_ty.clone()
         } else if !owner_ty.is_empty() && r.contains("Self") {
@@ -1905,7 +1929,7 @@ priv fn emit_item(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, item_id: u32, mu
             }
             reports.push(rep)
         }
-        .TypeAlias(_) => {}
+        .TypeAlias(ta_id) => emit_type_alias_decl(mut ctx, ast, sema, ta_id)
         .Use(_) => {}
         .Mod(mid) => {
             if mid.to_u64() < ast.mods.len() {
@@ -1931,6 +1955,14 @@ priv fn emit_item(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, item_id: u32, mu
             }
         }
         .Unsupported(sp) => {
+            let full_raw = span_str(ast.src, it.span)
+            if full_raw.contains("newtype_index!") {
+                let nt_names = extract_newtype_index_names(full_raw)
+                for ni in 0..nt_names.len() {
+                    emit_newtype_index_struct(mut ctx, nt_names[ni])
+                }
+                return
+            }
             let raw = span_str(ast.src, sp)
             let lines = raw.lines()
             for line in lines {
@@ -2105,8 +2137,33 @@ priv fn parse_use_tree_into(mut ctx: EmitCtx, sema: SemaResult, prefix: str, tre
     }
     let local_name = if !alias_part.is_empty() && alias_part != "_" { alias_part.clone() } else { orig_name.clone() }
     if !is_local_symbol(sema, local_name) {
-        ctx.dep_imports.insert(local_name, "${root_crate}.${escape_blood_ident(orig_name)}")
+        let key = "${root_crate}.${escape_blood_ident(orig_name)}"
+        let resolved = if ctx.reexport_map.get_view(key) is .Some(target) {
+            target.to_owned()
+        } else {
+            key
+        }
+        ctx.dep_imports.insert(local_name, resolved)
     }
+}
+
+priv fn resolve_reexport_key(ctx: EmitCtx, qualified: str) -> str {
+    if ctx.reexport_map.get_view(qualified) is .Some(target) {
+        return target.to_owned()
+    }
+    let dot1 = qualified.find(".") catch { NotFound => qualified.len() }
+    if dot1 < qualified.len() {
+        let rest_v: view str = qualified[(dot1 + 1)..qualified.len()]
+        let dot2 = rest_v.find(".") catch { NotFound => rest_v.len() }
+        if dot2 < rest_v.len() {
+            let head_v: view str = qualified[0..(dot1 + 1 + dot2)]
+            let tail_v: view str = qualified[(dot1 + 1 + dot2)..qualified.len()]
+            if ctx.reexport_map.get_view(head_v.to_owned()) is .Some(target) {
+                return "${target}${tail_v}"
+            }
+        }
+    }
+    qualified.clone()
 }
 
 priv fn register_use_dep_imports(mut ctx: EmitCtx, sema: SemaResult, use_path: str) {
@@ -2169,7 +2226,7 @@ pub fn qualify_dep_ident(ctx: EmitCtx, raw: str) -> str {
 pub fn collapse_dep_crate_path(ctx: EmitCtx, dot_path: str) -> str {
     let parts = dot_path.split(".")
     if parts.len() < 3 {
-        return dot_path.clone()
+        return resolve_reexport_key(ctx, dot_path)
     }
     let root = parts[0].replace("-", "_")
     if !ctx.dep_crates.contains(root) {
@@ -2188,7 +2245,218 @@ pub fn collapse_dep_crate_path(ctx: EmitCtx, dot_path: str) -> str {
         out.push_byte('.')
         out.push_str(escape_blood_ident(seg))
     }
-    out.to_str() catch { std.Malformed => dot_path.clone() }
+    let collapsed = out.to_str() catch { std.Malformed => dot_path.clone() }
+    resolve_reexport_key(ctx, collapsed)
+}
+
+pub fn extract_newtype_index_names(raw: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let seen = Set.new<str>()
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        if i + 6 < n && raw.byte(i) == 's' && raw.byte(i + 1) == 't' && raw.byte(i + 2) == 'r'
+            && raw.byte(i + 3) == 'u' && raw.byte(i + 4) == 'c' && raw.byte(i + 5) == 't'
+            && !is_ident_byte(raw.byte(i + 6))
+        {
+            let prev_ok = i == 0 || !is_ident_byte(raw.byte(i - 1))
+            if prev_ok {
+                let j = i + 6
+                while j < n && (raw.byte(j) == ' ' || raw.byte(j) == '\t' || raw.byte(j) == '\n' || raw.byte(j) == '\r') {
+                    j += 1
+                }
+                let start = j
+                while j < n && is_ident_byte(raw.byte(j)) {
+                    j += 1
+                }
+                if j > start {
+                    let nm_v: view str = raw[start..j]
+                    let nm = nm_v.to_owned()
+                    if !seen.contains(nm) {
+                        seen.insert(nm.clone())
+                        names.push(nm)
+                    }
+                    i = j
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    names
+}
+
+priv fn emit_newtype_index_struct(mut ctx: EmitCtx, name: str) {
+    let bname = escape_blood_ident(name)
+    if ctx.emitted_types.contains(bname) || ctx.emitted_consts.contains(bname) || ctx.emitted_fns.contains(bname) {
+        return
+    }
+    ctx.emitted_types.insert(bname.clone())
+    ctx.push_line("@derive(Copy, Eq)")
+    ctx.push_line("pub struct ${bname} {")
+    ctx.indent += 1
+    ctx.push_line("pub raw: u32")
+    ctx.indent -= 1
+    ctx.push_line("}\n")
+    ctx.push_line("pub fn ${bname}.from_u32(v: u32) -> ${bname} {")
+    ctx.indent += 1
+    ctx.push_line("${bname} { raw: v }")
+    ctx.indent -= 1
+    ctx.push_line("}\n")
+    ctx.push_line("pub fn ${bname}.from_usize(v: u64) -> ${bname} {")
+    ctx.indent += 1
+    ctx.push_line("${bname} { raw: v.to_u32() }")
+    ctx.indent -= 1
+    ctx.push_line("}\n")
+    ctx.push_line("pub fn ${bname}.as_u32(val: ${bname}) -> u32 {")
+    ctx.indent += 1
+    ctx.push_line("val.raw")
+    ctx.indent -= 1
+    ctx.push_line("}\n")
+    ctx.push_line("pub fn ${bname}.as_usize(val: ${bname}) -> u64 {")
+    ctx.indent += 1
+    ctx.push_line("val.raw.to_u64()")
+    ctx.indent -= 1
+    ctx.push_line("}\n")
+    ctx.push_line("pub fn ${bname}.index(val: ${bname}) -> u64 {")
+    ctx.indent += 1
+    ctx.push_line("val.raw.to_u64()")
+    ctx.indent -= 1
+    ctx.push_line("}\n")
+}
+
+priv fn emit_type_alias_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ta_id: u32) {
+    if ta_id.to_u64() >= ast.type_aliases.len() {
+        return
+    }
+    let ta = ast.type_aliases[ta_id.to_u64()]
+    if ta.ty == NO_ID {
+        return
+    }
+    let raw_name = span_str(ast.src, ta.name)
+    let bname = escape_blood_ident(raw_name)
+    let tparams: Vec<str> = []
+    for i in 0..ta.generics.len {
+        let idx = (ta.generics.start + i).to_u64()
+        if idx < ast.id_pool.len() {
+            let gid = ast.id_pool[idx]
+            if gid.to_u64() < ast.generic_params.len() {
+                let gp = ast.generic_params[gid.to_u64()]
+                if !gp.is_const {
+                    let gn = span_str(ast.src, gp.name)
+                    if !gn.is_empty() && !gn.starts_with("'") {
+                        tparams.push(escape_blood_ident(gn))
+                    }
+                }
+            }
+        }
+    }
+    let rhs_raw = qualify_dep_ident(ctx, strip_lifetimes_in_bound(map_rust_type(ast, sema, ta.ty)))
+    let rhs = rhs_raw.trim()
+    if rhs.is_empty() || rhs == bname || rhs.contains("Self") || rhs == "_" {
+        return
+    }
+    if tparams.is_empty() {
+        // Blood v0.0.25 has no bare type aliases (`type X = T` requires a `where` refinement);
+        // `sema.type_aliases` already expands non-generic aliases transparently at use sites.
+        return
+    } else {
+        ctx.generic_aliases.insert(bname, GenericTypeAlias {
+            params: move tparams
+            rhs: rhs
+        })
+    }
+}
+
+priv fn subst_ident_word(src: str, param: str, repl: str) -> str {
+    if !src.contains(param) {
+        return src.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(src.len() + repl.len())
+    let n = src.len()
+    let pn = param.len()
+    let i: u64 = 0
+    while i < n {
+        if i + pn <= n {
+            let sub_v: view str = src[i..(i + pn)]
+            if sub_v.to_owned() == param {
+                let prev_ok = i == 0 || !is_ident_byte(src.byte(i - 1))
+                let next_ok = i + pn == n || !is_ident_byte(src.byte(i + pn))
+                if prev_ok && next_ok {
+                    out.push_str(repl)
+                    i += pn
+                    continue
+                }
+            }
+        }
+        out.push_byte(src.byte(i))
+        i += 1
+    }
+    out.to_str() catch { std.Malformed => src.clone() }
+}
+
+priv fn expand_generic_type_aliases(ctx: EmitCtx, raw: str) -> str {
+    if ctx.generic_aliases.is_empty() || !raw.contains("<") {
+        return raw.clone()
+    }
+    let cur = raw.clone()
+    for _ in 0..2 {
+        let changed = false
+        let out = std.bytes.Bytes.with_capacity(cur.len() + 16)
+        let n = cur.len()
+        let i: u64 = 0
+        while i < n {
+            let b = cur.byte(i)
+            if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' {
+                let j = i + 1
+                while j < n && is_ident_byte(cur.byte(j)) {
+                    j += 1
+                }
+                let tok_v: view str = cur[i..j]
+                let tok = tok_v.to_owned()
+                if j < n && cur.byte(j) == '<' {
+                    if ctx.generic_aliases.get_view(tok) is .Some(alias) {
+                        let depth: u64 = 0
+                        let gt = n
+                        for k in j..n {
+                            let c = cur.byte(k)
+                            if c == '<' { depth += 1 }
+                            else if c == '>' {
+                                if depth > 0 { depth -= 1 }
+                                if depth == 0 {
+                                    gt = k
+                                    break
+                                }
+                            }
+                        }
+                        if gt < n && gt > j {
+                            let args_v: view str = cur[(j + 1)..gt]
+                            let args = split_top_level_commas(args_v.to_owned())
+                            let expanded = alias.rhs.clone()
+                            let limit = if args.len() < alias.params.len() { args.len() } else { alias.params.len() }
+                            for ai in 0..limit {
+                                expanded = subst_ident_word(expanded, alias.params[ai], args[ai].trim())
+                            }
+                            out.push_str(expanded)
+                            i = gt + 1
+                            changed = true
+                            continue
+                        }
+                    }
+                }
+                out.push_str(tok)
+                i = j
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+        }
+        cur = out.to_str() catch { std.Malformed => cur }
+        if !changed {
+            break
+        }
+    }
+    cur
 }
 
 pub fn transpile_ast(ast: Ast, opts: TranspileOptions) -> TranspileOutput {

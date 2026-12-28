@@ -2120,3 +2120,34 @@ test "emit and e2e blood check wave 17b generic Self pattern strips type args" {
         check_emitted_pkg("wave17b_generic_self_pat", src)?
     }
 }
+
+test "emit and e2e blood check wave 20 type aliases and newtype_index" {
+    let src = """
+    pub type MyId = u32;
+    pub type MyRes<'a, T> = Result<T, String>;
+
+    rustc_index::newtype_index! {
+        pub struct BasicBlock {}
+    }
+
+    pub fn make_bb(id: MyId) -> BasicBlock {
+        BasicBlock::from_u32(id)
+    }
+
+    pub fn ok_bb(x: MyId) -> MyRes<'_, MyId> {
+        Ok(x)
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert !out.code.contains("pub type MyId = u32")
+    assert out.code.contains("pub fn make_bb(id: u32) -> BasicBlock")
+    assert !out.code.contains("pub type MyRes<")
+    assert out.code.contains("-> Result<u32, str>")
+    assert out.code.contains("pub struct BasicBlock {")
+    assert out.code.contains("pub fn BasicBlock.from_u32(")
+    assert out.code.contains("pub fn BasicBlock.index(")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave20_type_alias_newtype", src)?
+    }
+}

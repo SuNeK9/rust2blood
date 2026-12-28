@@ -308,6 +308,10 @@ priv fn dedup_workspace_code(
             "pub trait "
         } else if trim.starts_with("priv trait ") {
             "priv trait "
+        } else if trim.starts_with("pub type ") {
+            "pub type "
+        } else if trim.starts_with("priv type ") {
+            "priv type "
         } else {
             ""
         }
@@ -554,11 +558,266 @@ priv fn ws_run_blood_check(out_dir: str) -> (bool, str) needs { std.sys.Process 
     (ok, msg)
 }
 
+priv fn ws_collect_index_item(
+    ast: Ast,
+    item_id: u32,
+    member_set: Set<str>,
+    crate_name: str,
+    mut defs: Set<str>,
+    mut def_list: Vec<str>,
+    mut reexports: Map<str, str>,
+    mut globs: Vec<str>,
+) {
+    if item_id.to_u64() >= ast.items.len() {
+        return
+    }
+    let it = ast.items[item_id.to_u64()]
+    match it.kind {
+        .Struct(sid) => {
+            if sid.to_u64() < ast.structs.len() {
+                let nm = escape_blood_ident(span_str(ast.src, ast.structs[sid.to_u64()].name))
+                if !defs.contains(nm) {
+                    def_list.push(nm.clone())
+                    let _ = defs.insert(nm)
+                }
+            }
+        }
+        .Enum(eid) => {
+            if eid.to_u64() < ast.enums.len() {
+                let nm = escape_blood_ident(span_str(ast.src, ast.enums[eid.to_u64()].name))
+                if !defs.contains(nm) {
+                    def_list.push(nm.clone())
+                    let _ = defs.insert(nm)
+                }
+            }
+        }
+        .Trait(tid) => {
+            if tid.to_u64() < ast.traits.len() {
+                let nm = escape_blood_ident(span_str(ast.src, ast.traits[tid.to_u64()].name))
+                if !defs.contains(nm) {
+                    def_list.push(nm.clone())
+                    let _ = defs.insert(nm)
+                }
+            }
+        }
+        .TypeAlias(ta_id) => {
+            if ta_id.to_u64() < ast.type_aliases.len() {
+                let nm = escape_blood_ident(span_str(ast.src, ast.type_aliases[ta_id.to_u64()].name))
+                if !defs.contains(nm) {
+                    def_list.push(nm.clone())
+                    let _ = defs.insert(nm)
+                }
+            }
+        }
+        .Const(cid) => {
+            if cid.to_u64() < ast.consts.len() {
+                let nm = escape_blood_ident(span_str(ast.src, ast.consts[cid.to_u64()].name))
+                if !defs.contains(nm) {
+                    def_list.push(nm.clone())
+                    let _ = defs.insert(nm)
+                }
+            }
+        }
+        .Fn(fid) => {
+            if fid.to_u64() < ast.fns.len() {
+                let nm = escape_blood_ident(span_str(ast.src, ast.fns[fid.to_u64()].name))
+                if !defs.contains(nm) {
+                    def_list.push(nm.clone())
+                    let _ = defs.insert(nm)
+                }
+            }
+        }
+        .Mod(mid) => {
+            if mid.to_u64() < ast.mods.len() {
+                let md = ast.mods[mid.to_u64()]
+                if !md.is_external {
+                    for i in 0..md.items.len {
+                        let idx = (md.items.start + i).to_u64()
+                        if idx < ast.id_pool.len() {
+                            ws_collect_index_item(ast, ast.id_pool[idx], member_set, crate_name, mut defs, mut def_list, mut reexports, mut globs)
+                        }
+                    }
+                }
+            }
+        }
+        .Use(uid) => {
+            if uid.to_u64() < ast.uses.len() {
+                let ud = ast.uses[uid.to_u64()]
+                if ud.vis is .Pub || ud.vis is .PubCrate {
+                    let up = span_str(ast.src, ud.path).trim()
+                    if up.starts_with("::") {
+                        let v: view str = up[2..up.len()]
+                        up = v.trim()
+                    }
+                    let sep = up.find("::") catch { NotFound => up.len() }
+                    if sep < up.len() {
+                        let root_v: view str = up[0..sep]
+                        let root = root_v.trim().replace("-", "_")
+                        if root != crate_name && member_set.contains(root) {
+                            let rest_v: view str = up[(sep + 2)..up.len()]
+                            let rest = rest_v.trim()
+                            if rest == "*" || rest.ends_with("::*") {
+                                if !ws_contains(globs, root) {
+                                    globs.push(root)
+                                }
+                            } else {
+                                ws_collect_pub_use_syms(rest, crate_name, root, mut reexports)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .Unsupported(_) => {
+            let raw = span_str(ast.src, it.span)
+            if raw.contains("newtype_index!") {
+                let nt_names = extract_newtype_index_names(raw)
+                for ni in 0..nt_names.len() {
+                    let nm = escape_blood_ident(nt_names[ni])
+                    if !defs.contains(nm) {
+                        def_list.push(nm.clone())
+                        defs.insert(nm)
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn ws_collect_pub_use_syms(tree: str, owner_crate: str, target_crate: str, mut reexports: Map<str, str>) {
+    let t = tree.trim()
+    if t.is_empty() || t == "*" {
+        return
+    }
+    let lb = t.find("{") catch { NotFound => t.len() }
+    if lb < t.len() {
+        let rb = t.len()
+        let depth: u64 = 0
+        for i in lb..t.len() {
+            let b = t.byte(i)
+            if b == '{' { depth += 1 }
+            else if b == '}' {
+                if depth > 0 { depth -= 1 }
+                if depth == 0 { rb = i; break }
+            }
+        }
+        if rb > lb {
+            let inner_v: view str = t[(lb + 1)..rb]
+            let inner = inner_v.to_owned()
+            let sub_depth: u64 = 0
+            let start: u64 = 0
+            for i in 0..inner.len() {
+                let b = inner.byte(i)
+                if b == '{' { sub_depth += 1 }
+                else if b == '}' && sub_depth > 0 { sub_depth -= 1 }
+                else if b == ',' && sub_depth == 0 {
+                    let part_v: view str = inner[start..i]
+                    ws_collect_pub_use_syms(part_v.trim(), owner_crate, target_crate, mut reexports)
+                    start = i + 1
+                }
+            }
+            if start < inner.len() {
+                let tail_v: view str = inner[start..inner.len()]
+                ws_collect_pub_use_syms(tail_v.trim(), owner_crate, target_crate, mut reexports)
+            }
+        }
+        return
+    }
+    let as_pos = t.find(" as ") catch { NotFound => t.len() }
+    let orig_part = if as_pos < t.len() {
+        let v: view str = t[0..as_pos]
+        v.trim()
+    } else {
+        t
+    }
+    let alias_part = if as_pos < t.len() {
+        let v: view str = t[(as_pos + 4)..t.len()]
+        v.trim()
+    } else {
+        ""
+    }
+    if orig_part == "self" || orig_part == "*" || orig_part.ends_with("::*") {
+        return
+    }
+    let orig_name = strip_self_prefix(orig_part)
+    let local_name = if !alias_part.is_empty() && alias_part != "_" { alias_part.clone() } else { orig_name.clone() }
+    if !orig_name.is_empty() && !local_name.is_empty() {
+        reexports.insert("${owner_crate}.${escape_blood_ident(local_name)}", "${target_crate}.${escape_blood_ident(orig_name)}")
+    }
+}
+
+priv fn ws_can_reach(graph: Map<str, Vec<str>>, src: str, dst: str) -> bool {
+    if src == dst {
+        return true
+    }
+    let visited = Set.new<str>()
+    let queue: Vec<str> = [src.clone()]
+    visited.insert(src.clone())
+    let head: u64 = 0
+    while head < queue.len() {
+        let cur = queue[head]
+        head += 1
+        if graph.get_view(cur) is .Some(nbrs) {
+            for i in 0..nbrs.len() {
+                let nxt = nbrs[i]
+                if nxt == dst {
+                    return true
+                }
+                if !visited.contains(nxt) {
+                    visited.insert(nxt.clone())
+                    queue.push(nxt.clone())
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn ws_resolve_reexport(
+    crate_name: str,
+    sym: str,
+    crate_defs: Map<str, Set<str>>,
+    crate_reexports: Map<str, str>,
+    crate_globs: Map<str, Vec<str>>,
+    depth: u32,
+) -> Option<str> {
+    if depth > 8 {
+        return .None
+    }
+    if crate_defs.get_view(crate_name) is .Some(dset) {
+        if dset.contains(sym) {
+            return .Some("${crate_name}.${sym}")
+        }
+    }
+    let key = "${crate_name}.${sym}"
+    if crate_reexports.get_view(key) is .Some(next) {
+        let dot = next.find(".") catch { NotFound => next.len() }
+        if dot > 0 && dot + 1 < next.len() {
+            let nc_v: view str = next[0..dot]
+            let ns_v: view str = next[(dot + 1)..next.len()]
+            return ws_resolve_reexport(nc_v.to_owned(), ns_v.to_owned(), crate_defs, crate_reexports, crate_globs, depth + 1)
+        }
+    }
+    if crate_globs.get_view(crate_name) is .Some(targets) {
+        for i in 0..targets.len() {
+            let t = targets[i]
+            if t != crate_name {
+                if ws_resolve_reexport(t, sym, crate_defs, crate_reexports, crate_globs, depth + 1) is .Some(res) {
+                    return .Some(res)
+                }
+            }
+        }
+    }
+    .None
+}
+
 priv fn run_single_crate_into(
     input_path: str,
     out_dir: str,
     pkg_name: str,
     dep_crates: Vec<str>,
+    reexports: Vec<str>,
     opts: WorkspaceOptions,
     mut reports: Vec<WorkspaceFileReport>,
     file_prefix: str,
@@ -597,6 +856,7 @@ priv fn run_single_crate_into(
             emit_docs: opts.emit_docs,
             strict: opts.strict,
             dep_crates: dep_crates.clone(),
+            reexports: reexports.clone(),
         }
         let result = transpile_source(move src, t_opts)
         let deduped = dedup_workspace_code(result.code, unit, mut seen_fns, mut seen_types, mut seen_consts)
@@ -652,6 +912,54 @@ pub fn run_workspace(
             member_set.insert(pkg.clone())
             member_pkgs.push(pkg)
         }
+        // Pass 1: build workspace-wide symbol index, explicit `pub use` re-exports, and glob re-exports.
+        let crate_defs = Map.new<str, Set<str>>()
+        let crate_def_lists = Map.new<str, Vec<str>>()
+        let crate_reexports = Map.new<str, str>()
+        let crate_globs = Map.new<str, Vec<str>>()
+        let dep_graph = Map.new<str, Vec<str>>()
+        let reexport_keys_by_crate = Map.new<str, Vec<str>>()
+        for i in 0..members.len() {
+            let mdir = members[i]
+            let mpkg = member_pkgs[i].clone()
+            let mabs = std.path.join(ws_root, mdir)
+            let cargo_txt = std.sys.Fs.read_text(std.path.join(mabs, "Cargo.toml"))?
+            let raw_deps = ws_parse_cargo_deps(cargo_txt)
+            let sdeps: Vec<str> = []
+            for j in 0..raw_deps.len() {
+                let d = raw_deps[j]
+                if d != mpkg && member_set.contains(d) {
+                    sdeps.push(d.clone())
+                }
+            }
+            dep_graph.insert(mpkg.clone(), sdeps)
+            let defs = Set.new<str>()
+            let def_list: Vec<str> = []
+            let globs: Vec<str> = []
+            let rx_keys: Vec<str> = []
+            let (_, mrels) = ws_discover_rs_files(mabs)?
+            for fi in 0..mrels.len() {
+                let rel = mrels[fi]
+                if !opts.emit_tests && is_test_rs_file(rel) {
+                    continue
+                }
+                let fsrc = std.sys.Fs.read_text(std.path.join(std.path.join(mabs, "src"), rel))?
+                let ast = parse_rust(move fsrc)
+                let file_rx = Map.new<str, str>()
+                for ii in 0..ast.root_items.len() {
+                    ws_collect_index_item(ast, ast.root_items[ii], member_set, mpkg, mut defs, mut def_list, mut file_rx, mut globs)
+                }
+                for (k, v) in file_rx.entries() {
+                    crate_reexports.insert(k.clone(), v.clone())
+                    rx_keys.push(k.clone())
+                }
+            }
+            crate_def_lists.insert(mpkg.clone(), def_list)
+            crate_defs.insert(mpkg.clone(), defs)
+            crate_globs.insert(mpkg.clone(), globs)
+            reexport_keys_by_crate.insert(mpkg.clone(), rx_keys)
+        }
+
         let reports: Vec<WorkspaceFileReport> = []
         let total_files: u64 = 0
         let total_translated: u64 = 0
@@ -660,18 +968,66 @@ pub fn run_workspace(
             let mdir = members[i]
             let mpkg = member_pkgs[i].clone()
             let mabs = std.path.join(ws_root, mdir)
-            let cargo_path = std.path.join(mabs, "Cargo.toml")
-            let cargo_txt = std.sys.Fs.read_text(cargo_path)?
-            let raw_deps = ws_parse_cargo_deps(cargo_txt)
             let sibling_deps: Vec<str> = []
-            for j in 0..raw_deps.len() {
-                let d = raw_deps[j]
-                if d != mpkg && member_set.contains(d) {
-                    sibling_deps.push(d.clone())
+            if dep_graph.get_view(mpkg) is .Some(base_deps) {
+                for j in 0..base_deps.len() {
+                    sibling_deps.push(base_deps[j].clone())
+                }
+            }
+            // Build flattened re-export forwarding list for all sibling deps of `mpkg`.
+            let rx_list: Vec<str> = []
+            let base_count = sibling_deps.len()
+            for j in 0..base_count {
+                let d = sibling_deps[j].clone()
+                if reexport_keys_by_crate.get_view(d) is .Some(keys) {
+                    for ki in 0..keys.len() {
+                        let k = keys[ki]
+                        let dot = k.find(".") catch { NotFound => k.len() }
+                        if dot > 0 && dot + 1 < k.len() {
+                            let sym_v: view str = k[(dot + 1)..k.len()]
+                            if ws_resolve_reexport(d, sym_v.to_owned(), crate_defs, crate_reexports, crate_globs, 0) is .Some(target) {
+                                if target != k {
+                                    rx_list.push("${k}=${target}")
+                                    let tdot = target.find(".") catch { NotFound => target.len() }
+                                    if tdot > 0 {
+                                        let tc_v: view str = target[0..tdot]
+                                        let tc = tc_v.to_owned()
+                                        if tc != mpkg && !ws_contains(sibling_deps, tc) && !ws_can_reach(dep_graph, tc, mpkg) {
+                                            sibling_deps.push(tc.clone())
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if crate_globs.get_view(d) is .Some(gtargets) {
+                    for gi in 0..gtargets.len() {
+                        let gt = gtargets[gi]
+                        if crate_def_lists.get_view(gt) is .Some(glist) {
+                            for gli in 0..glist.len() {
+                                let gsym = glist[gli]
+                                if ws_resolve_reexport(d, gsym, crate_defs, crate_reexports, crate_globs, 0) is .Some(target) {
+                                    let k = "${d}.${gsym}"
+                                    if target != k {
+                                        rx_list.push("${k}=${target}")
+                                        let tdot = target.find(".") catch { NotFound => target.len() }
+                                        if tdot > 0 {
+                                            let tc_v: view str = target[0..tdot]
+                                            let tc = tc_v.to_owned()
+                                            if tc != mpkg && !ws_contains(sibling_deps, tc) && !ws_can_reach(dep_graph, tc, mpkg) {
+                                                sibling_deps.push(tc.clone())
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             let mout = std.path.join(out_dir, mpkg)
-            let (mf, mt, mb) = run_single_crate_into(mabs, mout, mpkg.clone(), sibling_deps, opts, mut reports, mpkg)?
+            let (mf, mt, mb) = run_single_crate_into(mabs, mout, mpkg.clone(), sibling_deps, rx_list, opts, mut reports, mpkg)?
             total_files += mf
             total_translated += mt
             total_blocked += mb
@@ -697,8 +1053,9 @@ pub fn run_workspace(
     }
 
     let empty_deps: Vec<str> = []
+    let empty_rx: Vec<str> = []
     let reports: Vec<WorkspaceFileReport> = []
-    let (total_files, total_translated, total_blocked) = run_single_crate_into(input_path, out_dir, opts.namespace_name.clone(), empty_deps, opts, mut reports, "")?
+    let (total_files, total_translated, total_blocked) = run_single_crate_into(input_path, out_dir, opts.namespace_name.clone(), empty_deps, empty_rx, opts, mut reports, "")?
 
     let check_ok: bool = true
     let check_output: str = ""
