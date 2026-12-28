@@ -962,3 +962,36 @@ test "e2e blood check rust 1.101 edition 2024 features" {
         check_emitted_pkg("rust_1_101_ed2024", src)?
     }
 }
+
+test "emit rustc pass 6 none pat inline macros bounds and tuple trait obj" {
+    let src = """
+    pub fn opt_pair(a: Option<i32>, b: Option<i32>) -> i32 {
+        match (a, b) {
+            (Some(x), Some(y)) => x + y,
+            (None, None) => 0,
+            _ => -1,
+        }
+    }
+
+    pub fn fail_inline(r: Result<i32, i32>) -> i32 {
+        r.map_err(|_| unreachable!("multiline \\
+    msg")).unwrap_or(0)
+    }
+
+    pub fn bound_colon<T: fmt::Display>(x: T) -> T {
+        x
+    }
+
+    pub fn iter_tuple() -> impl Iterator<Item = (i32, u64)> {
+        let _ = 0;
+    }
+    """
+    let out = transpile_source(src, TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("(.None, .None)")
+    assert !out.code.contains("// unreachable")
+    assert !out.code.contains("fmt::Display")
+    assert out.code.contains("fmt.Display")
+    assert !out.code.contains("u64)>")
+    assert out.code.contains("-> Iterator")
+}

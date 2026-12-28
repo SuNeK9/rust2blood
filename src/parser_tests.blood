@@ -288,3 +288,26 @@ pub fn use_pass5(x: i32, w: &mut dyn Write) -> i32 {
     let ast = parse_rust(src)
     assert ast.parse_errors.len() == 0
 }
+
+test "parse rustc pass 6 open range and match guard struct lit" {
+    let src = """
+pub fn open_range_for() {
+    for _i in 0.. {
+        break;
+    }
+    for _j in .. {
+        break;
+    }
+}
+pub fn match_guard_struct(x: i32) {
+    match x {
+        DefKind::Fn | DefKind::AssocFn if tcx.constness(def_id) == hir::Constness::Const { always: true } => {
+            let _ = x;
+        }
+        _ => {}
+    }
+}
+"""
+    let ast = parse_rust(src)
+    assert ast.parse_errors.len() == 0
+}

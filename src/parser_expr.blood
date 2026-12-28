@@ -60,7 +60,7 @@ pub fn Parser.parse_expr_mode(mut p: Parser, min_bp: u32, stop_after_block: bool
         if min_bp <= 3 && (k is .DotDot || k is .DotDotEq) {
             let inclusive = k is .DotDotEq
             let _ = p.bump()
-            let hi = if Parser.can_start_expr(p.peek_kind()) {
+            let hi = if Parser.can_start_expr(p.peek_kind()) && !(p.no_struct_lit && p.peek_kind() is .LBrace) {
                 p.parse_expr(4)
             } else {
                 NO_ID
@@ -123,7 +123,7 @@ pub fn Parser.parse_prefix_expr(mut p: Parser) -> u32 {
     if k is .DotDot || k is .DotDotEq {
         let inclusive = k is .DotDotEq
         let _ = p.bump()
-        let hi = if Parser.can_start_expr(p.peek_kind()) {
+        let hi = if Parser.can_start_expr(p.peek_kind()) && !(p.no_struct_lit && p.peek_kind() is .LBrace) {
             p.parse_expr(4)
         } else {
             NO_ID
@@ -708,13 +708,13 @@ pub fn Parser.parse_closure_expr(mut p: Parser, start: u32) -> u32 {
     })
 }
 
-priv fn Parser.parse_cond_atom(mut p: Parser) -> u32 {
+priv fn Parser.parse_cond_atom(mut p: Parser, no_struct: bool) -> u32 {
     if p.peek_kind() is .KwLet {
         let st = p.bump().start
         let pat = p.parse_pat()
         p.expect(.Eq, "expected `=` in `let` condition")
         let saved = p.no_struct_lit
-        p.no_struct_lit = true
+        p.no_struct_lit = no_struct
         let scrutinee = p.parse_expr_mode(8, false)
         p.no_struct_lit = saved
         return p.ast.push_expr(Expr {
@@ -723,18 +723,18 @@ priv fn Parser.parse_cond_atom(mut p: Parser) -> u32 {
         })
     }
     let saved = p.no_struct_lit
-    p.no_struct_lit = true
+    p.no_struct_lit = no_struct
     let e = p.parse_expr_mode(8, false)
     p.no_struct_lit = saved
     e
 }
 
-priv fn Parser.parse_cond_expr(mut p: Parser) -> u32 {
+priv fn Parser.parse_cond_expr(mut p: Parser, no_struct: bool) -> u32 {
     let start = p.peek().start
     if p.peek_kind() is .KwLet {
-        let lhs = p.parse_cond_atom()
+        let lhs = p.parse_cond_atom(no_struct)
         while p.eat(.AndAnd) {
-            let rhs = p.parse_cond_atom()
+            let rhs = p.parse_cond_atom(no_struct)
             lhs = p.ast.push_expr(Expr {
                 kind: .Binary { op: .And, lhs, rhs }
                 span: p.span_from(start)
@@ -743,19 +743,19 @@ priv fn Parser.parse_cond_expr(mut p: Parser) -> u32 {
         return lhs
     }
     let saved = p.no_struct_lit
-    p.no_struct_lit = true
+    p.no_struct_lit = no_struct
     let lhs = p.parse_expr_mode(8, false)
     p.no_struct_lit = saved
     if p.peek_kind() is .AndAnd {
         while p.eat(.AndAnd) {
-            let rhs = p.parse_cond_atom()
+            let rhs = p.parse_cond_atom(no_struct)
             lhs = p.ast.push_expr(Expr {
                 kind: .Binary { op: .And, lhs, rhs }
                 span: p.span_from(start)
             })
         }
         while p.eat(.OrOr) {
-            let rhs = p.parse_cond_expr()
+            let rhs = p.parse_cond_expr(no_struct)
             lhs = p.ast.push_expr(Expr {
                 kind: .Binary { op: .Or, lhs, rhs }
                 span: p.span_from(start)
@@ -764,7 +764,7 @@ priv fn Parser.parse_cond_expr(mut p: Parser) -> u32 {
         return lhs
     }
     while p.eat(.OrOr) {
-        let rhs = p.parse_cond_expr()
+        let rhs = p.parse_cond_expr(no_struct)
         lhs = p.ast.push_expr(Expr {
             kind: .Binary { op: .Or, lhs, rhs }
             span: p.span_from(start)
@@ -775,7 +775,7 @@ priv fn Parser.parse_cond_expr(mut p: Parser) -> u32 {
 
 pub fn Parser.parse_if_expr(mut p: Parser, start: u32) -> u32 {
     p.expect(.KwIf, "expected `if`")
-    let cond = p.parse_cond_expr()
+    let cond = p.parse_cond_expr(true)
     if cond.to_u64() < p.ast.exprs.len() && p.ast.exprs[cond.to_u64()].kind is .IsPat { pat, scrutinee } {
         let then_br = p.parse_block(false)
         let else_br = if p.eat(.KwElse) {
@@ -799,7 +799,7 @@ pub fn Parser.parse_if_expr(mut p: Parser, start: u32) -> u32 {
 
 pub fn Parser.parse_while_expr(mut p: Parser, start: u32, label: Span) -> u32 {
     p.expect(.KwWhile, "expected `while`")
-    let cond = p.parse_cond_expr()
+    let cond = p.parse_cond_expr(true)
     if cond.to_u64() < p.ast.exprs.len() && p.ast.exprs[cond.to_u64()].kind is .IsPat { pat, scrutinee } {
         let body = p.parse_block(false)
         return p.ast.push_expr(Expr {
@@ -841,7 +841,7 @@ pub fn Parser.parse_match_expr(mut p: Parser, start: u32) -> u32 {
         let guard = if p.eat(.KwIf) {
             let saved_gns = p.no_struct_lit
             p.no_struct_lit = false
-            let g = p.parse_cond_expr()
+            let g = p.parse_cond_expr(false)
             p.no_struct_lit = saved_gns
             g
         } else {

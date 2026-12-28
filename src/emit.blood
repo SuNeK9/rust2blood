@@ -282,7 +282,7 @@ priv fn strip_lifetime_bounds(bounds: str) -> str {
         let mapped = match t {
             "PartialEq" => "Eq"
             "Display" => "Show"
-            _ => t
+            _ => t.replace("::", ".")
         }
         out.push_str(mapped)
         count += 1

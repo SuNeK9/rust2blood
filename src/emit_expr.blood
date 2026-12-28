@@ -157,7 +157,11 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
         .Rest => ctx.out.push_str("..")
         .Ident { is_mut: _, is_ref: _, name, subpat } => {
             let raw = span_str(ast.src, name)
-            ctx.out.push_str(escape_blood_ident(raw))
+            if raw == "None" {
+                ctx.out.push_str(".None")
+            } else {
+                ctx.out.push_str(escape_blood_ident(raw))
+            }
             if subpat != NO_ID {
                 ctx.out.push_str(" @ ")
                 emit_pat(mut ctx, ast, sema, subpat)

@@ -284,11 +284,25 @@ priv fn map_rust_type_depth(ast: Ast, sema: SemaResult, ty_id: u32, depth: u32) 
             format_generic_1("std.Ptr", e)
         }
         .TraitObj { is_dyn: _, bound } => {
-            escape_blood_ident(last_path_segment(span_str(ast.src, bound)))
+            trait_obj_name(span_str(ast.src, bound))
         }
         .Never => "()"
         .Infer => "_"
     }
+}
+
+priv fn trait_obj_name(raw: str) -> str {
+    let trimmed = raw.trim()
+    let cut = trimmed.len()
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == '<' || b == '+' || b == ' ' || b == '\t' || b == '\n' {
+            cut = i
+            break
+        }
+    }
+    let head: view str = trimmed[0..cut]
+    escape_blood_ident(last_path_segment(head.trim()))
 }
 
 /// Replaces occurrences of `Self` in a mapped type string with `owner`.
