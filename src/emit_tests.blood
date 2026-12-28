@@ -1534,8 +1534,8 @@ test "emit wave 11 impl iter lifetimes macro fallback hrtb fn turbofish fails st
     let out = transpile_source(src, TranspileOptions {})
     assert out.parse_errors.is_empty()
     assert out.code.contains("-> Vec<(i32, u32)>")
-    assert out.code.contains("bounds: Vec<GenericBound>")
-    assert out.code.contains("-> Vec<Binder<I, ClauseKind<I>>>")
+    assert out.code.contains("bounds: Vec<hir.GenericBound>")
+    assert out.code.contains("-> Vec<ty.Binder<I, ty.ClauseKind<I>>>")
     assert !out.code.contains("ClauseKind<I>>>>")
     assert out.code.contains("(1, (), 2)")
     assert out.code.contains("pub fn hrtb_fn<T>(f: (TyCtxt) -> T) -> T")
@@ -3232,5 +3232,28 @@ test "emit and e2e blood check wave 45 std any and box dyn any" {
     assert !out.code.contains("Any")
     provide { std.sys.Host } {
         check_emitted_pkg("wave45_std_any_box_dyn_any", src)?
+    }
+}
+
+test "emit and e2e blood check wave 46 lift generic param assoc types" {
+    let src = """
+    pub fn expect_val<Arg>(a: Arg) -> Option<Arg::Output> {
+        let _ = a;
+        None
+    }
+
+    pub fn map_pair<A, B>(a: A, b: B) -> Option<(A::Output, B::Error)> {
+        let _ = a;
+        let _ = b;
+        None
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("pub fn expect_val<Arg, Output>(a: Arg) -> Option<Output>")
+    assert out.code.contains("pub fn map_pair<A, B,")
+    assert out.code.contains("-> Option<(Output, Error)>")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave46_lift_param_assoc", src)?
     }
 }

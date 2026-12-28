@@ -1405,6 +1405,56 @@ pub fn run_workspace(
         let mod_reexports_list: Vec<str> = []
         let dep_graph = Map.new<str, Vec<str>>()
         let reexport_keys_by_crate = Map.new<str, Vec<str>>()
+        // Pass 0.5: pre-scan `pub use dep::submod;` across all crates so Pass 1 bakes canonical crate prefixes.
+        let pre_mod_reexports = Map.new<str, str>()
+        for i in 0..members.len() {
+            let mdir = members[i]
+            let mpkg = member_pkgs[i].clone()
+            let mabs = std.path.join(ws_root, mdir)
+            let (_, mrels) = ws_discover_rs_files(mabs)?
+            for fi in 0..mrels.len() {
+                let rel = mrels[fi]
+                if !opts.emit_tests && is_test_rs_file(rel) {
+                    continue
+                }
+                let fsrc = std.sys.Fs.read_text(std.path.join(std.path.join(mabs, "src"), rel))?
+                let ast = parse_rust(move fsrc)
+                for ii in 0..ast.root_items.len() {
+                    let iid = ast.root_items[ii]
+                    if iid.to_u64() < ast.items.len() {
+                        let ik = ast.items[iid.to_u64()].kind
+                        if ik is .Use(uid) && uid.to_u64() < ast.uses.len() {
+                            let ud = ast.uses[uid.to_u64()]
+                            if ud.vis is .Pub || ud.vis is .PubCrate || ud.vis is .PubSuper {
+                                let up = span_str(ast.src, ud.path).trim()
+                                if up.starts_with("::") {
+                                    let v: view str = up[2..up.len()]
+                                    up = v.trim()
+                                }
+                                let sep = up.find("::") catch { NotFound => up.len() }
+                                if sep < up.len() {
+                                    let root_v: view str = up[0..sep]
+                                    let root = root_v.trim().replace("-", "_")
+                                    let rest_v: view str = up[(sep + 2)..up.len()]
+                                    let rest = rest_v.trim()
+                                    if root != mpkg && member_set.contains(root) && !rest.is_empty() && !rest.contains("::") && !rest.contains("{") && rest != "*" {
+                                        let mod_name = rest.clone()
+                                        let as_pos = rest.find(" as ") catch { NotFound => rest.len() }
+                                        if as_pos < rest.len() {
+                                            let av: view str = rest[(as_pos + 4)..rest.len()]
+                                            mod_name = av.trim()
+                                        }
+                                        if !mod_name.is_empty() && mod_name.byte(0) >= 'a' && mod_name.byte(0) <= 'z' {
+                                            pre_mod_reexports.insert("${mpkg}.${escape_blood_ident(mod_name)}", root)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         for i in 0..members.len() {
             let mdir = members[i]
             let mpkg = member_pkgs[i].clone()
@@ -1486,7 +1536,31 @@ pub fn run_workspace(
                                     let lv: view str = rk[(dot + 1)..rk.len()]
                                     let lnm = lv.to_owned()
                                     if ws_is_upper_ident(lnm) {
-                                        file_sym_imports.insert(lnm, rv.clone())
+                                        let target_rv = rv.clone()
+                                        let rest_s = rest_v.trim()
+                                        let rsep = rest_s.find("::") catch { NotFound => rest_s.len() }
+                                        if rsep < rest_s.len() {
+                                            let sub_v: view str = rest_s[0..rsep]
+                                            let sub = escape_blood_ident(sub_v.trim())
+                                            if !sub.is_empty() && sub.byte(0) >= 'a' && sub.byte(0) <= 'z' {
+                                                let cur_c = root.clone()
+                                                for _ in 0..3 {
+                                                    if pre_mod_reexports.get_view("${cur_c}.${sub}") is .Some(next_c) {
+                                                        cur_c = next_c.to_owned()
+                                                    } else {
+                                                        break
+                                                    }
+                                                }
+                                                if cur_c != root {
+                                                    let dot_rv = target_rv.find(".") catch { NotFound => target_rv.len() }
+                                                    if dot_rv < target_rv.len() {
+                                                        let tail_rv: view str = target_rv[(dot_rv + 1)..target_rv.len()]
+                                                        target_rv = "${cur_c}.${tail_rv}"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        file_sym_imports.insert(lnm, target_rv)
                                     } else {
                                         file_mod_aliases.insert(lnm.clone(), root.clone())
                                         if is_prelude {

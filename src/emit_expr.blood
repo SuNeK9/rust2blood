@@ -1164,6 +1164,23 @@ priv fn clean_turbofish_str(s: str) -> str {
     "${head}<${cleaned}>${tail}"
 }
 
+priv fn emit_collapsed_path_with_alias(mut ctx: EmitCtx, collapsed: str) {
+    let fparts = collapsed.split(".")
+    if fparts.len() == 3 && ctx.dep_crates.contains(fparts[0]) {
+        let key = "${fparts[0]}.${fparts[1]}"
+        let alias_head = resolve_alias_base(ctx, key)
+        if !alias_head.is_empty() {
+            ctx.out.push_str("${strip_generic_args(alias_head)}.${fparts[2]}")
+            return
+        }
+        if ctx.reexport_map.get_view(key) is .Some(re_v) {
+            ctx.out.push_str("${strip_generic_args(re_v.to_owned())}.${fparts[2]}")
+            return
+        }
+    }
+    ctx.out.push_str(collapsed)
+}
+
 priv fn emit_path(mut ctx: EmitCtx, raw: str) {
     if raw == "self" {
         ctx.out.push_str(ctx.self_ident)
@@ -1378,14 +1395,14 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
             if i == 0 && parts[i] == "Self" && !ctx.current_self_ty.is_empty() {
                 ctx.out.push_str(ctx.current_self_ty)
             } else if i == 0 && (parts[0].replace("-", "_") == ctx.opts.namespace_name || parts[0] == "crate") {
-                ctx.out.push_str(collapse_dep_crate_path(ctx, converted))
+                emit_collapsed_path_with_alias(mut ctx, collapse_dep_crate_path(ctx, converted))
                 return
             } else if i == 0 && ctx.dep_crates.contains(parts[0].replace("-", "_")) {
-                ctx.out.push_str(collapse_dep_crate_path(ctx, converted))
+                emit_collapsed_path_with_alias(mut ctx, collapse_dep_crate_path(ctx, converted))
                 return
             } else if i == 0 && ctx.dep_mod_aliases.get_view(parts[0]) is .Some(dcrate) {
                 let rest_path = "${dcrate}.${converted[(parts[0].len() + 1)..converted.len()]}"
-                ctx.out.push_str(collapse_dep_crate_path(ctx, rest_path))
+                emit_collapsed_path_with_alias(mut ctx, collapse_dep_crate_path(ctx, rest_path))
                 return
             } else if i == 0 && ctx.local_mod_aliases.contains(parts[0]) && !ctx.locals.contains_str(parts[0]) && parts.len() >= 2 && !parts[1].is_empty() {
                 // Skip local submodule prefix before imported type/enum/const/fn.

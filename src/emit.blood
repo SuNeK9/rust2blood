@@ -98,6 +98,7 @@ pub struct EmitCtx {
     pub mod_reexport_map: Map<str, str>
     pub local_def_set: Set<str>
     pub struct_impl_assocs: Map<str, Map<str, str>>
+    pub fn_param_assoc_substs: Map<str, str>
     pub is_foreign_impl: bool
     pub opts: TranspileOptions
 }
@@ -383,6 +384,7 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         mod_reexport_map: mod_rx_map
         local_def_set
         struct_impl_assocs: Map.new<str, Map<str, str>>()
+        fn_param_assoc_substs: Map.new<str, str>()
         is_foreign_impl: false
         opts: TranspileOptions {
             namespace_name: opts.namespace_name.clone()
@@ -634,13 +636,32 @@ priv fn EmitCtx.emit_type_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty
             return
         }
         .TraitObj { is_dyn: _, bound } => {
-            if is_any_trait_bound(span_str(ast.src, bound)) {
+            let bstr = span_str(ast.src, bound)
+            if is_any_trait_bound(bstr) {
                 ctx.out.push_str("std.ffi.Ptr<u8>")
                 return
+            }
+            if bstr.contains("Iterator") && bstr.contains("Item") && bstr.contains("=") {
+                let item_raw = extract_assoc_item_type(bstr)
+                if !item_raw.is_empty() {
+                    let norm_item = strip_lifetimes_in_bound(item_raw.replace("::", ".").replace("&mut ", "").replace("&", ""))
+                    let flat_item = flatten_bound_paths(ctx, norm_item)
+                    let qual_item = qualify_dep_ident(ctx, flat_item)
+                    ctx.out.push_str("Vec<")
+                    ctx.out.push_str(qual_item)
+                    ctx.out.push_byte('>')
+                    return
+                }
             }
         }
         .Path { path, args } => {
             let raw_path = span_str(ast.src, path)
+            if args.len == 0 && !ctx.fn_param_assoc_substs.is_empty() {
+                if ctx.fn_param_assoc_substs.get_view(raw_path) is .Some(mapped_assoc) {
+                    ctx.out.push_str(mapped_assoc)
+                    return
+                }
+            }
             if args.len == 0 && raw_path.starts_with("Self::") && !ctx.impl_assoc_types.is_empty() {
                 let tail_v: view str = raw_path[6..raw_path.len()]
                 if ctx.impl_assoc_types.get_view(tail_v.to_owned()) is .Some(target) {
@@ -761,7 +782,7 @@ priv fn EmitCtx.emit_type_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty
                     }
                 }
             } else if args.len > 0 {
-                // Recurse through generic arguments for `Option<b::Expr>`, `Vec<b::Stmt>`, etc.
+                // Recurse through generic arguments for std collections and user-defined generic types (`Option<b::Expr>`, `Wrap<b::Tok>`, etc.).
                 let base_name = escape_blood_ident(raw_path)
                 let is_known_generic = base_name == "Option" || base_name == "Result" || base_name == "Vec"
                     || base_name == "ThinVec" || base_name == "Map" || base_name == "HashMap"
@@ -769,6 +790,7 @@ priv fn EmitCtx.emit_type_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty
                     || base_name == "Set" || base_name == "HashSet" || base_name == "FxHashSet"
                     || base_name == "FxIndexSet" || base_name == "IndexSet" || base_name == "BTreeMap"
                     || base_name == "BTreeSet" || base_name == "VecDeque"
+                    || sema.structs.contains_str(base_name) || sema.enums.contains_str(base_name)
                 if is_known_generic {
                     let mapped_base = match base_name {
                         "ThinVec" | "VecDeque" => "Vec"
@@ -777,6 +799,7 @@ priv fn EmitCtx.emit_type_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty
                         "HashSet" | "FxHashSet" | "FxIndexSet" | "IndexSet" | "BTreeSet" => "Set"
                         _ => base_name
                     }
+                    let qbase = if ctx.dep_imports.get_view(mapped_base) is .Some(qimp) { qimp.to_owned() } else { mapped_base }
                     let abuf = std.bytes.Bytes.with_capacity(64)
                     let saved = std.mem.replace(mut ctx.out, abuf)
                     let emitted_a: u64 = 0
@@ -793,7 +816,7 @@ priv fn EmitCtx.emit_type_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty
                     }
                     let astr = ctx.out.to_str() catch { std.Malformed => "" }
                     ctx.out = saved
-                    ctx.out.push_str(mapped_base)
+                    ctx.out.push_str(qbase)
                     if !astr.is_empty() {
                         ctx.out.push_byte('<')
                         ctx.out.push_str(astr)
@@ -2349,7 +2372,12 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
     }
     let imp = ast.impls[impl_id.to_u64()]
     let raw_target_ty = if imp.target_ty != NO_ID {
-        map_rust_type(ast, sema, imp.target_ty)
+        let tbuf = std.bytes.Bytes.with_capacity(64)
+        let saved_t = std.mem.replace(mut ctx.out, tbuf)
+        ctx.emit_type(ast, sema, imp.target_ty)
+        let rendered_t = ctx.out.to_str() catch { std.Malformed => "Unknown" }
+        ctx.out = saved_t
+        rendered_t
     } else {
         "Unknown"
     }
@@ -2760,6 +2788,52 @@ priv fn flatten_bound_paths(ctx: EmitCtx, bound: str) -> str {
     out.to_str() catch { std.Malformed => norm }
 }
 
+priv fn collect_param_assocs_in_ty(ctx: EmitCtx, ast: Ast, sema: SemaResult, ty_id: u32, gparams: Set<str>, mut out_substs: Map<str, str>, mut out_names: Vec<str>, mut seen_names: Set<str>) {
+    if ty_id == NO_ID || ty_id.to_u64() >= ast.tys.len() {
+        return
+    }
+    match ast.tys[ty_id.to_u64()].kind {
+        .Ref { is_mut: _, inner } => collect_param_assocs_in_ty(ctx, ast, sema, inner, gparams, mut out_substs, mut out_names, mut seen_names)
+        .Slice { elem } => collect_param_assocs_in_ty(ctx, ast, sema, elem, gparams, mut out_substs, mut out_names, mut seen_names)
+        .Array { elem, len_expr: _ } => collect_param_assocs_in_ty(ctx, ast, sema, elem, gparams, mut out_substs, mut out_names, mut seen_names)
+        .Tuple { elems } => {
+            for i in 0..elems.len {
+                let idx = (elems.start + i).to_u64()
+                if idx < ast.id_pool.len() {
+                    collect_param_assocs_in_ty(ctx, ast, sema, ast.id_pool[idx], gparams, mut out_substs, mut out_names, mut seen_names)
+                }
+            }
+        }
+        .Path { path, args } => {
+            let rp = span_str(ast.src, path)
+            if args.len == 0 && rp.contains("::") {
+                let sep = rp.find("::") catch { NotFound => rp.len() }
+                if sep > 0 && sep + 2 < rp.len() {
+                    let head_v: view str = rp[0..sep]
+                    let tail_v: view str = rp[(sep + 2)..rp.len()]
+                    let head = head_v.trim()
+                    let tail = tail_v.trim()
+                    if head != "Self" && !tail.contains("::") && gparams.contains(head) && !tail.is_empty() && tail.byte(0) >= 'A' && tail.byte(0) <= 'Z' && !sema.structs.contains_str(tail) && !sema.enums.contains_str(tail) && !ctx.local_def_set.contains(tail) && !ctx.dep_imports.contains_str(tail) {
+                        let safe = safe_trait_assoc_name(tail)
+                        out_substs.insert(rp.clone(), safe.clone())
+                        if !seen_names.contains(safe) {
+                            let _ = seen_names.insert(safe.clone())
+                            out_names.push(safe)
+                        }
+                    }
+                }
+            }
+            for i in 0..args.len {
+                let idx = (args.start + i).to_u64()
+                if idx < ast.id_pool.len() {
+                    collect_param_assocs_in_ty(ctx, ast, sema, ast.id_pool[idx], gparams, mut out_substs, mut out_names, mut seen_names)
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 priv fn emit_merged_generics(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, owner_ty: str, owner_generics: IdRange, fn_generics: IdRange, where_bounds: Map<str, str>) {
     let seen = Set.new<str>()
     let items: Vec<(str, str)> = []
@@ -2794,6 +2868,13 @@ priv fn emit_merged_generics(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, owner
                 }
             }
             items.push((ename, bound))
+        }
+    }
+    for (_, lifted_nm) in ctx.fn_param_assoc_substs.entries() {
+        let lclean = lifted_nm.clone()
+        if !lclean.is_empty() && !seen.contains(lclean) {
+            let _ = seen.insert(lclean.clone())
+            items.push((lclean, ""))
         }
     }
     if items.is_empty() {
@@ -2920,6 +3001,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     ctx.locals = Map.new<str, str>()
     ctx.mut_vars = Set.new<str>()
     ctx.fn_bound_substs = Map.new<str, str>()
+    ctx.fn_param_assoc_substs = Map.new<str, str>()
     ctx.into_params = Set.new<str>()
     ctx.destructured_params = []
     let saved_fn_name = ctx.current_fn_name.clone()
@@ -2940,6 +3022,43 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
         }
     }
     ctx.self_ident = if has_val_param && !owner_ty.is_empty() { "this" } else { "val" }
+    let gparam_set = Set.new<str>()
+    for gi in 0..owner_generics.len {
+        let gidx = (owner_generics.start + gi).to_u64()
+        if gidx < ast.id_pool.len() {
+            let gid = ast.id_pool[gidx]
+            if gid.to_u64() < ast.generic_params.len() && !ast.generic_params[gid.to_u64()].is_const {
+                let _ = gparam_set.insert(span_str(ast.src, ast.generic_params[gid.to_u64()].name))
+            }
+        }
+    }
+    for gi in 0..fn_d.generics.len {
+        let gidx = (fn_d.generics.start + gi).to_u64()
+        if gidx < ast.id_pool.len() {
+            let gid = ast.id_pool[gidx]
+            if gid.to_u64() < ast.generic_params.len() && !ast.generic_params[gid.to_u64()].is_const {
+                let _ = gparam_set.insert(span_str(ast.src, ast.generic_params[gid.to_u64()].name))
+            }
+        }
+    }
+    if !gparam_set.is_empty() {
+        let param_assocs = Map.new<str, str>()
+        let lifted_names: Vec<str> = []
+        let lifted_seen = Set.new<str>()
+        for pi in 0..fn_d.params.len {
+            let pidx = (fn_d.params.start + pi).to_u64()
+            if pidx < ast.id_pool.len() {
+                let pid = ast.id_pool[pidx]
+                if pid.to_u64() < ast.params.len() && ast.params[pid.to_u64()].ty != NO_ID {
+                    collect_param_assocs_in_ty(ctx, ast, sema, ast.params[pid.to_u64()].ty, gparam_set, mut param_assocs, mut lifted_names, mut lifted_seen)
+                }
+            }
+        }
+        if fn_d.ret_ty != NO_ID {
+            collect_param_assocs_in_ty(ctx, ast, sema, fn_d.ret_ty, gparam_set, mut param_assocs, mut lifted_names, mut lifted_seen)
+        }
+        ctx.fn_param_assoc_substs = param_assocs
+    }
     for gi in 0..fn_d.generics.len {
         let gidx = (fn_d.generics.start + gi).to_u64()
         if gidx < ast.id_pool.len() {
