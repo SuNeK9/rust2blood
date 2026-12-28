@@ -517,6 +517,15 @@ pub fn replace_self_ty(s: str, self_ty: str) -> str {
 }
 
 pub fn EmitCtx.emit_type(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty_id: u32) {
+    let tbuf = std.bytes.Bytes.with_capacity(64)
+    let saved_out = std.mem.replace(mut ctx.out, tbuf)
+    ctx.emit_type_inner(ast, sema, ty_id)
+    let rendered = ctx.out.to_str() catch { std.Malformed => "()" }
+    ctx.out = saved_out
+    ctx.out.push_str(unwrap_cow_in_type_str(strip_self_crate_prefix(ctx, rendered)))
+}
+
+priv fn EmitCtx.emit_type_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty_id: u32) {
     if ty_id == NO_ID || ty_id.to_u64() >= ast.tys.len() {
         ctx.out.push_str("()")
         return
@@ -3387,6 +3396,10 @@ priv fn register_enum_wildcard_variants(mut ctx: EmitCtx, sema: SemaResult, root
 }
 
 priv fn parse_use_tree_into(mut ctx: EmitCtx, sema: SemaResult, prefix: str, tree: str, root_crate: str) {
+    parse_use_tree_into_rel(mut ctx, sema, prefix, tree, root_crate, false)
+}
+
+priv fn parse_use_tree_into_rel(mut ctx: EmitCtx, sema: SemaResult, prefix: str, tree: str, root_crate: str, is_crate_rel: bool) {
     let t = tree.trim()
     if t.is_empty() {
         return
@@ -3492,13 +3505,13 @@ priv fn parse_use_tree_into(mut ctx: EmitCtx, sema: SemaResult, prefix: str, tre
                 else if b == '}' && sub_depth > 0 { sub_depth -= 1 }
                 else if b == ',' && sub_depth == 0 {
                     let part_v: view str = inner[start..i]
-                    parse_use_tree_into(mut ctx, sema, next_prefix, part_v.trim(), root_crate)
+                    parse_use_tree_into_rel(mut ctx, sema, next_prefix, part_v.trim(), root_crate, is_crate_rel)
                     start = i + 1
                 }
             }
             if start < inner.len() {
                 let tail_v: view str = inner[start..inner.len()]
-                parse_use_tree_into(mut ctx, sema, next_prefix, tail_v.trim(), root_crate)
+                parse_use_tree_into_rel(mut ctx, sema, next_prefix, tail_v.trim(), root_crate, is_crate_rel)
             }
         }
         return
@@ -3563,7 +3576,7 @@ priv fn parse_use_tree_into(mut ctx: EmitCtx, sema: SemaResult, prefix: str, tre
             ctx.dep_mod_aliases.insert(local_name.clone(), root_crate.clone())
         }
     }
-    if !is_local_symbol(sema, local_name) {
+    if !is_local_symbol(sema, local_name) && !(is_crate_rel && ctx.local_def_set.contains(local_name)) {
         let key = "${root_crate}.${escape_blood_ident(orig_name)}"
         if ctx.reexport_map.get_view(key) is .Some(target) {
             ctx.dep_imports.insert(local_name, target.to_owned())
@@ -3651,12 +3664,12 @@ priv fn register_use_dep_imports(mut ctx: EmitCtx, sema: SemaResult, use_path: s
                 let leaf_check = strip_self_prefix(tail)
                 let is_local_hit = !leaf_check.is_empty() && !leaf_check.contains("{") && !leaf_check.contains("*") && ctx.local_def_set.contains(leaf_check)
                 if !is_local_hit {
-                    parse_use_tree_into(mut ctx, sema, "", tail, target_root)
+                    parse_use_tree_into_rel(mut ctx, sema, "", tail, target_root, true)
                     return
                 }
             }
         }
-        parse_use_tree_into(mut ctx, sema, "", rest_c, ctx.opts.namespace_name)
+        parse_use_tree_into_rel(mut ctx, sema, "", rest_c, ctx.opts.namespace_name, true)
         return
     }
     if !ctx.dep_crates.contains(root) {

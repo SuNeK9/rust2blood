@@ -904,3 +904,41 @@ test "e2e wave 40 local def guard prelude crate alias mod reexport and alias met
         assert ws_rep.check_ok
     }
 }
+
+test "e2e wave 41 braced local def guard bare alias lit default param and mod glob" {
+    provide { std.sys.Host } {
+        let base = "/tmp/r2b_wave41_ws_test"
+        let in_dir = "${base}/in"
+        let out_dir = "${base}/out"
+        let a_src = "${in_dir}/crate_a/src"
+        let b_src = "${in_dir}/crate_b/src"
+        let c_src = "${in_dir}/crate_c/src"
+        let c_sub = "${c_src}/sub"
+        std.sys.Fs.make_dir_all(a_src) catch { _ => {} }
+        std.sys.Fs.make_dir_all(b_src) catch { _ => {} }
+        std.sys.Fs.make_dir_all(c_sub) catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[workspace]\nmembers = [\"crate_a\", \"crate_b\", \"crate_c\"]\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_a/Cargo.toml", "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\n") catch { _ => {} }
+        std.sys.write_text("${a_src}/lib.rs", "pub mod solve;\npub mod helpers;\npub struct Clause<T> { pub x: T }\n") catch { _ => {} }
+        std.sys.write_text("${a_src}/solve.rs", "pub struct DepItem { pub d: u32 }\n") catch { _ => {} }
+        std.sys.write_text("${a_src}/helpers.rs", "pub fn helper_ok(x: u32) -> u32 { x }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_b/Cargo.toml", "[package]\nname = \"crate_b\"\nversion = \"0.1.0\"\n[dependencies]\ncrate_a = { path = \"../crate_a\" }\n") catch { _ => {} }
+        std.sys.write_text("${b_src}/lib.rs", "use crate_a as a;\npub type MyClause = a::Clause<u32>;\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_c/Cargo.toml", "[package]\nname = \"crate_c\"\nversion = \"0.1.0\"\n[dependencies]\ncrate_a = { path = \"../crate_a\" }\ncrate_b = { path = \"../crate_b\" }\n") catch { _ => {} }
+        std.sys.write_text("${c_src}/lib.rs", "pub mod sub;\nmod child;\nuse crate_a::solve;\npub struct LocalCtx { pub v: u32 }\n") catch { _ => {} }
+        std.sys.write_text("${c_sub}/mod.rs", "pub use crate_a::helpers::*;\n") catch { _ => {} }
+        std.sys.write_text("${c_src}/child.rs", "use crate::solve::{LocalCtx, DepItem};\nuse crate_b::MyClause;\nuse crate::sub::helper_ok;\npub fn f(l: LocalCtx, d: DepItem) -> u32 { l.v + d.d + helper_ok(1) }\npub fn mk() -> MyClause { MyClause { x: 1 } }\n") catch { _ => {} }
+
+        let ws_rep = run_workspace(in_dir, out_dir, WorkspaceOptions {
+            namespace_name: "ws_root",
+            check: true,
+        }) catch { _ => { assert false; return } }
+        let code_c = std.sys.Fs.read_text("${out_dir}/crate_c/src/child.blood") catch { _ => "" }
+        assert code_c.contains("l: LocalCtx")
+        assert !code_c.contains("crate_a.LocalCtx")
+        assert code_c.contains("d: crate_a.DepItem")
+        assert code_c.contains("crate_a.helper_ok(1)")
+        assert code_c.contains("crate_a.Clause { x: 1 }")
+        assert ws_rep.check_ok
+    }
+}

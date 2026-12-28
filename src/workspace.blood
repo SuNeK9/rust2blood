@@ -1016,7 +1016,34 @@ priv fn ws_is_prelude_file(rel: str) -> bool {
         || rel == "prelude.rs" || rel.ends_with("/prelude.rs")
 }
 
-priv fn ws_extract_type_alias_params(ast: Ast, sema: SemaResult, ta: TypeAliasDecl) -> (Vec<str>, Vec<str>) {
+priv fn ws_qualify_default_param(raw: str, file_mod_aliases: Map<str, str>, file_sym_imports: Map<str, str>, member_set: Set<str>) -> str {
+    let cleaned = strip_lifetimes_in_bound(raw.trim())
+    if cleaned.is_empty() {
+        return ""
+    }
+    if cleaned.contains("::") {
+        let sep = cleaned.find("::") catch { NotFound => cleaned.len() }
+        if sep < cleaned.len() {
+            let head_v: view str = cleaned[0..sep]
+            let head = head_v.trim().replace("-", "_")
+            let dcrate = if member_set.contains(head) {
+                head
+            } else if file_mod_aliases.get_view(head) is .Some(mc) {
+                mc.to_owned()
+            } else {
+                ""
+            }
+            if !dcrate.is_empty() {
+                return "${dcrate}.${escape_blood_ident(strip_self_prefix(cleaned))}"
+            }
+        }
+    } else if file_sym_imports.get_view(cleaned) is .Some(qsym) {
+        return qsym.to_owned()
+    }
+    cleaned
+}
+
+priv fn ws_extract_type_alias_params(ast: Ast, sema: SemaResult, ta: TypeAliasDecl, file_mod_aliases: Map<str, str>, file_sym_imports: Map<str, str>, member_set: Set<str>) -> (Vec<str>, Vec<str>) {
     let params: Vec<str> = []
     let param_names: Vec<str> = []
     let raw_head = span_str(ast.src, Span { start: ta.name.end, end: ta.span.end })
@@ -1057,7 +1084,7 @@ priv fn ws_extract_type_alias_params(ast: Ast, sema: SemaResult, ta: TypeAliasDe
                 param_names.push(pname.clone())
                 if eqp < p.len() {
                     let dv: view str = p[(eqp + 1)..p.len()]
-                    let dclean = strip_lifetimes_in_bound(dv.trim())
+                    let dclean = ws_qualify_default_param(dv.trim(), file_mod_aliases, file_sym_imports, member_set)
                     params.push("${pname}=${dclean}")
                 } else {
                     params.push(pname)
@@ -1471,16 +1498,21 @@ pub fn run_workspace(
                                         ws_collect_explicit_enum_vars(rest_v.trim(), "", mpkg, mpkg, true, mut pre_var_list)
                                     } else if root != mpkg && member_set.contains(root) {
                                         ws_collect_explicit_enum_vars(rest_v.trim(), "", mpkg, root, false, mut pre_var_list)
-                                        let tmp_rx = Map.new<str, str>()
-                                        let tmp_gl: Vec<str> = []
-                                        ws_collect_pub_use_syms(rest_v.trim(), mpkg, root, mut tmp_rx, mut tmp_gl)
-                                        for (rk, rv) in tmp_rx.entries() {
-                                            let dot = rk.find(".") catch { NotFound => rk.len() }
-                                            if dot < rk.len() {
-                                                let lv: view str = rk[(dot + 1)..rk.len()]
-                                                let lvs = lv.to_owned()
-                                                if !lvs.is_empty() {
-                                                    pre_imp_list.push("${lvs}=${rv}")
+                                        let rest_trim = rest_v.trim()
+                                        if rest_trim == "*" || rest_trim.ends_with("::*") {
+                                            pre_imp_list.push("__GLOB_IMPORT__:${root}")
+                                        } else {
+                                            let tmp_rx = Map.new<str, str>()
+                                            let tmp_gl: Vec<str> = []
+                                            ws_collect_pub_use_syms(rest_trim, mpkg, root, mut tmp_rx, mut tmp_gl)
+                                            for (rk, rv) in tmp_rx.entries() {
+                                                let dot = rk.find(".") catch { NotFound => rk.len() }
+                                                if dot < rk.len() {
+                                                    let lv: view str = rk[(dot + 1)..rk.len()]
+                                                    let lvs = lv.to_owned()
+                                                    if !lvs.is_empty() {
+                                                        pre_imp_list.push("${lvs}=${rv}")
+                                                    }
                                                 }
                                             }
                                         }
@@ -1491,7 +1523,7 @@ pub fn run_workspace(
                             if ta_id.to_u64() < ast.type_aliases.len() {
                                 let ta = ast.type_aliases[ta_id.to_u64()]
                                 if ta.ty != NO_ID {
-                                    let (tparams, tnames) = ws_extract_type_alias_params(ast, sema, ta)
+                                    let (tparams, tnames) = ws_extract_type_alias_params(ast, sema, ta, file_mod_aliases, file_sym_imports, member_set)
                                     let anm = escape_blood_ident(span_str(ast.src, ta.name))
                                     let rhs = strip_lifetimes_in_bound(ws_alias_type_str(ast, sema, ta.ty, file_mod_aliases, file_sym_imports, member_set))
                                     if !rhs.is_empty() && !rhs.contains("Self") && rhs != anm && rhs != "_" {
@@ -1876,7 +1908,23 @@ pub fn run_workspace(
             let pm_list: Vec<str> = []
             if crate_prelude_imports.get_view(mpkg) is .Some(pi) {
                 for idx in 0..pi.len() {
-                    pre_imps.push(pi[idx].clone())
+                    let entry = pi[idx]
+                    if entry.starts_with("__GLOB_IMPORT__:") {
+                        let plen: u64 = 16
+                        let gcrate_v: view str = entry[plen..entry.len()]
+                        let gcrate = gcrate_v.to_owned()
+                        if crate_def_lists.get_view(gcrate) is .Some(glist) {
+                            for gli in 0..glist.len() {
+                                let gsym = glist[gli]
+                                let self_has = if crate_defs.get_view(mpkg) is .Some(sdefs) { sdefs.contains(gsym) } else { false }
+                                if !self_has {
+                                    pre_imps.push("${gsym}=${gcrate}.${gsym}")
+                                }
+                            }
+                        }
+                    } else {
+                        pre_imps.push(entry.clone())
+                    }
                 }
             }
             if crate_prelude_variants.get_view(mpkg) is .Some(pv) {

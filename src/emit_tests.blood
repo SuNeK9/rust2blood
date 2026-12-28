@@ -3091,3 +3091,36 @@ test "emit and e2e blood check wave 40 f16 f128 size_of align_of and for variant
         check_emitted_pkg("wave40_floats_sizeof_for_variant", src)?
     }
 }
+
+test "emit and e2e blood check wave 41 for bind subpat iter zip and priv strip" {
+    let src = """
+    pub enum MyEnum { Pair(i32, i32) }
+
+    pub fn walk_bind(items: Vec<(MyEnum, u32)>) -> i32 {
+        let mut s = 0;
+        for &(item @ MyEnum::Pair(a, _), _tag) in items {
+            let _ = a;
+            s += a;
+        }
+        s
+    }
+
+    pub fn iter_helpers() -> Vec<i32> {
+        let _: Vec<i32> = std::iter::empty::<i32>();
+        let _: Vec<i32> = iter::once(1);
+        iter::once(1)
+    }
+
+    pub struct PrivData { pub v: i32 }
+    pub struct Wrap<T> { pub inner: T }
+    pub enum ParentId { Import(Wrap<PrivData>) }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions { namespace_name: "my_pkg" })
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("else { continue }")
+    assert out.code.contains("Wrap<PrivData>")
+    assert !out.code.contains("my_pkg.PrivData")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave41_for_bind_iter_priv", src)?
+    }
+}
