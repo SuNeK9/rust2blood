@@ -414,6 +414,53 @@ pub fn EmitCtx.emit_type(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty_id: u3
         ctx.out.push_str("()")
         return
     }
+    // Preserve crate/submodule alias prefixes (e.g. `b::Stmt`) before `map_rust_type` strips `::`.
+    if ast.tys[ty_id.to_u64()].kind is .Path { path, args } {
+        let raw_path = span_str(ast.src, path)
+        if raw_path.contains("::") {
+            let sep = raw_path.find("::") catch { NotFound => raw_path.len() }
+            if sep < raw_path.len() {
+                let head_v: view str = raw_path[0..sep]
+                let head = head_v.trim().replace("-", "_")
+                let dcrate = if ctx.dep_crates.contains(head) {
+                    head.clone()
+                } else if ctx.dep_mod_aliases.get_view(head) is .Some(mapped_c) {
+                    mapped_c.to_owned()
+                } else {
+                    ""
+                }
+                if !dcrate.is_empty() {
+                    let leaf = strip_self_prefix(raw_path)
+                    let qkey = "${dcrate}.${escape_blood_ident(leaf)}"
+                    let resolved = resolve_reexport_key(ctx, qkey)
+                    if args.len == 0 {
+                        ctx.out.push_str(resolved)
+                        return
+                    }
+                    let abuf = std.bytes.Bytes.with_capacity(64)
+                    let saved = std.mem.replace(mut ctx.out, abuf)
+                    let emitted_a: u64 = 0
+                    for ai in 0..args.len {
+                        let aidx = (args.start + ai).to_u64()
+                        if aidx < ast.id_pool.len() {
+                            let aid = ast.id_pool[aidx]
+                            if aid != NO_ID && aid.to_u64() < ast.tys.len() {
+                                if emitted_a > 0 { ctx.out.push_str(", ") }
+                                ctx.emit_type(ast, sema, aid)
+                                emitted_a += 1
+                            }
+                        }
+                    }
+                    let astr = ctx.out.to_str() catch { std.Malformed => "" }
+                    ctx.out = saved
+                    let combined = if astr.is_empty() { resolved } else { "${resolved}<${astr}>" }
+                    let cleaned_c = strip_lifetimes_in_bound(combined)
+                    ctx.out.push_str(expand_generic_type_aliases(ctx, cleaned_c))
+                    return
+                }
+            }
+        }
+    }
     let raw_mapped = map_rust_type(ast, sema, ty_id)
     let no_lt = strip_lifetimes_in_bound(raw_mapped)
     let cleaned = no_lt.replace("<impl ", "<").replace(", impl ", ", ").replace("<dyn ", "<").replace(", dyn ", ", ")
@@ -1601,6 +1648,13 @@ priv fn emit_param_list(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, params: Id
                     fn_sig.to_owned()
                 } else if bty == "Self" && !clean_self_ty.is_empty() {
                     clean_self_ty.clone()
+                } else if p.ty != NO_ID {
+                    let tbuf = std.bytes.Bytes.with_capacity(32)
+                    let saved = std.mem.replace(mut ctx.out, tbuf)
+                    ctx.emit_type(ast, sema, p.ty)
+                    let ts = ctx.out.to_str() catch { std.Malformed => bty.clone() }
+                    ctx.out = saved
+                    ts
                 } else {
                     bty
                 }
@@ -2038,7 +2092,11 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     ctx.current_fn_has_fail = !sig_fails.is_empty()
     ctx.blocked_reason = ""
     let ret_str = if fn_d.ret_ty != NO_ID {
-        let r = qualify_dep_ident(ctx, subst_impl_assoc_types(ctx, expand_generic_type_aliases(ctx, strip_lifetimes_in_bound(map_rust_type(ast, sema, fn_d.ret_ty)))))
+        let rbuf = std.bytes.Bytes.with_capacity(32)
+        let saved_r = std.mem.replace(mut ctx.out, rbuf)
+        ctx.emit_type(ast, sema, fn_d.ret_ty)
+        let r = ctx.out.to_str() catch { std.Malformed => "" }
+        ctx.out = saved_r
         if r == "Self" && !owner_ty.is_empty() {
             owner_ty.clone()
         } else if !owner_ty.is_empty() && r.contains("Self") {

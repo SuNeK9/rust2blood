@@ -1178,6 +1178,22 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
             return
         }
         if parts.len() == 2 {
+            let alias_rhs = if ctx.non_generic_aliases.get_view(parts[0]) is .Some(ng) {
+                ng.to_owned()
+            } else if ctx.generic_aliases.get_view(parts[0]) is .Some(ga) {
+                ga.rhs.clone()
+            } else {
+                ""
+            }
+            if !alias_rhs.is_empty() {
+                let base_rhs = strip_generic_args(alias_rhs)
+                if !base_rhs.is_empty() {
+                    ctx.out.push_str(base_rhs)
+                    ctx.out.push_byte('.')
+                    ctx.out.push_str(escape_blood_ident(parts[1]))
+                    return
+                }
+            }
             let owner = if parts[0] == "Self" && !ctx.current_self_ty.is_empty() {
                 ctx.current_self_ty.clone()
             } else {
@@ -1531,6 +1547,17 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
             return
         }
         "Cow::Borrowed" | "Cow::Owned" | "std::borrow::Cow::Borrowed" | "std::borrow::Cow::Owned" | "alloc::borrow::Cow::Borrowed" | "alloc::borrow::Cow::Owned" => {
+            emit_arg_list(mut ctx, ast, sema, args, "")
+            return
+        }
+        "env::var" | "env::var_os" | "std::env::var" | "std::env::var_os" => {
+            ctx.current_fn_uses_env = true
+            ctx.out.push_str("std.sys.Env.var(")
+            emit_arg_list(mut ctx, ast, sema, args, "")
+            ctx.out.push_byte(')')
+            return
+        }
+        "PathBuf::from" | "path::PathBuf::from" | "std::path::PathBuf::from" | "Path::new" | "path::Path::new" | "std::path::Path::new" => {
             emit_arg_list(mut ctx, ast, sema, args, "")
             return
         }
@@ -1979,6 +2006,9 @@ priv fn emit_struct_lit(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, path: Span
         let parts = converted.split(".")
         if parts.len() >= 1 && ctx.dep_crates.contains(parts[0].replace("-", "_")) {
             ctx.out.push_str(collapse_dep_crate_path(ctx, converted))
+        } else if parts.len() >= 2 && ctx.dep_mod_aliases.get_view(parts[0]) is .Some(dcrate) {
+            let rest_path = "${dcrate}.${converted[(parts[0].len() + 1)..converted.len()]}"
+            ctx.out.push_str(collapse_dep_crate_path(ctx, rest_path))
         } else {
             for i in 0..parts.len() {
                 if i > 0 {

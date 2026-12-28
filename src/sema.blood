@@ -330,9 +330,13 @@ priv fn map_rust_type_depth(ast: Ast, sema: SemaResult, ty_id: u32, depth: u32) 
             buf.push_str(map_rust_type_depth(ast, sema, ret, depth + 1))
             buf.to_str() catch { Malformed => "() -> ()" }
         }
-        .RawPtr { is_mut: _, inner } => {
+        .RawPtr { is_mut, inner } => {
             let e = map_rust_type_depth(ast, sema, inner, depth + 1)
-            format_generic_1("std.Ptr", e)
+            if is_mut {
+                format_generic_1("std.ffi.MutPtr", e)
+            } else {
+                format_generic_1("std.ffi.Ptr", e)
+            }
         }
         .TraitObj { is_dyn: _, bound } => {
             trait_obj_name(span_str(ast.src, bound))

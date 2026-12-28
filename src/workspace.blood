@@ -791,7 +791,7 @@ priv fn ws_qualify_alias_rhs(rhs: str, crate_name: str, defs: Set<str>, params: 
             }
             let tok_v: view str = rhs[i..j]
             let tok = tok_v.to_owned()
-            if !prev_dot && !ws_contains(params, tok) && defs.contains(tok) {
+            if !prev_dot && ws_is_upper_ident(tok) && !ws_contains(params, tok) && defs.contains(tok) {
                 out.push_str(crate_name)
                 out.push_byte('.')
             }

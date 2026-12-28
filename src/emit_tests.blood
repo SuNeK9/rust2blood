@@ -2436,3 +2436,33 @@ test "emit and e2e blood check wave 25 std wrappers controlflow cow hasher sized
     assert out.code.contains("\"hi\"")
     assert !out.code.contains("RegionConstraint<u32><")
 }
+
+test "emit and e2e blood check wave 26 raw ptr env var pathbuf and alias static call" {
+    let src = """
+    pub fn ptrs(a: *const u32, b: *mut u32) -> (std::ffi::Ptr<u32>, std::ffi::MutPtr<u32>) {
+        (a, b)
+    }
+
+    pub fn env_and_path() -> str {
+        let _ = std::env::var("HOME");
+        path::PathBuf::from("a")
+    }
+
+    pub struct MyStruct { pub x: u32 }
+    impl MyStruct {
+        pub fn new() -> MyStruct { MyStruct { x: 1 } }
+    }
+    pub type Alias = MyStruct;
+    pub fn make_via_alias() -> MyStruct {
+        Alias::new()
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {
+        dep_type_aliases: ["cur.Alias||MyStruct"],
+    })
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("a: std.ffi.Ptr<u32>")
+    assert out.code.contains("b: std.ffi.MutPtr<u32>")
+    assert out.code.contains("std.sys.Env.var(\"HOME\")")
+    assert out.code.contains("MyStruct.new()")
+}
