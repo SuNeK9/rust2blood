@@ -1,0 +1,8 @@
+.blood/
+target/
+*.o
+*.a
+*.so
+*.dylib
+rust2blood
+/tmp-out/
