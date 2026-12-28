@@ -2,6 +2,18 @@
 
 All notable changes to `rust2blood` are documented in this file.
 
+## [v0.1.1] - 2026-12-28
+
+### Added & Hardened
+- **Parser hardening (`100.00%` of `rust-lang/rust/compiler/`):** All `2,285 / 2,285` `.rs` files (`43 MB`) in `rust-lang/rust/compiler/` parse with `0` parse errors and `0` crashes in `0.68s` (`24,947` translated functions); `3,048 / 3,079` (`99.0%`) files in Rust `1.101.0` `library/` parse cleanly with `0` crashes. Covers Rust 2024 `gen`/`yield`, `try {}`, `&raw const`/`&raw mut`, base-less struct update `Foo { a, .. }`, default struct/enum fields, trait aliases, `for i in 0.. { ... }`, match guard struct literals, half-open range patterns, macro patterns, `final` method modifier, local `macro`, `for<'a>`, variadics `...`, `<<`/`>>` generic splitting, `x.0.0`, `&&` refs in types/patterns/exprs, and shebang lines.
+- **Emitter & Blood `v0.0.25` codegen fixes (Issues #22–#25):**
+  - `#22`: Lower `impl Iterator<Item = T>` (and `ExactSizeIterator`/`DoubleEndedIterator`/`IntoIterator`) to `Vec<T>`, plus `std::iter::once(x)` -> `[x]` and `empty()` -> `[]`.
+  - `#23`: Fold Rust string literal line continuations (`\` + newline + horizontal whitespace) cleanly for Blood `v0.0.25`.
+  - `#24`: Mangle non-identifier `impl` self types (`[u8]`, `()`, tuples) into valid free-function names (`slice_u8_*`, `unit_*`, `tuple_*`).
+  - `#25`: Lower logging macros (`info!`, `debug!`, `trace!`, `warn!`, `error!`, bare or `log::`/`tracing::`-qualified) to `()` instead of collapsing enclosing function bodies.
+  - Emit bare `None` patterns as `.None`, remove inline trailing `//` comments from `panic!`/`unreachable!`/`todo!`/`unimplemented!`, convert `::` -> `.` in generic bounds, sanitize non-ident parameter patterns to `_arg_N`, and keep `// TODO(rust2blood):` comments single-line.
+- **Repository hygiene:** Added `.gitattributes` marking `benches/**` as `linguist-vendored` and `system.lock` as `linguist-generated=true`.
+
 ## [v0.1.0] - 2026-12-28
 
 Initial release of **rust2blood** — a 100% Pure-Blood (`v0.0.25`) Rust 1.101.0 (Edition 2024) → Blood transpiler, multi-file workspace migrator, multi-host C-ABI bridge generator, and differential verifier (`14,533` LOC across `22` `.blood` files, `60/60` passing tests, `1.41 MiB` single native binary).
