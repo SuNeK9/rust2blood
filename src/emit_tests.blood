@@ -2023,3 +2023,76 @@ test "e2e blood check wave 16 tuple struct ctor in if and same file dup dedup" {
         check_emitted_pkg("wave16_check_fixes", src)?
     }
 }
+
+test "emit wave 17 self replace reserved methods flat namespace dedup and balanced slice bracket" {
+    let src = """
+    pub enum Mode { A, B }
+    impl Mode {
+        pub fn id(self) -> Self {
+            let x: Self = match self {
+                Self::A => Self::A,
+                Self::B => Self::B,
+            };
+            x
+        }
+        pub fn copy(self) -> Self { self }
+        pub fn clone(&self) -> Self { *self }
+        pub fn to_owned(&self) -> Self { *self }
+    }
+
+    pub struct ThreadLocalIndex { pub v: u32 }
+    pub const ThreadLocalIndex: ThreadLocalIndex = ThreadLocalIndex { v: 1 };
+
+    pub const parse_bool: i32 = 1;
+    pub fn parse_bool() -> i32 { 2 }
+
+    pub trait Def {
+        fn has_safety_invariants(&self) -> bool;
+    }
+    impl Def {
+        pub fn has_safety_invariants(&self) -> bool { true }
+    }
+
+    pub fn balanced_slice(xs: Vec<&'a [Item<'tcx>]>) -> Vec<&'a [Item<'tcx>]> {
+        xs
+    }
+    """
+    let out = transpile_source(src, TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("Mode.A => Mode.A")
+    assert out.code.contains("let x: Mode =")
+    assert out.code.contains("pub fn Mode.rust_copy(")
+    assert out.code.contains("pub fn Mode.rust_clone(")
+    assert out.code.contains("pub fn Mode.rust_to_owned(")
+    assert out.code.contains("pub const ThreadLocalIndex_CONST:")
+    assert out.code.contains("pub fn parse_bool_fn(")
+    assert out.code.contains("Def.has_safety_invariants_")
+    assert out.code.contains("Vec<[Item]>")
+}
+
+test "e2e blood check wave 17 self pat reserved methods flat namespace dedup" {
+    let src = """
+    pub enum Mode { A, B }
+    impl Mode {
+        pub fn id(self) -> Self {
+            let x: Self = match self {
+                Self::A => Self::A,
+                Self::B => Self::B,
+            };
+            x
+        }
+        pub fn copy(self) -> Self { self }
+        pub fn clone(&self) -> Self { self }
+        pub fn to_owned(&self) -> Self { self }
+    }
+
+    pub struct ThreadLocalIndex { pub v: u32 }
+    pub const ThreadLocalIndex: ThreadLocalIndex = ThreadLocalIndex { v: 1 };
+
+    pub const parse_bool: i32 = 1;
+    pub fn parse_bool() -> i32 { 2 }
+    """
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave17_check_fixes", src)?
+    }
+}

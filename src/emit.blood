@@ -383,6 +383,32 @@ pub fn strip_lifetimes_in_bound(raw: str) -> str {
         prev = s.clone()
         s = s.replace("<, ", "<").replace("<,", "<").replace(", ,", ",").replace(",,", ",").replace(", >", ">").replace(",>", ">").replace("<>", "").replace("<impl ", "<").replace(", impl ", ", ").replace("<dyn ", "<").replace(", dyn ", ", ")
     }
+    // Guarantee any `[` opened inside `<...>` is closed before matching `>`
+    let b_open: i64 = 0
+    for j in 0..s.len() {
+        let ch = s.byte(j)
+        if ch == '[' { b_open += 1 }
+        else if ch == ']' { b_open -= 1 }
+    }
+    if b_open > 0 {
+        let fix = std.bytes.Bytes.with_capacity(s.len() + 4)
+        let pending = b_open
+        for j in 0..s.len() {
+            let ch = s.byte(j)
+            if ch == '>' && pending > 0 {
+                while pending > 0 {
+                    fix.push_byte(']')
+                    pending -= 1
+                }
+            }
+            fix.push_byte(ch)
+        }
+        while pending > 0 {
+            fix.push_byte(']')
+            pending -= 1
+        }
+        s = fix.to_str() catch { std.Malformed => s.clone() }
+    }
     s
 }
 
@@ -898,6 +924,15 @@ pub fn emit_const_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, c_id: u32) 
     if ctx.emitted_consts.contains(cname) {
         return
     }
+    if ctx.emitted_types.contains(cname) || ctx.emitted_fns.contains(cname) {
+        let alt = "${cname}_CONST"
+        let n: u32 = 2
+        while ctx.emitted_consts.contains(alt) || ctx.emitted_types.contains(alt) || ctx.emitted_fns.contains(alt) {
+            alt = "${cname}_CONST_${n}"
+            n += 1
+        }
+        cname = alt
+    }
     ctx.emitted_consts.insert(cname.clone())
     if cd.ty != NO_ID && cd.value != NO_ID {
         let wide_kind = const_wide_int_kind(ast, cd.ty)
@@ -1042,7 +1077,7 @@ pub fn emit_trait_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, t_id: u32) 
         }
         let it = ast.items[item_id.to_u64()]
         match it.kind {
-            .Fn(fid) => emit_trait_method_sig(mut ctx, ast, sema, fid)
+            .Fn(fid) => emit_trait_method_sig(mut ctx, ast, sema, fid, tname)
             _ => {}
         }
     }
@@ -1050,12 +1085,22 @@ pub fn emit_trait_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, t_id: u32) 
     ctx.out.push_str("}\n\n")
 }
 
-priv fn emit_trait_method_sig(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32) {
+priv fn escape_reserved_method(raw: str) -> str {
+    match raw {
+        "copy" => "rust_copy"
+        "clone" => "rust_clone"
+        "to_owned" => "rust_to_owned"
+        _ => escape_blood_ident(raw)
+    }
+}
+
+priv fn emit_trait_method_sig(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, trait_name: str) {
     if f_id.to_u64() >= ast.fns.len() {
         return
     }
     let fn_d = ast.fns[f_id.to_u64()]
-    let mname = escape_blood_ident(span_str(ast.src, fn_d.name))
+    let mname = escape_reserved_method(span_str(ast.src, fn_d.name))
+    ctx.emitted_fns.insert("${trait_name}.${mname}")
     let saved_self_ident = ctx.self_ident.clone()
     let has_val_param = false
     for pi in 0..fn_d.params.len {
@@ -1480,11 +1525,12 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     let raw_name = span_str(ast.src, fn_d.name)
     let is_pub = fn_d.vis is .Pub || fn_d.vis is .PubCrate || !trait_name.is_empty()
     let owner_base = if owner_ty.is_empty() { "" } else { strip_generic_args(owner_ty) }
+    let method_name = if owner_ty.is_empty() { escape_blood_ident(raw_name) } else { escape_reserved_method(raw_name) }
     let blood_name = if owner_ty.is_empty() {
-        escape_blood_ident(raw_name)
+        method_name
     } else if !is_simple_blood_ident(owner_base) {
         let mangled = mangle_owner_ident(owner_base)
-        "${mangled}_${escape_blood_ident(raw_name)}"
+        "${mangled}_${method_name}"
     } else if trait_name == "Display" && raw_name == "fmt" {
         "${owner_base}.to_str"
     } else if trait_name == "Default" && raw_name == "default" {
@@ -1492,12 +1538,18 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     } else if trait_name == "From" && raw_name == "from" {
         "${owner_base}.from_val"
     } else {
-        "${owner_base}.${escape_blood_ident(raw_name)}"
+        "${owner_base}.${method_name}"
     }
-    if ctx.emitted_fns.contains(blood_name) {
+    if ctx.emitted_fns.contains(blood_name) || (owner_ty.is_empty() && (ctx.emitted_consts.contains(blood_name) || ctx.emitted_types.contains(blood_name))) {
         let tsuf = trait_suffix_snake(trait_name)
-        let candidate = if !tsuf.is_empty() { "${blood_name}_${tsuf}" } else { "${blood_name}_${ctx.fresh_tmp("dup")}" }
-        if ctx.emitted_fns.contains(candidate) {
+        let candidate = if !tsuf.is_empty() {
+            "${blood_name}_${tsuf}"
+        } else if owner_ty.is_empty() {
+            "${blood_name}_fn"
+        } else {
+            "${blood_name}_${ctx.fresh_tmp("dup")}"
+        }
+        if ctx.emitted_fns.contains(candidate) || (owner_ty.is_empty() && (ctx.emitted_consts.contains(candidate) || ctx.emitted_types.contains(candidate))) {
             blood_name = "${blood_name}_${ctx.fresh_tmp("dup")}"
         } else {
             blood_name = candidate
