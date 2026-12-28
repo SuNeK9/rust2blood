@@ -1,7 +1,7 @@
 namespace rust2blood
 
 priv fn make_span(src: str, needle: str) -> Span {
-    let idx = src.find(needle) catch { _ => 0 }
+    let idx = src.find(needle) catch { NotFound => 0 }
     Span { start: idx.to_u32(), end: (idx + needle.len()).to_u32() }
 }
 

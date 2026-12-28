@@ -206,7 +206,7 @@ priv fn map_rust_type_depth(ast: Ast, sema: SemaResult, ty_id: u32, depth: u32) 
                         buf.push_str(arg_t)
                     }
                     buf.push_byte('>')
-                    return buf.to_str() catch { _ => escaped }
+                    return buf.to_str() catch { Malformed => escaped }
                 }
             }
         }
@@ -226,7 +226,7 @@ priv fn map_rust_type_depth(ast: Ast, sema: SemaResult, ty_id: u32, depth: u32) 
                         buf.push_byte('[')
                         buf.push_str(e)
                         buf.push_byte(']')
-                        return buf.to_str() catch { _ => "Vec<u64>" }
+                        return buf.to_str() catch { Malformed => "Vec<u64>" }
                     }
                     _ => ()
                 }
@@ -239,7 +239,7 @@ priv fn map_rust_type_depth(ast: Ast, sema: SemaResult, ty_id: u32, depth: u32) 
             buf.push_byte('[')
             buf.push_str(e)
             buf.push_byte(']')
-            buf.to_str() catch { _ => "Vec<u64>" }
+            buf.to_str() catch { Malformed => "Vec<u64>" }
         }
         .Array { elem, len_expr: _ } => {
             let e = map_rust_type_depth(ast, sema, elem, depth + 1)
@@ -259,7 +259,7 @@ priv fn map_rust_type_depth(ast: Ast, sema: SemaResult, ty_id: u32, depth: u32) 
                 buf.push_str(et)
             }
             buf.push_byte(')')
-            buf.to_str() catch { _ => "()" }
+            buf.to_str() catch { Malformed => "()" }
         }
         .FnPtr { params, ret } => {
             let buf = std.bytes.Bytes.with_capacity(32)
@@ -273,7 +273,7 @@ priv fn map_rust_type_depth(ast: Ast, sema: SemaResult, ty_id: u32, depth: u32) 
             }
             buf.push_str(") -> ")
             buf.push_str(map_rust_type_depth(ast, sema, ret, depth + 1))
-            buf.to_str() catch { _ => "() -> ()" }
+            buf.to_str() catch { Malformed => "() -> ()" }
         }
         .RawPtr { is_mut: _, inner } => {
             let e = map_rust_type_depth(ast, sema, inner, depth + 1)
@@ -499,11 +499,11 @@ priv fn parse_rust_int_i64(raw: str) -> Option<i64> {
         clean_buf.push_byte(c)
         i += 1
     }
-    let clean = clean_buf.to_str() catch { _ => return .None }
+    let clean = clean_buf.to_str() catch { Malformed => return .None }
     if clean.len() == 0 {
         return .None
     }
-    let v = std.num.parse_i64(clean) catch { _ => return .None }
+    let v = std.num.parse_i64(clean) catch { Malformed => return .None, std.Overflow => return .None }
     .Some(v)
 }
 
@@ -1108,7 +1108,7 @@ pub fn analyze_ast(ast: Ast) -> SemaResult {
                             let buf = std.bytes.Bytes.with_capacity(8)
                             buf.push_byte('f')
                             buf.push_u64(fi.to_u64())
-                            buf.to_str() catch { _ => "f0" }
+                            buf.to_str() catch { Malformed => "f0" }
                         } else {
                             escape_blood_ident(span_str(ast.src, f.name))
                         }
@@ -1561,7 +1561,7 @@ priv fn infer_expr_depth(
                 buf.push_str(et)
             }
             buf.push_byte(')')
-            buf.to_str() catch { _ => "" }
+            buf.to_str() catch { Malformed => "()" }
         }
         .Array { elems } => {
             if elems.len > 0 {
@@ -1621,7 +1621,7 @@ priv fn infer_expr_depth(
             }
             // Tuple field access `(A, B).0`
             if tt.len() >= 2 && tt.starts_with("(") && tt.ends_with(")") {
-                let ti = std.num.parse_u64(raw_f) catch { _ => 9999 }
+                let ti = std.num.parse_u64(raw_f) catch { Malformed => 9999, std.Overflow => 9999 }
                 if ti < 64 {
                     let inner_v: view str = tt[1..tt.len() - 1]
                     let parts = split_top_level_commas(inner_v.to_owned())

@@ -340,7 +340,7 @@ pub fn format_generic_1(name: str, arg: str) -> str {
     buf.push_byte('<')
     buf.push_str(arg)
     buf.push_byte('>')
-    buf.to_str() catch { _ => name.clone() }
+    buf.to_str() catch { Malformed => name.clone() }
 }
 
 pub fn format_generic_2(name: str, a: str, b: str) -> str {
@@ -351,7 +351,7 @@ pub fn format_generic_2(name: str, a: str, b: str) -> str {
     buf.push_str(", ")
     buf.push_str(b)
     buf.push_byte('>')
-    buf.to_str() catch { _ => name.clone() }
+    buf.to_str() catch { Malformed => name.clone() }
 }
 
 /// Builds `"Owner.method"` lookup key for `method_sigs`.
@@ -360,5 +360,5 @@ pub fn method_key(owner: str, method: str) -> str {
     buf.push_str(owner)
     buf.push_byte('.')
     buf.push_str(method)
-    buf.to_str() catch { _ => method.clone() }
+    buf.to_str() catch { Malformed => method.clone() }
 }
