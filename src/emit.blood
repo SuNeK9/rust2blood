@@ -1509,6 +1509,22 @@ priv fn extract_fn_bound_sig(bounds: str) -> str {
     ""
 }
 
+priv fn is_builtin_prelude_owner(name: str) -> bool {
+    match name {
+        "str" | "bool" | "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64"
+        | "f32" | "f64" | "Vec" | "Option" | "Result" | "Map" | "Set" | "Range" => true
+        _ => false
+    }
+}
+
+priv fn strip_r_hash_ident(s: str) -> str {
+    if s.starts_with("r#") && s.len() > 2 {
+        let v: view str = s[2..s.len()]
+        return v.to_owned()
+    }
+    s.clone()
+}
+
 pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, owner_ty: str, trait_name: str, owner_generics: IdRange) -> FnReport {
     if f_id.to_u64() >= ast.fns.len() {
         return FnReport {
@@ -1541,9 +1557,9 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     let method_name = if owner_ty.is_empty() { escape_blood_ident(raw_name) } else { escape_reserved_method(raw_name) }
     let blood_name = if owner_ty.is_empty() {
         method_name
-    } else if !is_simple_blood_ident(owner_base) {
-        let mangled = mangle_owner_ident(owner_base)
-        "${mangled}_${method_name}"
+    } else if !is_simple_blood_ident(owner_base) || is_builtin_prelude_owner(owner_base) {
+        let mangled = if is_simple_blood_ident(owner_base) { owner_base.clone() } else { mangle_owner_ident(owner_base) }
+        "${mangled}_${strip_r_hash_ident(method_name)}"
     } else if trait_name == "Display" && raw_name == "fmt" {
         "${owner_base}.to_str"
     } else if trait_name == "Default" && raw_name == "default" {

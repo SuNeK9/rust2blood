@@ -75,6 +75,23 @@ priv fn map_rust_type_depth(ast: Ast, sema: SemaResult, ty_id: u32, depth: u32) 
                     }
                 }
             }
+            if full == "std::path::Path" || full == "path::Path" || full == "std::path::PathBuf" || full == "path::PathBuf" {
+                return "str"
+            }
+            if base == "Path" && !full.contains("::") {
+                let uses_std_path = false
+                for ui in 0..ast.uses.len() {
+                    let up = span_str(ast.src, ast.uses[ui].path)
+                    if up.contains("std::path::") && up.contains("Path") {
+                        uses_std_path = true
+                        break
+                    }
+                }
+                if uses_std_path {
+                    return "str"
+                }
+                return "Path"
+            }
             if map_rust_prim(base) is .Some(prim) {
                 return prim
             }

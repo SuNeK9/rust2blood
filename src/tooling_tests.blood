@@ -276,3 +276,33 @@ test "e2e multi crate cargo workspace blood check" {
         assert ws_rep.check_ok
     }
 }
+
+test "e2e multi crate workspace builtin str impls and local Path struct" {
+    provide { std.sys.Host } {
+        let base = "/tmp/r2b_wave19_ws_test"
+        let in_dir = "${base}/in"
+        let out_dir = "${base}/out"
+        let a_src = "${in_dir}/crate_a/src"
+        let b_src = "${in_dir}/crate_b/src"
+        std.sys.Fs.make_dir_all(a_src) catch { _ => {} }
+        std.sys.Fs.make_dir_all(b_src) catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[workspace]\nmembers = [\"crate_a\", \"crate_b\"]\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_a/Cargo.toml", "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\n") catch { _ => {} }
+        std.sys.write_text("${a_src}/lib.rs", "pub struct Path { pub id: u32 }\nimpl Path { pub fn is_global(&self) -> bool { true } }\nimpl String { pub fn from(x: u32) -> u32 { x } }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_b/Cargo.toml", "[package]\nname = \"crate_b\"\nversion = \"0.1.0\"\n[dependencies]\ncrate_a = { path = \"../crate_a\" }\n") catch { _ => {} }
+        std.sys.write_text("${b_src}/lib.rs", "use crate_a::Path;\nimpl String { pub fn from(x: u32) -> u32 { x + 1 } }\npub fn check_path(p: Path) -> bool { p.id > 0 }\n") catch { _ => {} }
+
+        let ws_rep = run_workspace(in_dir, out_dir, WorkspaceOptions {
+            namespace_name: "ws_root",
+            check: true,
+        }) catch { _ => { assert false; return } }
+        let code_a = std.sys.Fs.read_text("${out_dir}/crate_a/src/lib.blood") catch { _ => "" }
+        let code_b = std.sys.Fs.read_text("${out_dir}/crate_b/src/lib.blood") catch { _ => "" }
+        assert code_a.contains("pub fn Path.is_global(")
+        assert code_a.contains("pub fn str_from(")
+        assert code_b.contains("pub fn str_from(")
+        assert !code_a.contains("pub fn str.r#from(")
+        assert !code_a.contains("pub fn str.is_global(")
+        assert ws_rep.check_ok
+    }
+}
