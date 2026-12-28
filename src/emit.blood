@@ -3574,15 +3574,16 @@ priv fn parse_use_tree_into_rel(mut ctx: EmitCtx, sema: SemaResult, prefix: str,
         }
         return
     }
-    let as_pos = t.find(" as ") catch { NotFound => t.len() }
-    let orig_part = if as_pos < t.len() {
-        let v: view str = t[0..as_pos]
+    let norm_t = t.replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    let as_pos = norm_t.find(" as ") catch { NotFound => norm_t.len() }
+    let orig_part = if as_pos < norm_t.len() {
+        let v: view str = norm_t[0..as_pos]
         v.trim()
     } else {
-        t
+        norm_t.trim()
     }
-    let alias_part = if as_pos < t.len() {
-        let v: view str = t[(as_pos + 4)..t.len()]
+    let alias_part = if as_pos < norm_t.len() {
+        let v: view str = norm_t[(as_pos + 4)..norm_t.len()]
         v.trim()
     } else {
         ""

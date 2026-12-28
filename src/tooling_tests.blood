@@ -1005,3 +1005,37 @@ test "e2e wave 42b qualified generic alias never reexpands and resolves fn value
         assert code_c.contains("crate_a.Binder.id")
     }
 }
+
+test "e2e wave 43 braced self as alias in type aliases and crate alias mod reexport" {
+    provide { std.sys.Host } {
+        let base = "/tmp/r2b_wave43_ws_test"
+        let in_dir = "${base}/in"
+        let out_dir = "${base}/out"
+        let a_src = "${in_dir}/crate_a/src"
+        let b_src = "${in_dir}/crate_b/src"
+        let c_src = "${in_dir}/crate_c/src"
+        std.sys.Fs.make_dir_all(a_src) catch { _ => {} }
+        std.sys.Fs.make_dir_all(b_src) catch { _ => {} }
+        std.sys.Fs.make_dir_all(c_src) catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[workspace]\nmembers = [\"crate_a\", \"crate_b\", \"crate_c\"]\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_a/Cargo.toml", "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\n") catch { _ => {} }
+        std.sys.write_text("${a_src}/lib.rs", "pub mod sub;\npub struct Binder<C, T> { pub c: C, pub t: T }\npub struct EarlyBinder<C, T> { pub c: C, pub t: T }\n") catch { _ => {} }
+        std.sys.write_text("${a_src}/sub.rs", "pub struct Id { pub n: u32 }\npub struct Index { pub i: u32 }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_b/Cargo.toml", "[package]\nname = \"crate_b\"\nversion = \"0.1.0\"\n[dependencies]\ncrate_a = { path = \"../crate_a\" }\n") catch { _ => {} }
+        std.sys.write_text("${b_src}/lib.rs", "pub use crate_a::sub;\nuse crate_a::{\n    self as ir,\n    Binder as _Unused,\n};\npub struct Ctx { pub id: u32 }\npub type Binder<T> = ir::Binder<Ctx, T>;\npub type EarlyBinder<T> = ir::EarlyBinder<Ctx, T>;\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_c/Cargo.toml", "[package]\nname = \"crate_c\"\nversion = \"0.1.0\"\n[dependencies]\ncrate_a = { path = \"../crate_a\" }\ncrate_b = { path = \"../crate_b\" }\n") catch { _ => {} }
+        std.sys.write_text("${c_src}/lib.rs", "mod child;\nuse crate_b as b;\n") catch { _ => {} }
+        std.sys.write_text("${c_src}/child.rs", "use crate::b::sub::{Id, Index};\npub fn use_both(x: crate_b::Binder<Id>, y: crate_b::EarlyBinder<Index>) -> u32 { x.t.n + y.t.i }\n") catch { _ => {} }
+
+        let ws_rep = run_workspace(in_dir, out_dir, WorkspaceOptions {
+            namespace_name: "ws_root",
+            check: true,
+        }) catch { _ => { assert false; return } }
+        let code_c = std.sys.Fs.read_text("${out_dir}/crate_c/src/child.blood") catch { _ => "" }
+        assert code_c.contains("crate_a.Binder<crate_b.Ctx, crate_a.Id>")
+        assert code_c.contains("crate_a.EarlyBinder<crate_b.Ctx, crate_a.Index>")
+        assert !code_c.contains("crate_b.Binder")
+        assert !code_c.contains("crate_b.Id")
+        assert ws_rep.check_ok
+    }
+}

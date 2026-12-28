@@ -777,15 +777,16 @@ priv fn ws_collect_pub_use_syms_prefixed(tree: str, prefix: str, owner_crate: st
         }
         return
     }
-    let as_pos = t.find(" as ") catch { NotFound => t.len() }
-    let orig_part = if as_pos < t.len() {
-        let v: view str = t[0..as_pos]
+    let norm_t = t.replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    let as_pos = norm_t.find(" as ") catch { NotFound => norm_t.len() }
+    let orig_part = if as_pos < norm_t.len() {
+        let v: view str = norm_t[0..as_pos]
         v.trim()
     } else {
-        t
+        norm_t.trim()
     }
-    let alias_part = if as_pos < t.len() {
-        let v: view str = t[(as_pos + 4)..t.len()]
+    let alias_part = if as_pos < norm_t.len() {
+        let v: view str = norm_t[(as_pos + 4)..norm_t.len()]
         v.trim()
     } else {
         ""
@@ -793,12 +794,10 @@ priv fn ws_collect_pub_use_syms_prefixed(tree: str, prefix: str, owner_crate: st
     if orig_part == "self" {
         let parent_seg = if !prefix.is_empty() { strip_self_prefix(prefix) } else { "" }
         let mod_alias = if !alias_part.is_empty() && alias_part != "_" { alias_part.clone() } else { parent_seg.clone() }
-        if !mod_alias.is_empty() && !parent_seg.is_empty() {
-            if parent_seg.byte(0) >= 'A' && parent_seg.byte(0) <= 'Z' {
-                reexports.insert("${owner_crate}.${escape_blood_ident(mod_alias)}", "${target_crate}.${escape_blood_ident(parent_seg)}")
-            } else if mod_alias.byte(0) >= 'a' && mod_alias.byte(0) <= 'z' {
-                reexports.insert("${owner_crate}.${escape_blood_ident(mod_alias)}", "${target_crate}.${escape_blood_ident(mod_alias)}")
-            }
+        if !parent_seg.is_empty() && parent_seg.byte(0) >= 'A' && parent_seg.byte(0) <= 'Z' && !mod_alias.is_empty() {
+            reexports.insert("${owner_crate}.${escape_blood_ident(mod_alias)}", "${target_crate}.${escape_blood_ident(parent_seg)}")
+        } else if !mod_alias.is_empty() && mod_alias.byte(0) >= 'a' && mod_alias.byte(0) <= 'z' {
+            reexports.insert("${owner_crate}.${escape_blood_ident(mod_alias)}", "${target_crate}.${escape_blood_ident(mod_alias)}")
         }
         return
     }
@@ -1474,7 +1473,10 @@ pub fn run_workspace(
                                     if ws_is_upper_ident(lnm) {
                                         file_sym_imports.insert(lnm, rv.clone())
                                     } else {
-                                        file_mod_aliases.insert(lnm, root.clone())
+                                        file_mod_aliases.insert(lnm.clone(), root.clone())
+                                        if is_prelude {
+                                            pre_imp_list.push("__MOD_ALIAS__:${lnm}=${root}")
+                                        }
                                     }
                                 }
                             }
