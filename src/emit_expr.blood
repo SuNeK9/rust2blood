@@ -431,6 +431,10 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
         ctx.out.push_str("val")
         return
     }
+    if raw == "Self" && !ctx.current_self_ty.is_empty() {
+        ctx.out.push_str(ctx.current_self_ty)
+        return
+    }
     match raw {
         "u8::MAX" => { ctx.out.push_str("std.u8.MAX"); return }
         "u8::MIN" => { ctx.out.push_str("std.u8.MIN"); return }
@@ -466,7 +470,11 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
             if i > 0 {
                 ctx.out.push_byte('.')
             }
-            ctx.out.push_str(escape_blood_ident(parts[i]))
+            if i == 0 && parts[i] == "Self" && !ctx.current_self_ty.is_empty() {
+                ctx.out.push_str(ctx.current_self_ty)
+            } else {
+                ctx.out.push_str(escape_blood_ident(parts[i]))
+            }
         }
     } else {
         ctx.out.push_str(escape_blood_ident(raw))
@@ -690,6 +698,36 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
             return
         }
         _ => {}
+    }
+    // Lower tuple struct constructors such as `Self(2)` or `A(1, 2)` to `A { f0: 2 }`.
+    let resolved_ctor = if raw_callee == "Self" && !ctx.current_self_ty.is_empty() {
+        ctx.current_self_ty.clone()
+    } else if !raw_callee.is_empty() && !raw_callee.contains("::") {
+        escape_blood_ident(raw_callee)
+    } else {
+        ""
+    }
+    if !resolved_ctor.is_empty() {
+        if sema.structs.get_view(resolved_ctor) is .Some(sinfo) {
+            if sinfo.is_tuple {
+                ctx.out.push_str(resolved_ctor)
+                ctx.out.push_str(" { ")
+                for i in 0..args.len {
+                    if i > 0 {
+                        ctx.out.push_str(", ")
+                    }
+                    ctx.out.push_byte('f')
+                    ctx.out.push_u64(i.to_u64())
+                    ctx.out.push_str(": ")
+                    let idx = (args.start + i).to_u64()
+                    if idx < ast.id_pool.len() {
+                        emit_expr(mut ctx, ast, sema, ast.id_pool[idx])
+                    }
+                }
+                ctx.out.push_str(" }")
+                return
+            }
+        }
     }
     emit_expr(mut ctx, ast, sema, callee)
     ctx.out.push_byte('(')
@@ -919,7 +957,29 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
 
 priv fn emit_struct_lit(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, path: Span, fields: IdRange, rest: u32) {
     let praw = span_str(ast.src, path)
-    ctx.out.push_str(map_primitive_or_path(praw))
+    if praw == "Self" {
+        if !ctx.current_self_ty.is_empty() {
+            ctx.out.push_str(ctx.current_self_ty)
+        } else {
+            ctx.out.push_str("Self")
+        }
+    } else if praw.contains("::") {
+        // Resolve `Self::Variant` / `Enum::Variant` without mapping variant names like `String` to `str`.
+        let converted = praw.replace("::", ".")
+        let parts = converted.split(".")
+        for i in 0..parts.len() {
+            if i > 0 {
+                ctx.out.push_byte('.')
+            }
+            if i == 0 && parts[i] == "Self" && !ctx.current_self_ty.is_empty() {
+                ctx.out.push_str(ctx.current_self_ty)
+            } else {
+                ctx.out.push_str(escape_blood_ident(parts[i]))
+            }
+        }
+    } else {
+        ctx.out.push_str(escape_blood_ident(praw))
+    }
     ctx.out.push_str(" { ")
     for i in 0..fields.len {
         if i > 0 {
@@ -1198,8 +1258,12 @@ priv fn emit_closure(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, params: IdRan
         let pid = ast.id_pool[idx.to_u64()]
         if pid.to_u64() < ast.params.len() {
             let p = ast.params[pid.to_u64()]
-            let raw = span_str(ast.src, p.name)
-            ctx.out.push_str(escape_blood_ident(raw))
+            if p.pat != NO_ID && p.pat.to_u64() < ast.pats.len() {
+                emit_pat(mut ctx, ast, sema, p.pat)
+            } else {
+                let raw = span_str(ast.src, p.name)
+                ctx.out.push_str(escape_blood_ident(raw))
+            }
         }
     }
     if params.len > 0 {

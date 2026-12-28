@@ -614,10 +614,52 @@ pub fn Parser.parse_type(mut p: Parser) -> u32 {
             return p.ast.push_ty(Ty { kind: .FnPtr { params: range, ret }, span: p.span_from(start) })
         }
     }
-    // impl Trait / dyn Trait
+    // impl Trait / dyn Trait (including `impl Fn(A) -> R` / `FnMut` / `FnOnce`)
     if k is .KwImpl || k is .KwDyn {
         let is_dyn = k is .KwDyn
         let _ = p.bump()
+        let saved_pos = p.pos
+        let fn_trait_match = false
+        if p.peek_kind() is .Ident {
+            let tname = p.tok_text_view(p.peek())
+            if (tname == "Fn" || tname == "FnMut" || tname == "FnOnce") && p.peek_kind_at(1) is .LParen {
+                fn_trait_match = true
+                let _ = p.bump()
+            }
+        }
+        if !fn_trait_match && Parser.is_path_segment_tok(p.peek_kind()) {
+            let probe = p.parse_path_span()
+            let ptxt = span_str(p.ast.src, probe)
+            if p.peek_kind() is .LParen && (
+                ptxt.ends_with("::Fn") || ptxt.ends_with("::FnMut") || ptxt.ends_with("::FnOnce")
+            ) {
+                fn_trait_match = true
+            } else {
+                p.pos = saved_pos
+            }
+        }
+        if fn_trait_match {
+            let params = Vec.new<u32>()
+            p.expect(.LParen, "expected `(` in callable trait bound")
+            while !p.is_eof() && !(p.peek_kind() is .RParen) {
+                params.push(p.parse_type())
+                if !p.eat(.Comma) {
+                    break
+                }
+            }
+            p.expect(.RParen, "expected `)` in callable trait bound")
+            let ret = if p.eat(.Arrow) { p.parse_type() } else { NO_ID }
+            // Consume any trailing `+ Send + Sync + 'static` bounds
+            while p.eat(.Plus) {
+                if p.peek_kind() is .Lifetime {
+                    let _ = p.bump()
+                } else {
+                    let _ = p.parse_type()
+                }
+            }
+            let range = p.ast.push_ids(params)
+            return p.ast.push_ty(Ty { kind: .FnPtr { params: range, ret }, span: p.span_from(start) })
+        }
         let b_start = p.peek().start
         let b_end = b_start
         let angle: u64 = 0

@@ -161,6 +161,8 @@ pub fn EmitCtx.emit_type(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty_id: u3
     let mapped = map_rust_type(ast, sema, ty_id)
     if mapped == "Self" && !ctx.current_self_ty.is_empty() {
         ctx.out.push_str(ctx.current_self_ty)
+    } else if !ctx.current_self_ty.is_empty() && mapped.contains("Self") {
+        ctx.out.push_str(mapped.replace("Self", ctx.current_self_ty))
     } else {
         ctx.out.push_str(mapped)
     }
@@ -738,6 +740,8 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
     } else {
         ""
     }
+    let saved_self = ctx.current_self_ty.clone()
+    ctx.current_self_ty = target_ty.clone()
     for i in 0..imp.items.len {
         let idx = imp.items.start + i
         if idx.to_u64() >= ast.id_pool.len() {
@@ -765,6 +769,7 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
             _ => {}
         }
     }
+    ctx.current_self_ty = saved_self
 }
 
 pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, owner_ty: str, trait_name: str, owner_generics: IdRange) -> FnReport {
@@ -837,6 +842,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     ctx.locals = Map.new<str, str>()
     ctx.mut_vars = Set.new<str>()
     seed_param_locals(mut ctx, ast, sema, fn_d.params, owner_ty)
+    let saved_self = ctx.current_self_ty.clone()
     ctx.current_self_ty = owner_ty.clone()
     ctx.current_fn_uses_stdio = sig_needs_stdio
     ctx.current_fn_uses_env = sig_needs_env
@@ -844,7 +850,13 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     ctx.blocked_reason = ""
     let ret_str = if fn_d.ret_ty != NO_ID {
         let r = map_rust_type(ast, sema, fn_d.ret_ty)
-        if r == "Self" && !owner_ty.is_empty() { owner_ty.clone() } else { r }
+        if r == "Self" && !owner_ty.is_empty() {
+            owner_ty.clone()
+        } else if !owner_ty.is_empty() && r.contains("Self") {
+            r.replace("Self", owner_ty)
+        } else {
+            r
+        }
     } else {
         "()"
     }
@@ -860,6 +872,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     let rendered_body = ctx.out.to_str() catch { std.Malformed => "" }
     ctx.out = saved_main_out
     ctx.indent = saved_indent
+    ctx.current_self_ty = saved_self
 
     if !ctx.blocked_reason.is_empty() {
         let reason = ctx.blocked_reason.clone()

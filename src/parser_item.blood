@@ -53,6 +53,33 @@ pub fn Parser.parse_item(mut p: Parser) -> u32 {
         .KwType => p.parse_type_alias_decl(start, vis)
         .KwUse => p.parse_use_decl(start, vis)
         .KwMod => p.parse_mod_decl(start, vis, derives)
+        .KwCrate => {
+            // Handle `extern crate <name> [as <alias>];`
+            if is_extern {
+                let _ = p.bump()
+                let crate_start = p.peek().start
+                if Parser.is_path_segment_tok(p.peek_kind()) {
+                    let _ = p.bump()
+                }
+                if p.eat(.KwAs) {
+                    if Parser.is_path_segment_tok(p.peek_kind()) || p.peek_kind() is .Ident {
+                        let _ = p.bump()
+                    }
+                }
+                let crate_end = p.prev_end()
+                p.expect(.Semi, "expected `;` after `extern crate`")
+                let uid = p.ast.uses.len().to_u32()
+                p.ast.uses.push(UseDecl {
+                    vis
+                    path: Span { start: crate_start, end: crate_end }
+                    span: p.span_from(start)
+                })
+                return p.ast.push_item(Item { kind: .Use(uid), span: p.span_from(start) })
+            }
+            p.error_here("unexpected `crate` at item position")
+            p.skip_to_item_sync()
+            NO_ID
+        }
         .LBrace => {
             // extern "C" { ... } block
             if is_extern {

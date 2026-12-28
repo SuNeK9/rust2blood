@@ -387,3 +387,86 @@ test "e2e blood check wrapping ops and position iter" {
         check_emitted_pkg("wrap_and_pos", src)?
     }
 }
+
+test "e2e blood check issue 1 extern crate alloc" {
+    let src = """
+    #![no_std]
+    extern crate alloc;
+    pub extern crate core as core_alias;
+    pub fn one() -> u64 { 1 }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.translated_count == 1
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue1_extern_crate", src)?
+    }
+}
+
+test "e2e blood check issue 2 self struct literal in impl" {
+    let src = """
+    pub struct Boxed { pub x: u64 }
+    impl Boxed {
+        pub fn new(x: u64) -> Self { Self { x } }
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("Boxed { x }")
+    assert !out.code.contains("Self {")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue2_self_struct", src)?
+    }
+}
+
+test "e2e blood check issue 3 fold fn path and ref closure pat" {
+    let src = """
+    pub fn sum_sat(xs: &[u32]) -> u32 {
+        xs.iter().map(|&x| x + 1).fold(0u32, u32::saturating_add)
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("std.u32.saturating_add(")
+    assert !out.code.contains("let &x")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue3_fold_fn_path", src)?
+    }
+}
+
+test "e2e blood check issue 4 impl fn callable param" {
+    let src = """
+    pub fn apply<T>(x: &T, f: impl Fn(&T) -> u64) -> u64 { f(x) }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("f: (T) -> u64")
+    assert !out.code.contains("Fn(&T)")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue4_impl_fn", src)?
+    }
+}
+
+test "e2e blood check issue 5 impl const self and tuple ctor and enum variant String" {
+    let src = """
+    pub struct A(pub i32);
+    impl A { pub fn mk() -> Self { Self(2) } }
+
+    pub enum Kind {
+        String { fmt: Option<&'static str> },
+        Int { min: Option<i64> },
+    }
+    impl Kind {
+        pub const STR: Self = Self::String { fmt: None };
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("A { f0: 2 }")
+    assert out.code.contains("pub const STR: Kind = Kind.String { fmt: .None }")
+    assert !out.code.contains("Self(2)")
+    assert !out.code.contains("pub const STR: A")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue5_impl_self_const", src)?
+    }
+}
