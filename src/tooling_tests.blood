@@ -1073,3 +1073,38 @@ test "e2e wave 44 qualified non-generic alias chained pat alias and enum glob re
         assert ws_rep.check_ok
     }
 }
+
+test "e2e wave 45 transitive deps smart wrappers impl assoc and mod alias call" {
+    provide { std.sys.Host } {
+        let base = "/tmp/r2b_wave45_ws_test"
+        let in_dir = "${base}/in"
+        let out_dir = "${base}/out"
+        let a_src = "${in_dir}/crate_a/src"
+        let b_src = "${in_dir}/crate_b/src"
+        let b_traits = "${in_dir}/crate_b/src/traits"
+        let c_src = "${in_dir}/crate_c/src"
+        std.sys.Fs.make_dir_all(a_src) catch { _ => {} }
+        std.sys.Fs.make_dir_all(b_traits) catch { _ => {} }
+        std.sys.Fs.make_dir_all(c_src) catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[workspace]\nmembers = [\"crate_a\", \"crate_b\", \"crate_c\"]\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_a/Cargo.toml", "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\n") catch { _ => {} }
+        std.sys.write_text("${a_src}/lib.rs", "pub mod sub;\npub struct Alias<I, K> { pub k: K, pub i: I }\npub type AliasTy<I> = Alias<I, i32>;\npub struct Expr { pub v: i32 }\npub struct Obligation<I, T> { pub t: T, pub i: I }\nimpl<I, T> Obligation<I, T> { pub fn new(i: I, t: T) -> T { t } }\n") catch { _ => {} }
+        std.sys.write_text("${a_src}/sub.rs", "pub struct Id { pub n: i32 }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_b/Cargo.toml", "[package]\nname = \"crate_b\"\nversion = \"0.1.0\"\n[dependencies]\ncrate_a = { path = \"../crate_a\" }\n") catch { _ => {} }
+        std.sys.write_text("${b_src}/lib.rs", "pub use crate_a::sub;\npub mod traits;\npub struct Ctx { pub id: i32 }\npub type MyAliasTy = crate_a::AliasTy<Ctx>;\n") catch { _ => {} }
+        std.sys.write_text("${b_traits}/mod.rs", "pub type Obligation<T> = crate_a::Obligation<crate::Ctx, T>;\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_c/Cargo.toml", "[package]\nname = \"crate_c\"\nversion = \"0.1.0\"\n[dependencies]\ncrate_b = { path = \"../crate_b\" }\n") catch { _ => {} }
+        std.sys.write_text("${c_src}/lib.rs", "use crate_b::traits;\npub struct MyVis { pub n: i32 }\npub trait Visitor { type Result; fn visit(&mut self) -> Self::Result; }\nimpl Visitor for MyVis { type Result = ControlFlow<crate_b::sub::Id>; fn visit(&mut self) -> Self::Result { ControlFlow::Continue(()) } }\npub fn make_alias(ctx: crate_b::Ctx) -> crate_b::MyAliasTy { crate_b::MyAliasTy { k: 1, i: ctx } }\npub fn make_ob(ctx: crate_b::Ctx) -> i32 { traits::Obligation::new(ctx, 1) }\npub fn take_boxed(req: &Box<crate_b::MyAliasTy>) -> i32 { req.k }\n") catch { _ => {} }
+
+        let ws_rep = run_workspace(in_dir, out_dir, WorkspaceOptions {
+            namespace_name: "ws_root",
+            check: true,
+        }) catch { _ => { assert false; return } }
+        let code_c = std.sys.Fs.read_text("${out_dir}/crate_c/src/lib.blood") catch { _ => "" }
+        assert code_c.contains("Result<(), crate_a.Id>")
+        assert code_c.contains("crate_a.Alias { k: 1, i: ctx }")
+        assert code_c.contains("crate_a.Obligation.new(ctx, 1)")
+        assert code_c.contains("req: crate_a.Alias<crate_b.Ctx, i32>")
+        assert ws_rep.check_ok
+    }
+}

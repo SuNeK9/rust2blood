@@ -3212,3 +3212,25 @@ test "emit and e2e blood check wave 44 hasher pat locals controlflow and utf8" {
         check_emitted_pkg("wave44_hasher_pat_locals_cf_utf8", e2e_src)?
     }
 }
+
+test "emit and e2e blood check wave 45 std any and box dyn any" {
+    let src = """
+    use std::any::Any;
+
+    pub fn box_any(x: Box<dyn Any + Send>) -> Box<dyn Any> {
+        x
+    }
+
+    pub fn raw_any(x: Any) -> Any {
+        x
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("x: std.ffi.Ptr<u8>")
+    assert out.code.contains("-> std.ffi.Ptr<u8>")
+    assert !out.code.contains("Any")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave45_std_any_box_dyn_any", src)?
+    }
+}

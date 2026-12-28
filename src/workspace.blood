@@ -1917,6 +1917,37 @@ pub fn run_workspace(
                     sibling_deps.push(base_deps[j].clone())
                 }
             }
+            // Collect transitive workspace deps (BFS, cycle-safe) so multi-hop aliases and re-exports resolve.
+            let trans_deps: Vec<str> = []
+            let trans_seen = Set.new<str>()
+            trans_seen.insert(mpkg.clone())
+            for j in 0..sibling_deps.len() {
+                let d0 = sibling_deps[j]
+                if !trans_seen.contains(d0) {
+                    trans_seen.insert(d0.clone())
+                    trans_deps.push(d0.clone())
+                }
+            }
+            let bfs_i: u64 = 0
+            while bfs_i < trans_deps.len() {
+                let cur_d = trans_deps[bfs_i]
+                bfs_i += 1
+                if dep_graph.get_view(cur_d) is .Some(next_deps) {
+                    for ni in 0..next_deps.len() {
+                        let nd = next_deps[ni].clone()
+                        if nd != mpkg && !trans_seen.contains(nd) && !ws_can_reach(dep_graph, nd, mpkg) {
+                            trans_seen.insert(nd.clone())
+                            trans_deps.push(nd.clone())
+                        }
+                    }
+                }
+            }
+            for ti in 0..trans_deps.len() {
+                let td = trans_deps[ti]
+                if !ws_contains(sibling_deps, td) {
+                    sibling_deps.push(td.clone())
+                }
+            }
             // Build flattened re-export forwarding list, uppercase export list, alias list, and enum variants.
             let rx_list: Vec<str> = []
             let exp_list: Vec<str> = []
