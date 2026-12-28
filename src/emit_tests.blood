@@ -1836,7 +1836,7 @@ test "emit wave 14 nested underscore const generics dollar escape continue match
     assert out.code.contains("{ continue }")
     assert out.code.contains("let BlockAnd(b, ()) = v")
     assert !out.code.contains("delim1")
-    assert out.code.contains("Vec<Borrow>")
+    assert out.code.contains("Vec<u32>")
     assert !out.code.contains("Vec<impl")
     assert out.code.contains("(I.Ty) -> bool")
 }
@@ -2298,5 +2298,73 @@ test "emit and e2e blood check wave 23 assoc generic guard and local const" {
     assert out.code.contains("let FLAG: bool = false")
     provide { std.sys.Host } {
         check_emitted_pkg("wave23_assoc_local_const", src)?
+    }
+}
+
+test "emit and e2e blood check issue 28 matches guard and issue 29 impl Into" {
+    let src = """
+    pub fn check_matches(x: Option<i32>) -> bool {
+        matches!(x, Some(v) if v > 0)
+    }
+
+    pub fn greet(name: impl Into<String>) -> String {
+        let s = name.into();
+        s
+    }
+
+    pub fn as_str_param(s: impl AsRef<str>) -> usize {
+        s.as_ref().len()
+    }
+
+    pub fn into_u32(n: impl Into<u32>) -> u32 {
+        n.into()
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains(".Some(v) if v > 0 => true")
+    assert out.code.contains("pub fn greet(move name: str) -> str")
+    assert out.code.contains("name.clone()")
+    assert !out.code.contains("name.into()")
+    assert out.code.contains("pub fn as_str_param(s: str) -> u64")
+    assert out.code.contains("pub fn into_u32(n: u32) -> u32")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issues_28_29", src)?
+    }
+}
+
+test "e2e runtime blood test issue 28 matches guard" {
+    let src = """
+    pub fn check_matches(x: Option<i32>) -> bool {
+        matches!(x, Some(v) if v > 0)
+    }
+
+    pub fn check_range_guard(c: u32) -> bool {
+        matches!(c, 0..=10 if c % 2 == 0)
+    }
+
+    #[test]
+    fn verify_matches_guards() {
+        assert!(check_matches(Some(5)));
+        assert!(!check_matches(Some(-5)));
+        assert!(!check_matches(None));
+        assert!(check_range_guard(4));
+        assert!(!check_range_guard(5));
+        assert!(!check_range_guard(12));
+    }
+    """
+    provide { std.sys.Host } {
+        let out = transpile_source(src, TranspileOptions { namespace_name: "e2e", emit_tests: true })
+        assert out.parse_errors.is_empty()
+        let dir = "/tmp/r2b_e2e_issue_28_runtime"
+        let src_dir = "${dir}/src"
+        std.sys.Fs.make_dir_all(src_dir)?
+        std.sys.write_text("${dir}/package.blood", "Package {\n    name: \"e2e\"\n    version: \"0.1.0\"\n}\n")?
+        std.sys.write_text("${src_dir}/lib.blood", out.code)?
+        let cmd = std.sys.command("blood")
+        cmd.args = ["test"]
+        cmd.cwd = dir
+        let res = std.sys.Process.run(cmd) catch { _ => { assert false; return } }
+        assert res.stdout.contains("passed=1")
     }
 }

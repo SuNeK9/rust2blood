@@ -1620,6 +1620,27 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
             emit_expr(mut ctx, ast, sema, receiver)
             return
         }
+        "into" => {
+            if args.len == 0 {
+                let rty = infer_expr_type(ast, sema, ctx.locals, receiver)
+                let is_into_param = if receiver != NO_ID && receiver.to_u64() < ast.exprs.len() {
+                    if ast.exprs[receiver.to_u64()].kind is .Path { path, turbofish: _ } {
+                        ctx.into_params.contains(span_str(ast.src, path))
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+                if is_into_param || rty == "str" {
+                    emit_expr(mut ctx, ast, sema, receiver)
+                    if rty == "str" || !is_copy_type(sema, rty) {
+                        ctx.out.push_str(".clone()")
+                    }
+                    return
+                }
+            }
+        }
         "push_str" => {
             emit_expr(mut ctx, ast, sema, receiver)
             ctx.out.push_str(".push(")

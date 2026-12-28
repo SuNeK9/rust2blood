@@ -56,6 +56,7 @@ pub struct EmitCtx {
     pub emitted_types: Set<str>
     pub emitted_consts: Set<str>
     pub fn_bound_substs: Map<str, str>
+    pub into_params: Set<str>
     pub wildcard_enum_variants: Map<str, str>
     pub dep_crates: Set<str>
     pub dep_imports: Map<str, str>
@@ -171,6 +172,7 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         emitted_types: Set.new<str>()
         emitted_consts: Set.new<str>()
         fn_bound_substs: Map.new<str, str>()
+        into_params: Set.new<str>()
         wildcard_enum_variants: Map.new<str, str>()
         dep_crates: dep_set
         dep_imports: Map.new<str, str>()
@@ -1871,6 +1873,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     ctx.locals = Map.new<str, str>()
     ctx.mut_vars = Set.new<str>()
     ctx.fn_bound_substs = Map.new<str, str>()
+    ctx.into_params = Set.new<str>()
     let saved_self_ident = ctx.self_ident.clone()
     let has_val_param = false
     for pi in 0..fn_d.params.len {
@@ -1908,6 +1911,29 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
         }
     }
     seed_param_locals(mut ctx, ast, sema, fn_d.params, owner_ty)
+    for pi in 0..fn_d.params.len {
+        let pidx = (fn_d.params.start + pi).to_u64()
+        if pidx < ast.id_pool.len() {
+            let pid = ast.id_pool[pidx]
+            if pid.to_u64() < ast.params.len() {
+                let p = ast.params[pid.to_u64()]
+                if p.kind is .Normal && p.ty != NO_ID && p.ty.to_u64() < ast.tys.len() {
+                    let pname = span_str(ast.src, p.name)
+                    if ast.tys[p.ty.to_u64()].kind is .TraitObj { is_dyn: _, bound } {
+                        let braw = span_str(ast.src, bound)
+                        if braw.contains("Into<") || braw.contains("AsRef<") || braw.contains("Borrow<") {
+                            let _ = ctx.into_params.insert(pname)
+                        }
+                    } else if ast.tys[p.ty.to_u64()].kind is .Path { path, args: _ } {
+                        let pt = span_str(ast.src, path)
+                        if ctx.fn_bound_substs.contains_str(pt) {
+                            let _ = ctx.into_params.insert(pname)
+                        }
+                    }
+                }
+            }
+        }
+    }
     let saved_self = ctx.current_self_ty.clone()
     ctx.current_self_ty = owner_ty.clone()
     ctx.current_fn_uses_stdio = sig_needs_stdio
