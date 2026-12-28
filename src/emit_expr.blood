@@ -1239,21 +1239,22 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
             return
         }
         if parts.len() == 2 {
-            let alias_rhs = if ctx.non_generic_aliases.get_view(parts[0]) is .Some(ng) {
-                ng.to_owned()
-            } else if ctx.generic_aliases.get_view(parts[0]) is .Some(ga) {
-                ga.rhs.clone()
-            } else {
-                ""
-            }
-            if !alias_rhs.is_empty() {
-                let base_rhs = strip_generic_args(alias_rhs)
-                if !base_rhs.is_empty() {
-                    ctx.out.push_str(base_rhs)
-                    ctx.out.push_byte('.')
-                    ctx.out.push_str(escape_blood_ident(parts[1]))
-                    return
+            let reexp_key = "${parts[0].replace("-", "_")}.${escape_blood_ident(parts[1])}"
+            if ctx.reexport_map.get_view(reexp_key) is .Some(rtarget) {
+                if parts[0].replace("-", "_") == ctx.opts.namespace_name && rtarget.starts_with("${ctx.opts.namespace_name}.") {
+                    let tail_v: view str = rtarget[(ctx.opts.namespace_name.len() + 1)..rtarget.len()]
+                    ctx.out.push_str(tail_v)
+                } else {
+                    ctx.out.push_str(rtarget)
                 }
+                return
+            }
+            let alias_head = resolve_alias_base(ctx, parts[0])
+            if !alias_head.is_empty() {
+                ctx.out.push_str(alias_head)
+                ctx.out.push_byte('.')
+                ctx.out.push_str(escape_blood_ident(parts[1]))
+                return
             }
             let owner = if parts[0] == "Self" && !ctx.current_self_ty.is_empty() {
                 ctx.current_self_ty.clone()
@@ -1270,6 +1271,15 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
             }
             if ctx.inline_mods.contains(parts[0]) {
                 ctx.out.push_str(escape_blood_ident(parts[1]))
+                return
+            }
+        } else if parts.len() == 3 {
+            let qalias = "${parts[0].replace("-", "_")}.${escape_blood_ident(parts[1])}"
+            let alias_head = resolve_alias_base(ctx, qalias)
+            if !alias_head.is_empty() {
+                ctx.out.push_str(alias_head)
+                ctx.out.push_byte('.')
+                ctx.out.push_str(escape_blood_ident(parts[2]))
                 return
             }
         }
@@ -2193,9 +2203,19 @@ priv fn emit_struct_lit(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, path: Span
             }
         }
     } else if ctx.dep_imports.get_view(praw) is .Some(qname) {
-        ctx.out.push_str(qname)
+        let alias_head = resolve_alias_base(ctx, qname)
+        if !alias_head.is_empty() {
+            ctx.out.push_str(alias_head)
+        } else {
+            ctx.out.push_str(qname)
+        }
     } else {
-        ctx.out.push_str(escape_blood_ident(praw))
+        let alias_head = resolve_alias_base(ctx, praw)
+        if !alias_head.is_empty() {
+            ctx.out.push_str(alias_head)
+        } else {
+            ctx.out.push_str(escape_blood_ident(praw))
+        }
     }
     ctx.out.push_str(" { ")
     for i in 0..fields.len {

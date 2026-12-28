@@ -2868,3 +2868,37 @@ test "emit and e2e blood check wave 35b where fnmut and fnptr alias" {
         check_emitted_pkg("wave35b_where_fnmut_fnptr_alias", src)?
     }
 }
+
+test "emit and e2e blood check wave 36 error import alias call and impl alias" {
+    let src = """
+    use std::error::Error;
+
+    pub struct Real { pub v: i32 }
+    impl Real {
+        pub fn make() -> Real { Real { v: 7 } }
+    }
+    pub type MyAlias = Real;
+
+    pub fn use_alias() -> Result<i32, Error> {
+        let x = MyAlias::make();
+        Ok(x.v)
+    }
+
+    pub fn make_alias_lit() -> MyAlias {
+        MyAlias { v: 9 }
+    }
+
+    impl MyAlias {
+        pub fn doubled(&self) -> i32 { self.v * 2 }
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("Result<i32, str>")
+    assert out.code.contains("Real.make()")
+    assert out.code.contains("Real { v: 9 }")
+    assert out.code.contains("pub fn Real.doubled(")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave36_error_alias_call_impl", src)?
+    }
+}

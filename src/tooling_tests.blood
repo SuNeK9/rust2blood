@@ -743,3 +743,34 @@ test "e2e wave 35b self named alias never recurses" {
         assert code_b.contains("crate_a.Wrap<")
     }
 }
+
+test "e2e wave 36 cross crate alias chaining enum reexport and submod helper" {
+    provide { std.sys.Host } {
+        let base = "/tmp/r2b_wave36_ws_test"
+        let in_dir = "${base}/in"
+        let out_dir = "${base}/out"
+        let a_src = "${in_dir}/crate_a/src"
+        let b_src = "${in_dir}/crate_b/src"
+        let c_src = "${in_dir}/crate_c/src"
+        std.sys.Fs.make_dir_all(a_src) catch { _ => {} }
+        std.sys.Fs.make_dir_all(b_src) catch { _ => {} }
+        std.sys.Fs.make_dir_all(c_src) catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[workspace]\nmembers = [\"crate_a\", \"crate_b\", \"crate_c\"]\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_a/Cargo.toml", "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\n") catch { _ => {} }
+        std.sys.write_text("${a_src}/lib.rs", "pub enum Kind { Alpha, Beta }\npub use self::Kind::*;\npub type Inner = u32;\npub fn helper_fn() -> u32 { 5 }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_b/Cargo.toml", "[package]\nname = \"crate_b\"\nversion = \"0.1.0\"\n[dependencies]\ncrate_a = { path = \"../crate_a\" }\n") catch { _ => {} }
+        std.sys.write_text("${b_src}/lib.rs", "pub struct Boxed<T> { pub v: T }\npub type Outer = Boxed<crate_a::Inner>;\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_c/Cargo.toml", "[package]\nname = \"crate_c\"\nversion = \"0.1.0\"\n[dependencies]\ncrate_a = { path = \"../crate_a\" }\ncrate_b = { path = \"../crate_b\" }\n") catch { _ => {} }
+        std.sys.write_text("${c_src}/lib.rs", "use crate_a::{Beta, helper_fn};\npub fn k() -> crate_a::Kind { crate_a::Beta }\npub fn h() -> u32 { helper_fn() }\npub fn o(x: crate_b::Outer) -> u32 { x.v }\n") catch { _ => {} }
+
+        let ws_rep = run_workspace(in_dir, out_dir, WorkspaceOptions {
+            namespace_name: "ws_root",
+            check: true,
+        }) catch { _ => { assert false; return } }
+        let code_c = std.sys.Fs.read_text("${out_dir}/crate_c/src/lib.blood") catch { _ => "" }
+        assert code_c.contains("crate_a.Kind.Beta")
+        assert code_c.contains("crate_a.helper_fn()")
+        assert code_c.contains("x: crate_b.Boxed<u32>")
+        assert ws_rep.check_ok
+    }
+}

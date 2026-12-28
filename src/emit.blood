@@ -672,11 +672,11 @@ pub fn EmitCtx.emit_type(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty_id: u3
     }
     let expanded = subst_impl_assoc_types(ctx, expand_generic_type_aliases(ctx, mapped))
     if expanded == "Self" && !ctx.current_self_ty.is_empty() {
-        ctx.out.push_str(ctx.current_self_ty)
+        ctx.out.push_str(strip_self_crate_prefix(ctx, ctx.current_self_ty))
     } else if !ctx.current_self_ty.is_empty() && expanded.contains("Self") {
-        ctx.out.push_str(expand_generic_type_aliases(ctx, qualify_dep_ident(ctx, replace_self_ty(expanded, ctx.current_self_ty))))
+        ctx.out.push_str(strip_self_crate_prefix(ctx, expand_generic_type_aliases(ctx, qualify_dep_ident(ctx, replace_self_ty(expanded, ctx.current_self_ty)))))
     } else {
-        ctx.out.push_str(expand_generic_type_aliases(ctx, qualify_dep_ident(ctx, expanded)))
+        ctx.out.push_str(strip_self_crate_prefix(ctx, expand_generic_type_aliases(ctx, qualify_dep_ident(ctx, expanded))))
     }
 }
 
@@ -2150,6 +2150,13 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
         "Unknown"
     }
     let target_ty = strip_lifetimes_in_bound(raw_target_ty).replace("<impl ", "<").replace(", impl ", ", ").replace("<dyn ", "<").replace(", dyn ", ", ")
+    let target_base = strip_generic_args(target_ty)
+    if !target_base.is_empty() && !sema.structs.contains_str(target_base) && !sema.enums.contains_str(target_base) {
+        let alias_head = resolve_alias_base(ctx, target_base)
+        if !alias_head.is_empty() {
+            target_ty = alias_head
+        }
+    }
     let trait_raw = if imp.trait_path.start < imp.trait_path.end {
         strip_self_prefix(span_str(ast.src, imp.trait_path))
     } else {
@@ -2427,6 +2434,78 @@ priv fn extract_where_bounds(src: str, span: Span, body_id: u32, ast: Ast) -> Ma
     out
 }
 
+priv fn strip_self_crate_prefix(ctx: EmitCtx, s: str) -> str {
+    let prefix = "${ctx.opts.namespace_name}."
+    if !s.contains(prefix) {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let pn = prefix.len()
+    let i: u64 = 0
+    while i < n {
+        if i + pn <= n {
+            let sub_v: view str = s[i..(i + pn)]
+            if sub_v.to_owned() == prefix {
+                let prev_ok = i == 0 || (!is_ident_byte(s.byte(i - 1)) && s.byte(i - 1) != '.')
+                if prev_ok {
+                    i += pn
+                    continue
+                }
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.to_str() catch { std.Malformed => s.clone() }
+}
+
+pub fn resolve_alias_base(ctx: EmitCtx, name: str) -> str {
+    let rhs = if ctx.non_generic_aliases.get_view(name) is .Some(ng) {
+        ng.to_owned()
+    } else if ctx.generic_aliases.get_view(name) is .Some(ga) {
+        ga.rhs.clone()
+    } else {
+        return ""
+    }
+    let head = strip_generic_args(rhs).trim()
+    if head.is_empty() || head == name || head.contains(" ") || head.contains("->") || head.contains("(") || head.contains("[") {
+        return ""
+    }
+    strip_self_crate_prefix(ctx, head)
+}
+
+priv fn flatten_bound_paths(ctx: EmitCtx, bound: str) -> str {
+    let norm = bound.replace("::", ".").replace(" <", "<").replace("< ", "<").replace(" >", ">")
+    if !norm.contains(".") {
+        return norm
+    }
+    let out = std.bytes.Bytes.with_capacity(norm.len())
+    let n = norm.len()
+    let i: u64 = 0
+    while i < n {
+        let b = norm.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' {
+            let j = i + 1
+            while j < n && (is_ident_byte(norm.byte(j)) || norm.byte(j) == '.') {
+                j += 1
+            }
+            let tok_v: view str = norm[i..j]
+            let tok = tok_v.to_owned()
+            if tok.contains(".") {
+                out.push_str(collapse_dep_crate_path(ctx, tok))
+            } else {
+                out.push_str(tok)
+            }
+            i = j
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() catch { std.Malformed => norm }
+}
+
 priv fn emit_merged_generics(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, owner_generics: IdRange, fn_generics: IdRange, where_bounds: Map<str, str>) {
     let seen = Set.new<str>()
     let items: Vec<(str, str)> = []
@@ -2472,7 +2551,8 @@ priv fn emit_merged_generics(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, owner
         let (ename, bound) = items[i]
         ctx.out.push_str(ename)
         if !bound.is_empty() && is_clean_blood_trait_bound(bound) {
-            let qbound = qualify_dep_ident(ctx, bound).replace(" <", "<")
+            let flat_b = flatten_bound_paths(ctx, bound)
+            let qbound = strip_self_crate_prefix(ctx, qualify_dep_ident(ctx, flat_b).replace(" <", "<"))
             if is_clean_blood_trait_bound(qbound) {
                 ctx.out.push_str(": ")
                 ctx.out.push_str(qbound)
@@ -3117,7 +3197,7 @@ priv fn collect_ctx_items(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, item_id:
                 }
                 if (ut == "std::io::Error" || ut == "io::Error" || (ut.contains("std::io::") && ut.contains("Error") && !ut.contains("Error as "))) && !is_local_symbol(sema, "Error") && !ctx.non_generic_aliases.contains_str("Error") {
                     ctx.non_generic_aliases.insert("Error", "std.sys.IoError")
-                } else if (ut == "std::fmt::Error" || ut == "core::fmt::Error" || ut == "fmt::Error" || ((ut.contains("std::fmt::") || ut.contains("core::fmt::")) && ut.contains("Error") && !ut.contains("Error as "))) && !is_local_symbol(sema, "Error") && !ctx.non_generic_aliases.contains_str("Error") {
+                } else if (ut == "std::fmt::Error" || ut == "core::fmt::Error" || ut == "fmt::Error" || ut == "std::error::Error" || ut == "core::error::Error" || ((ut.contains("std::fmt::") || ut.contains("core::fmt::")) && ut.contains("Error") && !ut.contains("Error as "))) && !is_local_symbol(sema, "Error") && !ctx.non_generic_aliases.contains_str("Error") {
                     ctx.non_generic_aliases.insert("Error", "str")
                 }
                 if (ut == "std::io::Result" || ut == "io::Result") && !is_local_symbol(sema, "Result") && !ctx.generic_aliases.contains_str("Result") {
@@ -3546,7 +3626,7 @@ pub fn qualify_dep_ident(ctx: EmitCtx, raw: str) -> str {
             res = res.replace(dbl, "${dep}.")
         }
     }
-    res
+    strip_self_crate_prefix(ctx, res)
 }
 
 pub fn collapse_dep_crate_path(ctx: EmitCtx, dot_path: str) -> str {
@@ -3774,7 +3854,7 @@ pub fn subst_unqualified_alias(src: str, param: str, repl: str) -> str {
     out.to_str() catch { std.Malformed => src.clone() }
 }
 
-priv fn subst_ident_word(src: str, param: str, repl: str) -> str {
+pub fn subst_ident_word(src: str, param: str, repl: str) -> str {
     if !src.contains(param) {
         return src.clone()
     }
@@ -3880,6 +3960,11 @@ priv fn expand_generic_type_aliases(ctx: EmitCtx, raw: str) -> str {
                                 had_pkg_prefix = true
                             }
                         }
+                    }
+                    if !had_pkg_prefix && i > 0 && cur.byte(i - 1) == '.' {
+                        out.push_str(tok)
+                        i = j
+                        continue
                     }
                     if ctx.generic_aliases.get_view(alias_lookup_key) is .Some(alias) {
                         let depth: u64 = 0
