@@ -460,6 +460,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host } {
         let bytes = src.len()
         let lines = src.lines().len()
         let total_translated: u64 = 0
+        let t0 = std.perf.now_ns()
         for iter in 0..cfg.iters {
             let t_opts = TranspileOptions {
                 namespace_name: cfg.namespace_name.clone(),
@@ -472,7 +473,20 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host } {
                 total_translated = out.translated_count
             }
         }
-        let msg = "bench: iters=${cfg.iters} lines=${lines} bytes=${bytes} translated_fns=${total_translated}\n"
+        let elapsed_ns = std.perf.now_ns() - t0
+        let elapsed_ms = elapsed_ns.to_f64() / 1000000.0
+        let secs = elapsed_ns.to_f64() / 1000000000.0
+        let loc_per_s: u64 = if secs > 0.0 {
+            ((lines * cfg.iters).to_f64() / secs).to_u64()
+        } else {
+            0
+        }
+        let mb_per_s: f64 = if secs > 0.0 {
+            ((bytes * cfg.iters).to_f64() / 1048576.0) / secs
+        } else {
+            0.0
+        }
+        let msg = "bench: iters=${cfg.iters} lines=${lines} bytes=${bytes} translated_fns=${total_translated} elapsed_ms=${elapsed_ms} loc_per_s=${loc_per_s} mb_per_s=${mb_per_s}\n"
         cli_write_out(msg) catch { std.sys.IoError { .. } => return 1 }
         return 0
     }
