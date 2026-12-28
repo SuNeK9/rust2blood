@@ -189,6 +189,9 @@ priv fn map_rust_type_depth(ast: Ast, sema: SemaResult, ty_id: u32, depth: u32) 
                     }
                     return "Vec<u64>"
                 }
+                "Range" => {
+                    return "std.Range"
+                }
                 "Self" => return "Self"
                 _ => {
                     let escaped = escape_blood_ident(base)

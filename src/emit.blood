@@ -169,6 +169,39 @@ pub fn emit_vis(mut ctx: EmitCtx, vis: Visibility) {
     }
 }
 
+pub fn replace_self_ty(s: str, self_ty: str) -> str {
+    if self_ty.is_empty() || !s.contains("Self") {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len() + self_ty.len())
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        if i + 4 <= n && s.byte(i) == 'S' && s.byte(i + 1) == 'e' && s.byte(i + 2) == 'l' && s.byte(i + 3) == 'f' {
+            let prev_ident = if i > 0 {
+                let pb = s.byte(i - 1)
+                (pb >= 'a' && pb <= 'z') || (pb >= 'A' && pb <= 'Z') || (pb >= '0' && pb <= '9') || pb == '_'
+            } else {
+                false
+            }
+            let next_ident = if i + 4 < n {
+                let nb = s.byte(i + 4)
+                (nb >= 'a' && nb <= 'z') || (nb >= 'A' && nb <= 'Z') || (nb >= '0' && nb <= '9') || nb == '_'
+            } else {
+                false
+            }
+            if !prev_ident && !next_ident {
+                out.push_str(self_ty)
+                i += 4
+                continue
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.to_str() catch { std.Malformed => s.clone() }
+}
+
 pub fn EmitCtx.emit_type(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty_id: u32) {
     if ty_id == NO_ID || ty_id.to_u64() >= ast.tys.len() {
         ctx.out.push_str("()")
@@ -186,7 +219,7 @@ pub fn EmitCtx.emit_type(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty_id: u3
     if mapped == "Self" && !ctx.current_self_ty.is_empty() {
         ctx.out.push_str(ctx.current_self_ty)
     } else if !ctx.current_self_ty.is_empty() && mapped.contains("Self") {
-        ctx.out.push_str(mapped.replace("Self", ctx.current_self_ty))
+        ctx.out.push_str(replace_self_ty(mapped, ctx.current_self_ty))
     } else {
         ctx.out.push_str(mapped)
     }
@@ -344,7 +377,7 @@ pub fn strip_lifetimes_in_bound(raw: str) -> str {
     let prev = ""
     while prev != s {
         prev = s.clone()
-        s = s.replace("<, ", "<").replace("<,", "<").replace(", ,", ",").replace(",,", ",").replace(", >", ">").replace(",>", ">").replace("<>", "")
+        s = s.replace("<, ", "<").replace("<,", "<").replace(", ,", ",").replace(",,", ",").replace(", >", ">").replace(",>", ">").replace("<>", "").replace("<impl ", "<").replace(", impl ", ", ").replace("<dyn ", "<").replace(", dyn ", ", ")
     }
     s
 }
@@ -354,7 +387,7 @@ priv fn is_const_generic_lit_arg(arg: str) -> bool {
     if t.is_empty() {
         return false
     }
-    if t == "true" || t == "false" {
+    if t == "true" || t == "false" || t == "_" {
         return true
     }
     for i in 0..t.len() {
@@ -1532,11 +1565,11 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     ctx.current_fn_has_fail = !sig_fails.is_empty()
     ctx.blocked_reason = ""
     let ret_str = if fn_d.ret_ty != NO_ID {
-        let r = map_rust_type(ast, sema, fn_d.ret_ty)
+        let r = strip_lifetimes_in_bound(map_rust_type(ast, sema, fn_d.ret_ty))
         if r == "Self" && !owner_ty.is_empty() {
             owner_ty.clone()
         } else if !owner_ty.is_empty() && r.contains("Self") {
-            r.replace("Self", owner_ty)
+            replace_self_ty(r, owner_ty)
         } else {
             r
         }

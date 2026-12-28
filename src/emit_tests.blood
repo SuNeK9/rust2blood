@@ -1540,7 +1540,7 @@ test "emit wave 11 impl iter lifetimes macro fallback hrtb fn turbofish fails st
     assert out.code.contains("(1, (), 2)")
     assert out.code.contains("pub fn hrtb_fn<T>(f: (TyCtxt) -> T) -> T")
     assert out.code.contains("Rc<Vec<u64>>.new()")
-    assert out.code.contains("IndexVec.new()")
+    assert out.code.contains("IndexVec<u32>.new()")
     assert out.code.contains("SmallVec<[str; 2]>.new()")
     assert out.code.contains("Default.default()")
     assert !out.code.contains("fails { Option<str> }")
@@ -1881,5 +1881,88 @@ test "e2e blood check wave 14 continue arm dollar escape dup field and fn bound"
     """
     provide { std.sys.Host } {
         check_emitted_pkg("wave14_check_fixes", src)?
+    }
+}
+
+test "emit wave 15 ret_ty const args underscore arg self boundary odd backslash issue 26 and 27" {
+    let src = """
+    use core::ops::Range;
+
+    pub fn ret_const_args() -> IntoIter<u32, 3> {
+        IntoIter::new()
+    }
+
+    pub fn ret_vec_graph() -> VecGraph<u32, true> {
+        VecGraph::new()
+    }
+
+    pub fn ret_deep_reject() -> DeepRejectCtxt<u32, false, false> {
+        DeepRejectCtxt::new()
+    }
+
+    pub fn punct_wild(a: Punctuated<u32, _>) -> Punctuated<u32, _> {
+        a
+    }
+
+    pub struct NoSelfTyFilter { pub x: i32 }
+    impl NoSelfTyFilter {
+        pub fn mk() -> NoSelfTyFilter {
+            NoSelfTyFilter { x: 1 }
+        }
+    }
+
+    pub fn odd_bs_fmt(value: u32) -> String {
+        format!("'\\\\\\u{{{}}}'", value)
+    }
+
+    pub trait MixedUnit {
+        const ZERO_RESULT: Result<u8, u8>;
+    }
+    impl MixedUnit for [u8] {
+        const ZERO_RESULT: Result<u8, u8> = Ok(0u8);
+    }
+
+    pub struct Span {
+        pub span: Range<usize>,
+    }
+    """
+    let out = transpile_source(src, TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("-> IntoIter<u32>")
+    assert out.code.contains("-> VecGraph<u32>")
+    assert out.code.contains("-> DeepRejectCtxt<u32>")
+    assert out.code.contains("Punctuated<u32>")
+    assert !out.code.contains("Punctuated<u32, _>")
+    assert out.code.contains("NoSelfTyFilter")
+    assert !out.code.contains("NoNoSelfTyFilter")
+    assert out.code.contains("pub const slice_u8_ZERO_RESULT:")
+    assert !out.code.contains("pub const [u8]_ZERO_RESULT")
+    assert out.code.contains("pub span: std.Range")
+}
+
+test "e2e blood check issue 26 and issue 27" {
+    let src = """
+    use core::ops::Range;
+
+    pub trait MixedUnit {
+        const ZERO_RESULT: Result<u8, u8>;
+    }
+    impl MixedUnit for [u8] {
+        const ZERO_RESULT: Result<u8, u8> = Ok(0u8);
+    }
+
+    pub struct Span {
+        pub span: Range<usize>,
+    }
+
+    pub struct NoSelfTyFilter { pub x: i32 }
+    impl NoSelfTyFilter {
+        pub fn mk() -> NoSelfTyFilter {
+            NoSelfTyFilter { x: 1 }
+        }
+    }
+    """
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave15_issues_26_27", src)?
     }
 }

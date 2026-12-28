@@ -214,7 +214,7 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
         }
         .TupleStruct { path, elems } => {
             let praw = strip_generic_args(span_str(ast.src, path))
-            ctx.out.push_str(lower_pat_path(praw, ctx.current_self_ty))
+            ctx.out.push_str(strip_generic_args(lower_pat_path(praw, ctx.current_self_ty)))
             ctx.out.push_byte('(')
             let emitted_elems: u64 = 0
             let explicit_count: u64 = 0
