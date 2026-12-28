@@ -515,3 +515,33 @@ test "e2e wave 28 recursive emit_type alias isolation and 3 crate alias forwardi
         assert ws_rep.check_ok
     }
 }
+
+test "e2e wave 29 prelude enum vars pub mod globs and self crate glob reexports" {
+    provide { std.sys.Host } {
+        let base = "/tmp/r2b_wave29_ws_test"
+        let in_dir = "${base}/in"
+        let out_dir = "${base}/out"
+        let a_src = "${in_dir}/crate_a/src"
+        let b_src = "${in_dir}/crate_b/src"
+        std.sys.Fs.make_dir_all(a_src) catch { _ => {} }
+        std.sys.Fs.make_dir_all(b_src) catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[workspace]\nmembers = [\"crate_a\", \"crate_b\"]\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_a/Cargo.toml", "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\n") catch { _ => {} }
+        std.sys.write_text("${a_src}/lib.rs", "pub mod sub;\npub struct Item { pub v: u32 }\n") catch { _ => {} }
+        std.sys.write_text("${a_src}/sub.rs", "pub fn helper() -> u32 { 7 }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_b/Cargo.toml", "[package]\nname = \"crate_b\"\nversion = \"0.1.0\"\n[dependencies]\ncrate_a = { path = \"../crate_a\" }\n") catch { _ => {} }
+        std.sys.write_text("${b_src}/lib.rs", "mod user;\npub mod policy;\npub use crate_a::*;\npub(super) use crate::policy::Policy::{Allow, Warn};\n") catch { _ => {} }
+        std.sys.write_text("${b_src}/policy.rs", "pub enum Policy { Allow, Warn }\n") catch { _ => {} }
+        std.sys.write_text("${b_src}/user.rs", "use super::*;\nuse crate_a::*;\nuse crate::inner::Item;\npub fn p() -> Policy { Allow }\npub fn h() -> u32 { sub::helper() }\npub fn it(x: Item) -> u32 { x.v }\n") catch { _ => {} }
+
+        let ws_rep = run_workspace(in_dir, out_dir, WorkspaceOptions {
+            namespace_name: "ws_root",
+            check: true,
+        }) catch { _ => { assert false; return } }
+        let code_u = std.sys.Fs.read_text("${out_dir}/crate_b/src/user.blood") catch { _ => "" }
+        assert code_u.contains("Policy.Allow")
+        assert code_u.contains("crate_a.helper()")
+        assert code_u.contains("x: crate_a.Item")
+        assert ws_rep.check_ok
+    }
+}

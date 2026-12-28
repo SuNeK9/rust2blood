@@ -1022,6 +1022,117 @@ priv fn ws_extract_type_alias_params(ast: Ast, sema: SemaResult, ta: TypeAliasDe
     (params, param_names)
 }
 
+pub fn ws_extract_pub_mod_decls(src: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines = src.lines()
+    for i in 0..lines.len() {
+        let trimmed = lines[i].trim()
+        if !trimmed.starts_with("pub mod ") {
+            continue
+        }
+        let v: view str = trimmed[8..trimmed.len()]
+        let tail = v.trim()
+        if tail.contains("{") {
+            continue
+        }
+        if tail.ends_with(";") {
+            let name_v: view str = tail[0..tail.len() - 1]
+            let mod_name = name_v.trim()
+            if mod_name.len() > 0 && bridge_is_valid_id(mod_name) && !ws_contains(out, mod_name) {
+                out.push(mod_name)
+            }
+        }
+    }
+    out
+}
+
+priv fn ws_collect_explicit_enum_vars(tree: str, prefix: str, owner_crate: str, target_crate: str, is_self: bool, mut out_vars: Vec<str>) {
+    let t = tree.trim()
+    if t.is_empty() || t == "*" {
+        return
+    }
+    let lb = t.find("{") catch { NotFound => t.len() }
+    if lb < t.len() {
+        let head_v: view str = t[0..lb]
+        let head = head_v.trim()
+        if head.ends_with("::") {
+            let hv: view str = head[0..(head.len() - 2)]
+            head = hv.trim()
+        }
+        let next_prefix = if prefix.is_empty() {
+            head.clone()
+        } else if head.is_empty() {
+            prefix.clone()
+        } else {
+            "${prefix}::${head}"
+        }
+        let rb = t.len()
+        let depth: u64 = 0
+        for i in lb..t.len() {
+            let b = t.byte(i)
+            if b == '{' { depth += 1 }
+            else if b == '}' {
+                if depth > 0 { depth -= 1 }
+                if depth == 0 { rb = i; break }
+            }
+        }
+        if rb > lb {
+            let inner_v: view str = t[(lb + 1)..rb]
+            let inner = inner_v.to_owned()
+            let sub_depth: u64 = 0
+            let start: u64 = 0
+            for i in 0..inner.len() {
+                let b = inner.byte(i)
+                if b == '{' { sub_depth += 1 }
+                else if b == '}' && sub_depth > 0 { sub_depth -= 1 }
+                else if b == ',' && sub_depth == 0 {
+                    let part_v: view str = inner[start..i]
+                    ws_collect_explicit_enum_vars(part_v.trim(), next_prefix, owner_crate, target_crate, is_self, mut out_vars)
+                    start = i + 1
+                }
+            }
+            if start < inner.len() {
+                let tail_v: view str = inner[start..inner.len()]
+                ws_collect_explicit_enum_vars(tail_v.trim(), next_prefix, owner_crate, target_crate, is_self, mut out_vars)
+            }
+        }
+        return
+    }
+    let as_pos = t.find(" as ") catch { NotFound => t.len() }
+    let orig_part = if as_pos < t.len() {
+        let v: view str = t[0..as_pos]
+        v.trim()
+    } else {
+        t
+    }
+    if orig_part == "self" || orig_part == "*" || orig_part.ends_with("::*") {
+        return
+    }
+    let full = if prefix.is_empty() { orig_part.clone() } else { "${prefix}::${orig_part}" }
+    let last_sep = full.len()
+    let has_sep = false
+    for i in 0..full.len() {
+        if i + 1 < full.len() && full.byte(i) == ':' && full.byte(i + 1) == ':' {
+            last_sep = i
+            has_sep = true
+        }
+    }
+    if has_sep && last_sep > 0 && last_sep + 2 < full.len() {
+        let parent_v: view str = full[0..last_sep]
+        let leaf_v: view str = full[(last_sep + 2)..full.len()]
+        let parent_seg = strip_self_prefix(parent_v.trim())
+        let leaf_seg = leaf_v.trim()
+        if ws_is_upper_ident(parent_seg) && ws_is_upper_ident(leaf_seg) {
+            let qual = if is_self {
+                "${parent_seg}.${leaf_seg}"
+            } else {
+                "${target_crate}.${parent_seg}.${leaf_seg}"
+            }
+            out_vars.push("${leaf_seg}=${qual}")
+        }
+    }
+}
+
 priv fn run_single_crate_into(
     input_path: str,
     out_dir: str,
@@ -1033,6 +1144,7 @@ priv fn run_single_crate_into(
     known_enum_variants: Vec<str>,
     prelude_imports: Vec<str>,
     prelude_variants: Vec<str>,
+    dep_pub_mods: Vec<str>,
     opts: WorkspaceOptions,
     mut reports: Vec<WorkspaceFileReport>,
     file_prefix: str,
@@ -1077,6 +1189,7 @@ priv fn run_single_crate_into(
             known_enum_variants: known_enum_variants.clone(),
             prelude_imports: prelude_imports.clone(),
             prelude_variants: prelude_variants.clone(),
+            dep_pub_mods: dep_pub_mods.clone(),
         }
         let result = transpile_source(move src, t_opts)
         let deduped = dedup_workspace_code(result.code, unit, mut seen_fns, mut seen_types, mut seen_consts)
@@ -1141,6 +1254,7 @@ pub fn run_workspace(
         let crate_aliases = Map.new<str, Vec<str>>()
         let crate_prelude_imports = Map.new<str, Vec<str>>()
         let crate_prelude_variants = Map.new<str, Vec<str>>()
+        let crate_pub_mods = Map.new<str, Vec<str>>()
         let dep_graph = Map.new<str, Vec<str>>()
         let reexport_keys_by_crate = Map.new<str, Vec<str>>()
         for i in 0..members.len() {
@@ -1162,6 +1276,7 @@ pub fn run_workspace(
             let enum_var_list: Vec<str> = []
             let pre_imp_list: Vec<str> = []
             let pre_var_list: Vec<str> = []
+            let pub_mod_list: Vec<str> = []
             let globs: Vec<str> = []
             let rx_keys: Vec<str> = []
             let raw_aliases: Vec<(str, Vec<str>, Vec<str>, str)> = []
@@ -1173,6 +1288,12 @@ pub fn run_workspace(
                 }
                 let is_prelude = ws_is_prelude_file(rel)
                 let fsrc = std.sys.Fs.read_text(std.path.join(std.path.join(mabs, "src"), rel))?
+                let pmods = ws_extract_pub_mod_decls(fsrc)
+                for pmi in 0..pmods.len() {
+                    if !ws_contains(pub_mod_list, pmods[pmi]) {
+                        pub_mod_list.push(pmods[pmi].clone())
+                    }
+                }
                 let ast = parse_rust(move fsrc)
                 let sema = analyze_ast(ast)
                 let file_rx = Map.new<str, str>()
@@ -1237,8 +1358,11 @@ pub fn run_workspace(
                                 if sep < up.len() {
                                     let root_v: view str = up[0..sep]
                                     let root = root_v.trim().replace("-", "_")
-                                    if root != mpkg && member_set.contains(root) {
-                                        let rest_v: view str = up[(sep + 2)..up.len()]
+                                    let rest_v: view str = up[(sep + 2)..up.len()]
+                                    if root == "crate" || root == "self" || root == "super" {
+                                        ws_collect_explicit_enum_vars(rest_v.trim(), "", mpkg, mpkg, true, mut pre_var_list)
+                                    } else if root != mpkg && member_set.contains(root) {
+                                        ws_collect_explicit_enum_vars(rest_v.trim(), "", mpkg, root, false, mut pre_var_list)
                                         let tmp_rx = Map.new<str, str>()
                                         let tmp_gl: Vec<str> = []
                                         ws_collect_pub_use_syms(rest_v.trim(), mpkg, root, mut tmp_rx, mut tmp_gl)
@@ -1309,6 +1433,7 @@ pub fn run_workspace(
             crate_enum_variants.insert(mpkg.clone(), enum_var_list)
             crate_prelude_imports.insert(mpkg.clone(), pre_imp_list)
             crate_prelude_variants.insert(mpkg.clone(), pre_var_list)
+            crate_pub_mods.insert(mpkg.clone(), pub_mod_list)
             crate_defs.insert(mpkg.clone(), defs)
             crate_globs.insert(mpkg.clone(), globs)
             reexport_keys_by_crate.insert(mpkg.clone(), rx_keys)
@@ -1337,6 +1462,7 @@ pub fn run_workspace(
             // Include self-crate enum variants, aliases, preludes, and re-exports.
             let pre_imps: Vec<str> = []
             let pre_vars: Vec<str> = []
+            let pm_list: Vec<str> = []
             if crate_prelude_imports.get_view(mpkg) is .Some(pi) {
                 for idx in 0..pi.len() {
                     pre_imps.push(pi[idx].clone())
@@ -1376,9 +1502,39 @@ pub fn run_workspace(
                     }
                 }
             }
+            if crate_globs.get_view(mpkg) is .Some(self_globs) {
+                for gi in 0..self_globs.len() {
+                    let gt = self_globs[gi]
+                    if crate_def_lists.get_view(gt) is .Some(glist) {
+                        for gli in 0..glist.len() {
+                            let gsym = glist[gli]
+                            if ws_is_upper_ident(gsym) {
+                                let self_has = if crate_defs.get_view(mpkg) is .Some(sdefs) { sdefs.contains(gsym) } else { false }
+                                if !self_has {
+                                    if ws_resolve_reexport(mpkg, gsym.clone(), crate_defs, crate_reexports, crate_globs, 0) is .Some(target) {
+                                        let k = "${mpkg}.${gsym}"
+                                        if target != k {
+                                            rx_list.push("${k}=${target}")
+                                            if !exp_seen.contains(k) {
+                                                let _ = exp_seen.insert(k.clone())
+                                                exp_list.push(k)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let base_count = sibling_deps.len()
             for j in 0..base_count {
                 let d = sibling_deps[j].clone()
+                if crate_pub_mods.get_view(d) is .Some(pms) {
+                    for pmi in 0..pms.len() {
+                        pm_list.push("${d}.${pms[pmi]}")
+                    }
+                }
                 if crate_enum_variants.get_view(d) is .Some(devs) {
                     for ei in 0..devs.len() {
                         ev_list.push(devs[ei].clone())
@@ -1474,7 +1630,7 @@ pub fn run_workspace(
                 }
             }
             let mout = std.path.join(out_dir, mpkg)
-            let (mf, mt, mb) = run_single_crate_into(mabs, mout, mpkg.clone(), sibling_deps, rx_list, exp_list, ta_list, ev_list, pre_imps, pre_vars, opts, mut reports, mpkg)?
+            let (mf, mt, mb) = run_single_crate_into(mabs, mout, mpkg.clone(), sibling_deps, rx_list, exp_list, ta_list, ev_list, pre_imps, pre_vars, pm_list, opts, mut reports, mpkg)?
             total_files += mf
             total_translated += mt
             total_blocked += mb
@@ -1506,8 +1662,9 @@ pub fn run_workspace(
     let empty_ev: Vec<str> = []
     let empty_pi: Vec<str> = []
     let empty_pv: Vec<str> = []
+    let empty_pm: Vec<str> = []
     let reports: Vec<WorkspaceFileReport> = []
-    let (total_files, total_translated, total_blocked) = run_single_crate_into(input_path, out_dir, opts.namespace_name.clone(), empty_deps, empty_rx, empty_exp, empty_ta, empty_ev, empty_pi, empty_pv, opts, mut reports, "")?
+    let (total_files, total_translated, total_blocked) = run_single_crate_into(input_path, out_dir, opts.namespace_name.clone(), empty_deps, empty_rx, empty_exp, empty_ta, empty_ev, empty_pi, empty_pv, empty_pm, opts, mut reports, "")?
 
     let check_ok: bool = true
     let check_output: str = ""

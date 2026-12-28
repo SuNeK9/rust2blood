@@ -12,6 +12,7 @@ pub struct TranspileOptions {
     pub known_enum_variants: Vec<str> = []
     pub prelude_imports: Vec<str> = []
     pub prelude_variants: Vec<str> = []
+    pub dep_pub_mods: Vec<str> = []
 }
 
 priv struct GenericTypeAlias {
@@ -72,6 +73,10 @@ pub struct EmitCtx {
     pub enum_variants_map: Map<str, Vec<str>>
     pub prelude_import_map: Map<str, str>
     pub prelude_variant_map: Map<str, str>
+    pub dep_pub_mod_lists: Map<str, Vec<str>>
+    pub uses_io_error: bool
+    pub uses_fmt_error: bool
+    pub uses_std_write: bool
     pub generic_aliases: Map<str, GenericTypeAlias>
     pub non_generic_aliases: Map<str, str>
     pub impl_assoc_types: Map<str, str>
@@ -171,6 +176,26 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
             pre_var_map.insert(k_v.to_owned(), v_v.to_owned())
         }
         pre_var_vec.push(entry.clone())
+    }
+    let pm_lists = Map.new<str, Vec<str>>()
+    let pm_vec: Vec<str> = []
+    for i in 0..opts.dep_pub_mods.len() {
+        let entry = opts.dep_pub_mods[i]
+        let dot = entry.find(".") catch { NotFound => entry.len() }
+        if dot > 0 && dot + 1 < entry.len() {
+            let c_v: view str = entry[0..dot]
+            let m_v: view str = entry[(dot + 1)..entry.len()]
+            let ck = c_v.to_owned()
+            let list: Vec<str> = []
+            if pm_lists.get_view(ck) is .Some(prev) {
+                for pi in 0..prev.len() {
+                    list.push(prev[pi].clone())
+                }
+            }
+            list.push(m_v.to_owned())
+            pm_lists.insert(ck, list)
+        }
+        pm_vec.push(entry.clone())
     }
     let g_aliases = Map.new<str, GenericTypeAlias>()
     let ng_aliases = Map.new<str, str>()
@@ -274,6 +299,10 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         enum_variants_map: ev_map
         prelude_import_map: pre_imp_map
         prelude_variant_map: pre_var_map
+        dep_pub_mod_lists: pm_lists
+        uses_io_error: false
+        uses_fmt_error: false
+        uses_std_write: false
         generic_aliases: g_aliases
         non_generic_aliases: ng_aliases
         impl_assoc_types: Map.new<str, str>()
@@ -297,6 +326,7 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
             known_enum_variants: ev_vec
             prelude_imports: pre_imp_vec
             prelude_variants: pre_var_vec
+            dep_pub_mods: pm_vec
         }
     }
 }
@@ -427,6 +457,35 @@ pub fn EmitCtx.emit_type(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty_id: u3
     }
     let tk = ast.tys[ty_id.to_u64()].kind
     // Recurse structurally so `alias::Type` / `dep::submod::Type` are preserved inside refs, slices, tuples, arrays, and generic args.
+    match tk {
+        .Path { path, args } => {
+            let rp = span_str(ast.src, path)
+            if rp == "io::Error" || rp == "std::io::Error" || (rp == "Error" && ctx.uses_io_error && !sema.structs.contains_str("Error") && !sema.enums.contains_str("Error")) {
+                ctx.out.push_str("std.sys.IoError")
+                return
+            }
+            if rp == "fmt::Error" || rp == "std::fmt::Error" || rp == "core::fmt::Error" || (rp == "Error" && ctx.uses_fmt_error && !sema.structs.contains_str("Error") && !sema.enums.contains_str("Error")) {
+                ctx.out.push_str("str")
+                return
+            }
+            if rp == "std::io::Write" || rp == "std::fmt::Write" || rp == "core::fmt::Write" || rp == "io::Write" || rp == "fmt::Write" || (rp == "Write" && ctx.uses_std_write && !sema.structs.contains_str("Write") && !sema.enums.contains_str("Write")) {
+                ctx.out.push_str("std.text.Builder")
+                return
+            }
+            if (rp == "io::Result" || rp == "std::io::Result") && args.len >= 1 {
+                let ok_id = ast.id_pool[args.start.to_u64()]
+                ctx.out.push_str("Result<")
+                ctx.emit_type(ast, sema, ok_id)
+                ctx.out.push_str(", std.sys.IoError>")
+                return
+            }
+            if rp == "fmt::Result" || rp == "std::fmt::Result" || rp == "core::fmt::Result" {
+                ctx.out.push_str("Result<(), str>")
+                return
+            }
+        }
+        _ => {}
+    }
     match tk {
         .Ref { is_mut: _, inner } => {
             ctx.emit_type(ast, sema, inner)
@@ -905,7 +964,12 @@ priv fn strip_lifetime_bounds(bounds: str) -> str {
     let count: u64 = 0
     for p in parts {
         let t = p.trim()
-        if t.is_empty() || t.starts_with("'") || t == "Send" || t == "Sync" || t == "Sized" || t == "?Sized" || t == "Unpin" || t == "Debug" || t == "RefUnwindSafe" || t == "UnwindSafe" {
+        if t.is_empty() || t.starts_with("'") || t == "Send" || t == "Sync" || t == "Sized" || t == "?Sized" || t == "Unpin" || t == "Debug" || t == "RefUnwindSafe" || t == "UnwindSafe"
+            || t == "Any" || t == "DerefMut"
+            || t.starts_with("Borrow<") || t.starts_with("BorrowMut<")
+            || t.starts_with("AsRef<") || t.starts_with("AsMut<")
+            || t.starts_with("Deref<")
+        {
             continue
         }
         let cleaned = strip_lifetimes_in_bound(t)
@@ -2558,6 +2622,20 @@ priv fn collect_ctx_items(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, item_id:
             if uid.to_u64() < ast.uses.len() {
                 let up = span_str(ast.src, ast.uses[uid.to_u64()].path)
                 let ut = up.trim()
+                if ut.contains("std::io") || ut == "io" {
+                    ctx.uses_io_error = true
+                    if ut.contains("Write") || ut.ends_with("::*") {
+                        ctx.uses_std_write = true
+                    }
+                }
+                if ut.contains("std::fmt") || ut.contains("core::fmt") || ut == "fmt" {
+                    if ut.contains("Error") || ut.ends_with("::*") {
+                        ctx.uses_fmt_error = true
+                    }
+                    if ut.contains("Write") || ut.ends_with("::*") {
+                        ctx.uses_std_write = true
+                    }
+                }
                 if ut.ends_with("::*") {
                     let prefix_v: view str = ut[0..(ut.len() - 3)]
                     let ename = strip_self_prefix(prefix_v.trim())
@@ -2670,6 +2748,14 @@ priv fn parse_use_tree_into(mut ctx: EmitCtx, sema: SemaResult, prefix: str, tre
                         key
                     }
                     ctx.dep_imports.insert(sym.clone(), resolved)
+                }
+            }
+        }
+        if ctx.dep_pub_mod_lists.get_view(root_crate) is .Some(pmods) {
+            for mi in 0..pmods.len() {
+                let pm = pmods[mi]
+                if !is_local_symbol(sema, pm) && !ctx.dep_mod_aliases.contains_str(pm) {
+                    ctx.dep_mod_aliases.insert(pm.clone(), root_crate.clone())
                 }
             }
         }

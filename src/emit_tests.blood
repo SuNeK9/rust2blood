@@ -2556,3 +2556,30 @@ test "emit wave 28 1-arg writeln and empty let init safety" {
     assert out.code.contains("s.push(\"\\n\")")
     assert !out.code.contains("let _ = \n")
 }
+
+test "emit and e2e blood check wave 29 std io fmt borrow" {
+    let src = """
+    use std::io;
+    use std::fmt;
+
+    pub fn f() -> io::Result<()> {
+        Ok(())
+    }
+
+    pub fn g() -> fmt::Result {
+        Ok(())
+    }
+
+    pub fn h<K: Borrow<str>>(k: K) -> K {
+        k
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("Result<(), std.sys.IoError>")
+    assert out.code.contains("Result<(), str>")
+    assert !out.code.contains("Borrow<")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave29_std_io_fmt_borrow", src)?
+    }
+}

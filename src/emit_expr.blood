@@ -1754,6 +1754,14 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                 ctx.out.push_byte(')')
                 return
             }
+            if ctx.dep_mod_aliases.get_view(rstr) is .Some(dcrate) {
+                let qkey = "${dcrate}.${escape_blood_ident(mraw)}"
+                ctx.out.push_str(resolve_reexport_key(ctx, qkey))
+                ctx.out.push_byte('(')
+                emit_arg_list(mut ctx, ast, sema, args, "")
+                ctx.out.push_byte(')')
+                return
+            }
         }
     }
     if try_emit_iter_chain(mut ctx, ast, sema, expr_id) {
