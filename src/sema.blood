@@ -210,7 +210,12 @@ priv fn map_rust_type_depth(ast: Ast, sema: SemaResult, ty_id: u32, depth: u32) 
                 }
                 "Cow" => {
                     if args.len >= 1 {
-                        return map_rust_type_depth(ast, sema, pool_id(ast, args, 0), depth + 1)
+                        let inner = map_rust_type_depth(ast, sema, pool_id(ast, args, args.len - 1), depth + 1)
+                        if inner.starts_with("[") && inner.ends_with("]") && inner.len() >= 2 {
+                            let elem_v: view str = inner[1..(inner.len() - 1)]
+                            return format_generic_1("Vec", elem_v.to_owned())
+                        }
+                        return inner
                     }
                     return "str"
                 }

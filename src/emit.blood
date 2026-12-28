@@ -15,6 +15,7 @@ pub struct TranspileOptions {
     pub dep_pub_mods: Vec<str> = []
     pub macro_defs: Vec<MacroRuleDef> = []
     pub known_trait_assocs: Vec<str> = []
+    pub mod_reexports: Vec<str> = []
 }
 
 priv struct GenericTypeAlias {
@@ -93,6 +94,7 @@ pub struct EmitCtx {
     pub macro_defs: Map<str, MacroRuleDef>
     pub macro_expand_depth: u32
     pub trait_assocs_map: Map<str, Vec<str>>
+    pub mod_reexport_map: Map<str, str>
     pub opts: TranspileOptions
 }
 
@@ -298,6 +300,16 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
             }
         }
     }
+    let mod_rx_map = Map.new<str, str>()
+    for mi in 0..opts.mod_reexports.len() {
+        let entry = opts.mod_reexports[mi]
+        let eq = entry.find("=") catch { NotFound => entry.len() }
+        if eq > 0 && eq + 1 < entry.len() {
+            let k_v: view str = entry[0..eq]
+            let v_v: view str = entry[(eq + 1)..entry.len()]
+            mod_rx_map.insert(k_v.to_owned(), v_v.to_owned())
+        }
+    }
     EmitCtx {
         out: std.bytes.Bytes.with_capacity(4096)
         indent: 0
@@ -347,6 +359,7 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         macro_defs: mdef_map
         macro_expand_depth: 0
         trait_assocs_map: ta_map
+        mod_reexport_map: mod_rx_map
         opts: TranspileOptions {
             namespace_name: opts.namespace_name.clone()
             emit_tests: opts.emit_tests
@@ -1232,6 +1245,10 @@ pub fn emit_enum_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, e_id: u32) {
     emit_generics(mut ctx, ast, sema, en.generics)
     ctx.out.push_str(" {\n")
     ctx.indent += 1
+    if en.variants.len == 0 {
+        ctx.write_indent()
+        ctx.out.push_str("Never // uninhabited Rust enum\n")
+    }
     for i in 0..en.variants.len {
         let idx = en.variants.start + i
         if idx.to_u64() >= ast.id_pool.len() {
@@ -2506,7 +2523,7 @@ priv fn flatten_bound_paths(ctx: EmitCtx, bound: str) -> str {
     out.to_str() catch { std.Malformed => norm }
 }
 
-priv fn emit_merged_generics(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, owner_generics: IdRange, fn_generics: IdRange, where_bounds: Map<str, str>) {
+priv fn emit_merged_generics(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, owner_ty: str, owner_generics: IdRange, fn_generics: IdRange, where_bounds: Map<str, str>) {
     let seen = Set.new<str>()
     let items: Vec<(str, str)> = []
     let ranges: Vec<IdRange> = [owner_generics, fn_generics]
@@ -2551,7 +2568,8 @@ priv fn emit_merged_generics(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, owner
         let (ename, bound) = items[i]
         ctx.out.push_str(ename)
         if !bound.is_empty() && is_clean_blood_trait_bound(bound) {
-            let flat_b = flatten_bound_paths(ctx, bound)
+            let no_self_b = replace_self_ty(bound, strip_self_crate_prefix(ctx, owner_ty))
+            let flat_b = flatten_bound_paths(ctx, no_self_b)
             let qbound = strip_self_crate_prefix(ctx, qualify_dep_ident(ctx, flat_b).replace(" <", "<"))
             if is_clean_blood_trait_bound(qbound) {
                 ctx.out.push_str(": ")
@@ -2789,7 +2807,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
         }
         ctx.out.push_str(blood_name)
         let where_bounds = extract_where_bounds(ast.src, fn_d.span, fn_d.body, ast)
-        emit_merged_generics(mut ctx, ast, sema, owner_generics, fn_d.generics, where_bounds)
+        emit_merged_generics(mut ctx, ast, sema, owner_ty, owner_generics, fn_d.generics, where_bounds)
         ctx.out.push_byte('(')
         let const_emitted: u64 = 0
         for gi in 0..fn_d.generics.len {
@@ -2940,7 +2958,7 @@ priv fn emit_stub_fn(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, fn_d: FnDecl,
     }
     ctx.out.push_str(blood_name)
     let stub_where = extract_where_bounds(ast.src, fn_d.span, fn_d.body, ast)
-    emit_merged_generics(mut ctx, ast, sema, owner_generics, fn_d.generics, stub_where)
+    emit_merged_generics(mut ctx, ast, sema, owner_ty, owner_generics, fn_d.generics, stub_where)
     ctx.out.push_byte('(')
     emit_param_list(mut ctx, ast, sema, fn_d.params, owner_ty)
     ctx.out.push_byte(')')
@@ -3680,6 +3698,27 @@ pub fn collapse_dep_crate_path(ctx: EmitCtx, dot_path: str) -> str {
     }
     if !ctx.dep_crates.contains(root) {
         return dot_path.clone()
+    }
+    // Check module re-exports: `pub use dep_b::submod;` -> `dep_a.submod.Sym` => `dep_b.Sym`.
+    if parts.len() >= 3 {
+        let mr_key = "${root}.${parts[1]}"
+        if ctx.mod_reexport_map.get_view(mr_key) is .Some(target_crate) {
+            let out_m = std.bytes.Bytes.with_capacity(dot_path.len())
+            out_m.push_str(target_crate)
+            let skip_l = true
+            for mi in 2..parts.len() {
+                let seg = parts[mi]
+                let is_last = mi + 1 == parts.len()
+                if skip_l && !is_last && !seg.is_empty() && seg.byte(0) >= 'a' && seg.byte(0) <= 'z' {
+                    continue
+                }
+                skip_l = false
+                out_m.push_byte('.')
+                out_m.push_str(escape_blood_ident(seg))
+            }
+            let redirected = out_m.to_str() catch { std.Malformed => dot_path.clone() }
+            return resolve_reexport_key(ctx, redirected)
+        }
     }
     let out = std.bytes.Bytes.with_capacity(dot_path.len())
     out.push_str(root)

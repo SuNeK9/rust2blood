@@ -297,6 +297,14 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
         }
         .TupleStruct { path, elems } => {
             let praw = strip_generic_args(span_str(ast.src, path))
+            if praw == "Cow::Borrowed" || praw == "Cow::Owned" || praw == "std::borrow::Cow::Borrowed" || praw == "std::borrow::Cow::Owned" || praw == "alloc::borrow::Cow::Borrowed" || praw == "alloc::borrow::Cow::Owned" {
+                if elems.len == 1 && elems.start.to_u64() < ast.id_pool.len() {
+                    emit_pat(mut ctx, ast, sema, ast.id_pool[elems.start.to_u64()])
+                } else {
+                    ctx.out.push_byte('_')
+                }
+                return
+            }
             if praw == "ControlFlow::Continue" || praw == "core::ops::ControlFlow::Continue" || praw == "std::ops::ControlFlow::Continue" {
                 ctx.out.push_str(".Ok")
             } else if praw == "ControlFlow::Break" || praw == "core::ops::ControlFlow::Break" || praw == "std::ops::ControlFlow::Break" {
@@ -1788,6 +1796,32 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
             }
         }
     }
+    // Lower closure-field calls `(obj.field)(args)` / `(tup.0)(args)` -> `{ let _cb = obj.field; _cb(args) }`.
+    let field_callee = NO_ID
+    if callee != NO_ID && callee.to_u64() < ast.exprs.len() {
+        let ck = ast.exprs[callee.to_u64()].kind
+        if ck is .Field { .. } {
+            field_callee = callee
+        } else if ck is .Paren { inner } {
+            if inner != NO_ID && inner.to_u64() < ast.exprs.len() && ast.exprs[inner.to_u64()].kind is .Field { .. } {
+                field_callee = inner
+            }
+        }
+    }
+    if field_callee != NO_ID {
+        let cb_name = "_cb_${ctx.temp_counter}"
+        ctx.temp_counter += 1
+        ctx.out.push_str("{ let ")
+        ctx.out.push_str(cb_name)
+        ctx.out.push_str(" = ")
+        emit_expr(mut ctx, ast, sema, field_callee)
+        ctx.out.push_str("; ")
+        ctx.out.push_str(cb_name)
+        ctx.out.push_byte('(')
+        emit_arg_list(mut ctx, ast, sema, args, "")
+        ctx.out.push_str(") }")
+        return
+    }
     emit_expr(mut ctx, ast, sema, callee)
     ctx.out.push_byte('(')
     let prepended: u64 = 0
@@ -2387,9 +2421,55 @@ priv fn emit_loop(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, body: u32) {
     ctx.out.push_byte('}')
 }
 
+priv fn pat_has_variant_or_tuple_struct(ast: Ast, pat_id: u32) -> bool {
+    if pat_id == NO_ID || pat_id.to_u64() >= ast.pats.len() {
+        return false
+    }
+    match ast.pats[pat_id.to_u64()].kind {
+        .TupleStruct { path: _, elems: _ } => true
+        .Tuple { elems } => {
+            for i in 0..elems.len {
+                let idx = (elems.start + i).to_u64()
+                if idx < ast.id_pool.len() && pat_has_variant_or_tuple_struct(ast, ast.id_pool[idx]) {
+                    return true
+                }
+            }
+            false
+        }
+        .Struct { path: _, fields, has_rest: _ } => {
+            for i in 0..fields.len {
+                let idx = (fields.start + i).to_u64()
+                if idx < ast.id_pool.len() {
+                    let fid = ast.id_pool[idx]
+                    if fid.to_u64() < ast.field_inits.len() {
+                        if pat_has_variant_or_tuple_struct(ast, ast.field_inits[fid.to_u64()].value) {
+                            return true
+                        }
+                    }
+                }
+            }
+            false
+        }
+        .Ref { is_mut: _, inner } => pat_has_variant_or_tuple_struct(ast, inner)
+        _ => false
+    }
+}
+
 priv fn emit_for(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat: u32, iter: u32, body: u32) {
+    let desugar = pat_has_variant_or_tuple_struct(ast, pat)
+    let tmp_name = if desugar {
+        let tn = "_for_item_${ctx.temp_counter}"
+        ctx.temp_counter += 1
+        tn
+    } else {
+        ""
+    }
     ctx.out.push_str("for ")
-    emit_pat(mut ctx, ast, sema, pat)
+    if desugar {
+        ctx.out.push_str(tmp_name)
+    } else {
+        emit_pat(mut ctx, ast, sema, pat)
+    }
     ctx.out.push_str(" in ")
     if iter.to_u64() < ast.exprs.len() {
         let ie = ast.exprs[iter.to_u64()]
@@ -2408,6 +2488,14 @@ priv fn emit_for(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat: u32, iter: u
     }
     ctx.out.push_str(" {\n")
     ctx.indent += 1
+    if desugar {
+        ctx.write_indent()
+        ctx.out.push_str("let ")
+        emit_pat(mut ctx, ast, sema, pat)
+        ctx.out.push_str(" = ")
+        ctx.out.push_str(tmp_name)
+        ctx.out.push_str(" else { continue }\n")
+    }
     emit_block_contents(mut ctx, ast, sema, body)
     ctx.indent -= 1
     ctx.write_indent()

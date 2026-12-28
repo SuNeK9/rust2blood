@@ -2902,3 +2902,53 @@ test "emit and e2e blood check wave 36 error import alias call and impl alias" {
         check_emitted_pkg("wave36_error_alias_call_impl", src)?
     }
 }
+
+test "emit and e2e blood check wave 37 self bound empty enum for pat closure field and cow" {
+    let src = """
+    use std::borrow::Cow;
+
+    pub trait Rel<T> {
+        fn check(&self, _other: &T) -> bool;
+    }
+    pub struct Node { pub id: i32 }
+    impl Node {
+        pub fn test_rel<R: Rel<Self>>(&self, _r: R) -> i32 { self.id }
+    }
+
+    pub enum Empty {}
+
+    pub enum Wrap { Pair(i32, i32) }
+    pub fn sum_pairs(xs: Vec<Wrap>) -> i32 {
+        let mut s = 0;
+        for Wrap::Pair(a, b) in xs {
+            s += a + b;
+        }
+        s
+    }
+
+    pub struct Holder { pub cb: fn(i32) -> i32 }
+    impl Holder {
+        pub fn run(&self, x: i32) -> i32 {
+            (self.cb)(x)
+        }
+    }
+
+    pub fn cow_str(c: Cow<'_, str>) -> Cow<'_, str> {
+        let _ = Cow::Borrowed("hi");
+        match c {
+            Cow::Owned(s) => Cow::Borrowed(s),
+        }
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("pub fn Node.test_rel<R: Rel<Node>>")
+    assert out.code.contains("Never")
+    assert out.code.contains("else { continue }")
+    assert out.code.contains("let _cb_")
+    assert !out.code.contains("(val.cb)(x)")
+    assert out.code.contains("cow_str(") && out.code.contains("c: str) -> str")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave37_self_empty_for_cb_cow", src)?
+    }
+}

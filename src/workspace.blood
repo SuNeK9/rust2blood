@@ -679,18 +679,15 @@ priv fn ws_collect_index_item(
                                 ws_collect_pub_use_syms(rest, crate_name, root, mut reexports, mut globs)
                             }
                         } else if root == crate_name || root == "self" || root == "crate" {
-                            // Handle `pub use self::MyEnum::*;` / `pub use crate::MyEnum::*;`.
+                            // Record `pub use self::MyEnum::*;` / `pub use crate::MyEnum::*;` as pending
+                            // so Pass 1 can resolve them even when `pub use` precedes `pub enum`.
                             let rest_v: view str = up[(sep + 2)..up.len()]
                             let rest = rest_v.trim()
                             if rest.ends_with("::*") {
                                 let pv: view str = rest[0..(rest.len() - 3)]
                                 let ename = escape_blood_ident(strip_self_prefix(pv.trim()))
-                                let ekey = "${crate_name}.${ename}"
-                                if enum_variants.get_view(ekey) is .Some(evs) {
-                                    for vi in 0..evs.len() {
-                                        let vn = evs[vi]
-                                        reexports.insert("${crate_name}.${vn}", "${crate_name}.${ename}.${vn}")
-                                    }
+                                if !ename.is_empty() {
+                                    reexports.insert("__ENUM_GLOB__:${crate_name}.${ename}", ename.clone())
                                 }
                             }
                         }
@@ -1231,6 +1228,7 @@ priv fn run_single_crate_into(
     dep_pub_mods: Vec<str>,
     macro_defs: Vec<MacroRuleDef>,
     known_trait_assocs: Vec<str>,
+    mod_reexports: Vec<str>,
     opts: WorkspaceOptions,
     mut reports: Vec<WorkspaceFileReport>,
     file_prefix: str,
@@ -1278,6 +1276,7 @@ priv fn run_single_crate_into(
             dep_pub_mods: dep_pub_mods.clone(),
             macro_defs: ws_clone_macro_defs(macro_defs),
             known_trait_assocs: known_trait_assocs.clone(),
+            mod_reexports: mod_reexports.clone(),
         }
         let result = transpile_source(move src, t_opts)
         let deduped = dedup_workspace_code(result.code, unit, mut seen_fns, mut seen_types, mut seen_consts)
@@ -1347,6 +1346,7 @@ pub fn run_workspace(
         let trait_direct_assocs = Map.new<str, Vec<str>>()
         let trait_supers = Map.new<str, Vec<str>>()
         let trait_keys_by_crate = Map.new<str, Vec<str>>()
+        let mod_reexports_list: Vec<str> = []
         let dep_graph = Map.new<str, Vec<str>>()
         let reexport_keys_by_crate = Map.new<str, Vec<str>>()
         for i in 0..members.len() {
@@ -1526,8 +1526,24 @@ pub fn run_workspace(
                     enum_var_list.push("${ek}=${ws_bytes_str(move vbuf)}")
                 }
                 for (k, v) in file_rx.entries() {
-                    crate_reexports.insert(k.clone(), v.clone())
-                    rx_keys.push(k.clone())
+                    if k.starts_with("__ENUM_GLOB__:") {
+                        crate_reexports.insert(k.clone(), v.clone())
+                        rx_keys.push(k.clone())
+                    } else {
+                        crate_reexports.insert(k.clone(), v.clone())
+                        rx_keys.push(k.clone())
+                        // Also record module re-exports `pub use dep::submod;` -> `"owner.submod=dep"`.
+                        let dot_k = k.find(".") catch { NotFound => k.len() }
+                        let dot_v = v.find(".") catch { NotFound => v.len() }
+                        if dot_k < k.len() && dot_v < v.len() {
+                            let kv: view str = k[(dot_k + 1)..k.len()]
+                            let leaf = kv.to_owned()
+                            if !leaf.is_empty() && leaf.byte(0) >= 'a' && leaf.byte(0) <= 'z' {
+                                let tgt_v: view str = v[0..dot_v]
+                                mod_reexports_list.push("${k}=${tgt_v}")
+                            }
+                        }
+                    }
                 }
             }
             // Expand sibling non-generic aliases within the same crate (up to 3 passes).
@@ -1559,6 +1575,43 @@ pub fn run_workspace(
                 }
                 let pstr = ws_bytes_str(move pbuf)
                 encoded_aliases.push("${mpkg}.${anm}|${pstr}|${qrhs}")
+            }
+            // Resolve deferred `pub use self::Enum::*;` / `pub use crate::Enum::*;` globs now that all enums are collected.
+            let enum_ev_map = Map.new<str, Vec<str>>()
+            for ei in 0..enum_var_list.len() {
+                let entry = enum_var_list[ei]
+                let eq = entry.find("=") catch { NotFound => entry.len() }
+                if eq > 0 && eq + 1 < entry.len() {
+                    let kv: view str = entry[0..eq]
+                    let vv: view str = entry[(eq + 1)..entry.len()]
+                    let parts = vv.to_owned().split(",")
+                    let vs: Vec<str> = []
+                    for pi in 0..parts.len() {
+                        let p = parts[pi].trim()
+                        if !p.is_empty() { vs.push(p) }
+                    }
+                    enum_ev_map.insert(kv.to_owned(), vs)
+                }
+            }
+            let resolved_glob_keys: Vec<str> = []
+            for ri in 0..rx_keys.len() {
+                let rk = rx_keys[ri]
+                if rk.starts_with("__ENUM_GLOB__:") {
+                    let prefix_len: u64 = 14
+                    let ekey_v: view str = rk[prefix_len..rk.len()]
+                    let ekey = ekey_v.to_owned()
+                    if enum_ev_map.get_view(ekey) is .Some(evs) {
+                        for vi in 0..evs.len() {
+                            let vn = evs[vi]
+                            let vk = "${mpkg}.${vn}"
+                            crate_reexports.insert(vk.clone(), "${ekey}.${vn}")
+                            resolved_glob_keys.push(vk)
+                        }
+                    }
+                }
+            }
+            for ri in 0..resolved_glob_keys.len() {
+                rx_keys.push(resolved_glob_keys[ri].clone())
             }
             crate_aliases.insert(mpkg.clone(), encoded_aliases)
             crate_def_lists.insert(mpkg.clone(), def_list)
@@ -1998,7 +2051,7 @@ pub fn run_workspace(
                 }
             }
             let mout = std.path.join(out_dir, mpkg)
-            let (mf, mt, mb) = run_single_crate_into(mabs, mout, mpkg.clone(), sibling_deps, rx_list, exp_list, ta_list, ev_list, pre_imps, pre_vars, pm_list, m_defs, ta_assoc_list, opts, mut reports, mpkg)?
+            let (mf, mt, mb) = run_single_crate_into(mabs, mout, mpkg.clone(), sibling_deps, rx_list, exp_list, ta_list, ev_list, pre_imps, pre_vars, pm_list, m_defs, ta_assoc_list, mod_reexports_list.clone(), opts, mut reports, mpkg)?
             total_files += mf
             total_translated += mt
             total_blocked += mb
@@ -2033,8 +2086,9 @@ pub fn run_workspace(
     let empty_pm: Vec<str> = []
     let empty_md: Vec<MacroRuleDef> = []
     let empty_tassocs: Vec<str> = []
+    let empty_mrx: Vec<str> = []
     let reports: Vec<WorkspaceFileReport> = []
-    let (total_files, total_translated, total_blocked) = run_single_crate_into(input_path, out_dir, opts.namespace_name.clone(), empty_deps, empty_rx, empty_exp, empty_ta, empty_ev, empty_pi, empty_pv, empty_pm, empty_md, empty_tassocs, opts, mut reports, "")?
+    let (total_files, total_translated, total_blocked) = run_single_crate_into(input_path, out_dir, opts.namespace_name.clone(), empty_deps, empty_rx, empty_exp, empty_ta, empty_ev, empty_pi, empty_pv, empty_pm, empty_md, empty_tassocs, empty_mrx, opts, mut reports, "")?
 
     let check_ok: bool = true
     let check_output: str = ""
