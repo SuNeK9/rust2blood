@@ -860,11 +860,11 @@ pub fn expand_macro_call(def: MacroRuleDef, args_src: str) -> Option<str> {
         let singles = Map.new<str, str>()
         let reps = Map.new<str, Vec<str>>()
         let nested = Map.new<str, Vec<Vec<str>>>()
-        let fuel: u32 = 4096
+        let fuel: u32 = 32768
         let res = me_match_seq(arm.matcher, 0, arm.matcher.len(), input, 0, input.len(), move singles, move reps, move nested, mut fuel)
         if res.ok && res.i_pos == input.len() {
             let out_toks: Vec<str> = []
-            let budget: u64 = 65536
+            let budget: u64 = 262144
             me_transcribe_seq(arm.template, 0, arm.template.len(), res.singles, res.reps, res.nested_reps, def.defining_crate, mut out_toks, mut budget)
             if budget == 0 {
                 return .None

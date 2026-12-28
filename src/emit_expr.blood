@@ -1304,6 +1304,17 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
                 return
             }
         } else if parts.len() == 3 {
+            let reexp_enum_key = "${parts[0].replace("-", "_")}.${escape_blood_ident(parts[1])}"
+            if ctx.reexport_map.get_view(reexp_enum_key) is .Some(rtarget) {
+                let full_r = "${rtarget}.${escape_blood_ident(parts[2])}"
+                if full_r.starts_with("${ctx.opts.namespace_name}.") {
+                    let tail_v: view str = full_r[(ctx.opts.namespace_name.len() + 1)..full_r.len()]
+                    ctx.out.push_str(tail_v)
+                } else {
+                    ctx.out.push_str(full_r)
+                }
+                return
+            }
             let qalias = "${parts[0].replace("-", "_")}.${escape_blood_ident(parts[1])}"
             let alias_head = resolve_alias_base(ctx, qalias)
             if !alias_head.is_empty() {
@@ -1759,6 +1770,28 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
             ctx.out.push_str(").to_i64()")
             return
         }
+        "NonZero::new" | "core::num::NonZero::new" | "std::num::NonZero::new"
+        | "NonZeroU8::new" | "NonZeroU16::new" | "NonZeroU32::new" | "NonZeroU64::new" | "NonZeroU128::new" | "NonZeroUsize::new"
+        | "NonZeroI8::new" | "NonZeroI16::new" | "NonZeroI32::new" | "NonZeroI64::new" | "NonZeroI128::new" | "NonZeroIsize::new" => {
+            let nz = "_nz_${ctx.temp_counter}"
+            ctx.temp_counter += 1
+            ctx.out.push_str("{ let ")
+            ctx.out.push_str(nz)
+            ctx.out.push_str(" = ")
+            emit_arg_list(mut ctx, ast, sema, args, "")
+            ctx.out.push_str("; if ")
+            ctx.out.push_str(nz)
+            ctx.out.push_str(" != 0 { .Some(")
+            ctx.out.push_str(nz)
+            ctx.out.push_str(") } else { .None } }")
+            return
+        }
+        "NonZero::new_unchecked" | "core::num::NonZero::new_unchecked" | "std::num::NonZero::new_unchecked"
+        | "NonZeroU8::new_unchecked" | "NonZeroU16::new_unchecked" | "NonZeroU32::new_unchecked" | "NonZeroU64::new_unchecked" | "NonZeroU128::new_unchecked" | "NonZeroUsize::new_unchecked"
+        | "NonZeroI8::new_unchecked" | "NonZeroI16::new_unchecked" | "NonZeroI32::new_unchecked" | "NonZeroI64::new_unchecked" | "NonZeroI128::new_unchecked" | "NonZeroIsize::new_unchecked" => {
+            emit_arg_list(mut ctx, ast, sema, args, "")
+            return
+        }
         "std::hash::Hasher" | "core::hash::Hasher" => {
             ctx.out.push_str("std.hash.Hasher(")
             emit_arg_list(mut ctx, ast, sema, args, "")
@@ -1766,6 +1799,33 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
             return
         }
         _ => {}
+    }
+    // Lower `Prim::from(x)` and `Prim::try_from(x)` across integer primitives.
+    if raw_callee.ends_with("::from") || raw_callee.ends_with("::try_from") {
+        let is_try = raw_callee.ends_with("::try_from")
+        let head_len = if is_try { raw_callee.len() - 10 } else { raw_callee.len() - 6 }
+        let head_v: view str = raw_callee[0..head_len]
+        let prim = match head_v.to_owned() {
+            "u8" => "u8"
+            "u16" => "u16"
+            "u32" => "u32"
+            "u64" | "u128" | "usize" => "u64"
+            "i8" => "i8"
+            "i16" => "i16"
+            "i32" => "i32"
+            "i64" | "i128" | "isize" => "i64"
+            _ => ""
+        }
+        if !prim.is_empty() {
+            if is_try { ctx.out.push_str(".Ok(") }
+            ctx.out.push_byte('(')
+            emit_arg_list(mut ctx, ast, sema, args, "")
+            ctx.out.push_str(").to_")
+            ctx.out.push_str(prim)
+            ctx.out.push_str("()")
+            if is_try { ctx.out.push_byte(')') }
+            return
+        }
     }
     // Map `u128::`/`usize::` -> `std.u64.*` and `i128::`/`isize::` -> `std.i64.*` for associated calls.
     if raw_callee.starts_with("u128::") || raw_callee.starts_with("usize::") {

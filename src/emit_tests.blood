@@ -3002,3 +3002,44 @@ test "emit and e2e blood check wave 38 let else cow for tuple variant labeled bl
         check_emitted_pkg("wave38_zero_non_unbound_blockers", src)?
     }
 }
+
+test "emit and e2e blood check wave 39 extern blocks c ffi nonzero prim from and cow" {
+    let src = """
+    extern "C" {
+        pub type OpaqueVal;
+        pub fn c_add(a: c_int, b: c_uint) -> c_int;
+        pub fn c_printf(fmt: *const c_char, ...) -> c_int;
+    }
+
+    unsafe extern "C" {
+        pub safe fn c_safe(p: *mut c_void) -> size_t;
+    }
+
+    pub fn nz_ops(x: u32) -> Option<u32> {
+        let _ = NonZero::new_unchecked(x);
+        NonZero::new(x)
+    }
+
+    pub fn prim_froms(x: u32) -> (u64, Result<u16, str>) {
+        (u64::from(x), u16::try_from(x))
+    }
+
+    pub fn cow_combo(_s: impl Into<Cow<'static, str>>) -> Cow<'_, [u32]> {
+        Vec::new()
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("pub struct OpaqueVal")
+    assert out.code.contains("pub fn c_add(a: i32, b: u32) -> i32")
+    assert out.code.contains("pub fn c_printf(fmt: std.ffi.Ptr<i8>) -> i32")
+    assert out.code.contains("pub fn c_safe(p: std.ffi.MutPtr<u8>) -> u64")
+    assert out.code.contains("!= 0 { .Some(")
+    assert out.code.contains(".to_u64()")
+    assert out.code.contains(".Ok((x).to_u16())")
+    assert out.code.contains("_s: str")
+    assert out.code.contains("-> Vec<u32>")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave39_extern_ffi_nonzero_cow", src)?
+    }
+}

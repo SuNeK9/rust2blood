@@ -706,6 +706,15 @@ priv fn ws_collect_index_item(
                         defs.insert(nm)
                     }
                 }
+            } else if is_extern_block_text(raw) {
+                let ext_names = extract_extern_block_names(raw)
+                for ei in 0..ext_names.len() {
+                    let nm = ext_names[ei].clone()
+                    if !defs.contains(nm) {
+                        def_list.push(nm.clone())
+                        defs.insert(nm)
+                    }
+                }
             }
         }
         _ => {}
