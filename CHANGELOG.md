@@ -1,0 +1,37 @@
+# Changelog
+
+All notable changes to `rust2blood` are documented in this file.
+
+## [v0.1.0] - 2026-12-28
+
+Initial release of **rust2blood** — a 100% Pure-Blood (`v0.0.25`) Rust 1.101.0 (Edition 2024) → Blood transpiler, multi-file workspace migrator, multi-host C-ABI bridge generator, and differential verifier (`14,533` LOC across `22` `.blood` files, `60/60` passing tests, `1.41 MiB` single native binary).
+
+### Added
+- **Zero-copy Rust 1.101.0 lexer & flat-arena AST** (`src/token.blood`, `src/lexer.blood`, `src/ast.blood`): nested `/* */` comments, raw strings, byte strings, raw C-strings (`c"..."`, `cr#"..."#`), weak `union` keyword, and contiguous `u32` `id_pool` arena.
+- **Full Rust 2024 recursive-descent + Pratt parser** (`src/parser*.blood`): structs, enums with discriminants, traits + associated types, inherent & trait `impl`s, generics + const-generic turbofish (`f::<4>(x)`), Edition 2024 `if let ... && let ...` / `while let ... && let ...` let-chains, inline `const { ... }` blocks, qualified trait paths (`<T as Trait>::ASSOC`), `extern crate`, `fn(x: T) -> R`, `impl Fn(&T) -> R`, outer `#[cfg(...)]` attributes on statements/blocks/arms/fields, and error recovery.
+- **Semantic analysis & type/effect propagation** (`src/sema*.blood`): symbol table, Rust→Blood type mapping, Blood keyword escaping (`r#...`), and transitive `mut` / `needs` / `fails` call-graph propagation.
+- **Single-buffer Blood `v0.0.25` code emitter** (`src/emit*.blood`): companion methods, scoped associated constants (`Type_CONST`), `Default`/`Display`/`From` trait impls, zero-allocation iterator chain fusion (supporting both closures with early `return` via `loop { ... break }` and function-path combiners like `u32::saturating_add`), Rust macro lowering (`vec!`, `format!`, `println!`, `eprintln!`, `assert*!`, `debug_assert*!`, `matches!`, `dbg!`, `panic!`, `todo!`, `unreachable!`, `unimplemented!`, `write!`), Rust 1.85–1.101 stdlib methods (`is_some_and`, `is_none_or`, `div_ceil`, `midpoint`, `cast_signed`/`cast_unsigned`), lossless 128-bit `(lo, hi)` const splitting, inline `mod` emission, hex/null byte escapes (`b'\0'`, `b'\xNN'`), and graceful `// TODO(rust2blood)` stubs.
+- **Multi-host C-ABI bridge, differential verifier & workspace CLI** (`src/bridge.blood`, `src/verify.blood`, `src/workspace.blood`, `src/cli.blood`): Rust/Python/Go/C/Node-API bindings, `--verify` against `rustc 1.101.0` or `--compiler quarz` covering numeric, `bool`, and `&[u8]` signatures with boundary probes, `workspace` crate migrator, and internal `std.perf.now_ns()` `bench` command.
+- **Release infrastructure**: MIT `LICENSE`, `CODE_OF_CONDUCT.md`, `CONTRIBUTING.md`, `SECURITY.md`, `docs/assets/rust2blood-header.svg`, zero-Nix `vsection` `system.conf` + `system.lock` (Blood `v0.0.25` + Rust `1.101.0`), and GitHub Actions CI & release workflows.
+
+### Fixed (Issues #1–#21)
+- `#1`: Parse `extern crate <name> [as <alias>];` cleanly with 0 parse errors.
+- `#2`, `#5`: Resolve `Self` across `impl` methods, associated `const`s, struct literals, enum variants (`Self::String`), and tuple struct constructors (`Self(2)` → `A { f0: 2 }`).
+- `#3`: Support function-path combiners in iterator `.fold` / adapters (`u32::saturating_add`) and unwrap `|&x|` ref patterns.
+- `#4`: Lower `impl Fn(&T) -> R` / `FnMut` / `FnOnce` to Blood callable types `(T) -> R`.
+- `#6`: Fix struct destructuring pattern `FieldInit` arena lookup (eliminating wrong bindings and recursive `SIGSEGV`).
+- `#7`: Treat `union` as a weak/contextual keyword so `fn union` and `.union()` parse cleanly.
+- `#8`: Scope associated `const` declarations to `Type_CONST` and resolve `Type::CONST` / `Self::CONST` references.
+- `#9`: Emit `val: Self` for trait receivers and lift associated types to trait type parameters.
+- `#10`: Normalize `0.` → `0.0`, `2_f64` → `2.0`, and strip trailing `_` from integer literals (`31_` → `31`).
+- `#11`: Lower `debug_assert!`, `debug_assert_eq!`, `debug_assert_ne!`, and `unimplemented!` without dropping the enclosing function body.
+- `#12`: Parse and lower qualified trait paths `<Type as Trait>::ASSOC` in expression and type positions.
+- `#13`: Split >64-bit `u128`/`i128` constants losslessly into `(u64, u64)` `(lo, hi)` pairs and guard >64-bit literals in function bodies.
+- `#14`: Strip generic args `<T>` from hoisted const prefixes and companion method receiver names (`Boxed_MIN`, `Boxed.get<T>`).
+- `#15`: End block statements before leading `*` derefs and isolate closure `return` inside inlined iterator loops via `loop { ... break }`.
+- `#16`: Support named parameters in `fn(x: i32) -> i32` and emit `fn(...) -> R` for stored function pointers.
+- `#17`: Parse Rust 1.79+ inline `const { ... }` block expressions.
+- `#18`: Parse outer attributes (`#[cfg(...)]`) on statements, block expressions, match arms, and struct literal fields inside bodies.
+- `#19`: Parse and lower const-generic integer turbofish arguments (`f::<4>(x)`) and `<const N: usize>` parameters.
+- `#20`: Parse and lower Rust 2024 `if let ... && let ...` and `while let ... && let ...` let-chains.
+- `#21`: Omit `let` type annotations containing `_` placeholders (`Vec<_>`) so Blood type inference resolves them cleanly.
