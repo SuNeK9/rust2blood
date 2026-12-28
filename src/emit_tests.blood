@@ -3846,3 +3846,63 @@ test "emit and e2e blood check issue 31 trait impl calls on str slice u8 and cst
         check_emitted_pkg("issue_31_primitive_slice_cstr_trait_impl", src)?
     }
 }
+
+test "emit and e2e blood check wave 62 where bounds iife closure nested struct lit ptr slice and core macros" {
+    let src = """
+    pub trait MyInterface<C> {
+        fn helper(val: Self, cx: C) -> bool;
+    }
+
+    pub struct Wrapper<Ty> { pub inner: Ty }
+
+    impl<Ty> Wrapper<Ty> {
+        pub fn check<C>(&self, cx: C) -> bool
+        where
+            Ty: MyInterface<C> + Copy,
+        {
+            Ty::helper(self.inner, cx)
+        }
+    }
+
+    pub struct Inner { pub x: i32 }
+
+    pub fn iife_and_nested() -> i32 {
+        let a = (|| 7i32)();
+        let b = a_mod::b_mod::Inner { x: a };
+        b.x
+    }
+
+    pub fn ptr_slice_helpers(p: u64, n: u64) -> (*const u8, *mut u8, Vec<u8>) {
+        let pr: *const u8 = std::ptr::from_ref(&p);
+        let pm: *mut u8 = std::ptr::from_mut(&p);
+        let sl: Vec<u8> = std::slice::from_raw_parts(p, n);
+        (pr, pm, sl)
+    }
+
+    pub fn core_macros() -> (str, u64, i32) {
+        let e = env!("HOME");
+        let off: u64 = std::mem::offset_of!(Inner, x);
+        let sel: i32 = cfg_select! {
+            unix => { 1i32 }
+            _ => { 2i32 }
+        };
+        (e, off, sel)
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {
+        local_mods: ["a_mod", "b_mod"],
+    })
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("MyInterface.helper<Ty>(")
+    assert out.code.contains("Inner { x: a }")
+    assert !out.code.contains("a_mod.b_mod.Inner")
+    assert out.code.contains("std.ffi.Ptr.null()")
+    assert out.code.contains("std.ffi.MutPtr.null()")
+    assert out.code.contains("let sl: Vec<u8> = []")
+    assert out.code.contains("let e = \"\"")
+    assert out.code.contains("let off: u64 = 0")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave62_where_iife_nested_ptr_core_macros", src)?
+    }
+}

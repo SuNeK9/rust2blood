@@ -3017,8 +3017,8 @@ priv fn extract_where_bounds(src: str, span: Span, body_id: u32, ast: Ast) -> Ma
             continue
         }
         let rhs_v: view str = cl[(colon + 1)..cl.len()]
-        let cleaned = strip_lifetime_bounds(rhs_v.trim())
-        if is_clean_blood_trait_bound(cleaned) {
+        let cleaned = first_clean_trait_bound(rhs_v.trim())
+        if !cleaned.is_empty() {
             out.insert(escape_blood_ident(lhs), cleaned)
         }
     }
@@ -3123,6 +3123,28 @@ priv fn flatten_bound_paths(ctx: EmitCtx, bound: str) -> str {
     out.to_str() catch { std.Malformed => norm }
 }
 
+priv fn first_clean_trait_bound(raw: str) -> str {
+    let parts = raw.split("+")
+    for pi in 0..parts.len() {
+        let p = strip_lifetimes_in_bound(parts[pi].trim())
+        if p.is_empty() || p.starts_with("'") || p.starts_with("?") {
+            continue
+        }
+        let base = strip_generic_args(p)
+        if base == "Copy" || base == "Clone" || base == "Send" || base == "Sync"
+            || base == "Sized" || base == "Unpin" || base == "Debug" || base == "Display"
+            || base == "Default" || base == "Hash" || base == "PartialEq" || base == "Eq"
+            || base == "PartialOrd" || base == "Ord" || base == "Any"
+        {
+            continue
+        }
+        if is_clean_blood_trait_bound(p) {
+            return p
+        }
+    }
+    ""
+}
+
 priv fn collect_param_assocs_in_ty(ctx: EmitCtx, ast: Ast, sema: SemaResult, ty_id: u32, gparams: Set<str>, mut out_substs: Map<str, str>, mut out_names: Vec<str>, mut seen_names: Set<str>) {
     if ty_id == NO_ID || ty_id.to_u64() >= ast.tys.len() {
         return
@@ -3199,7 +3221,7 @@ priv fn emit_merged_generics(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, owner
             }
             if bound.is_empty() {
                 if where_bounds.get_view(ename) is .Some(wb) {
-                    bound = wb.to_owned()
+                    bound = first_clean_trait_bound(wb.to_owned())
                 }
             }
             items.push((ename, bound))
@@ -3490,9 +3512,9 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
             if gp.is_const { continue }
             let gname = escape_blood_ident(span_str(ast.src, gp.name))
             let gb = if gp.bounds.start < gp.bounds.end {
-                strip_lifetimes_in_bound(span_str(ast.src, gp.bounds))
+                first_clean_trait_bound(span_str(ast.src, gp.bounds))
             } else if pre_where.get_view(gname) is .Some(wb) {
-                strip_lifetimes_in_bound(wb.to_owned())
+                first_clean_trait_bound(wb.to_owned())
             } else {
                 ""
             }
