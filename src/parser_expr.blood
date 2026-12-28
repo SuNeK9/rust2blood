@@ -528,6 +528,8 @@ pub fn Parser.parse_call_args(mut p: Parser) -> IdRange {
     if !p.eat(.LParen) {
         return empty_range()
     }
+    let saved_ns = p.no_struct_lit
+    p.no_struct_lit = false
     while !p.is_eof() && !(p.peek_kind() is .RParen) {
         args.push(p.parse_expr(0))
         if !p.eat(.Comma) {
@@ -535,6 +537,7 @@ pub fn Parser.parse_call_args(mut p: Parser) -> IdRange {
         }
     }
     p.expect(.RParen, "expected `)` after call arguments")
+    p.no_struct_lit = saved_ns
     p.ast.push_ids(args)
 }
 

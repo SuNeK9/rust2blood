@@ -39,14 +39,17 @@ pub fn Parser.parse_item(mut p: Parser) -> u32 {
                 }
             }
             .Ident => {
-                // Contextual `default` specialization modifier before fn/const/type/unsafe/impl
-                if p.tok_text_view(p.peek()) == "default" {
+                // Contextual `default` / `auto` modifiers before items
+                let txt = p.tok_text_view(p.peek())
+                if txt == "default" {
                     let n1 = p.peek_kind_at(1)
                     if n1 is .KwFn || n1 is .KwConst || n1 is .KwType || n1 is .KwUnsafe || n1 is .KwImpl {
                         let _ = p.bump()
                     } else {
                         break
                     }
+                } else if txt == "auto" && p.peek_kind_at(1) is .KwTrait {
+                    let _ = p.bump()
                 } else {
                     break
                 }
@@ -125,6 +128,21 @@ pub fn Parser.parse_item(mut p: Parser) -> u32 {
             NO_ID
         }
         _ => {
+            // Contextual `macro name { ... }` / `macro name(...) { ... }` (Macros 2.0)
+            if p.peek_kind() is .Ident && p.tok_text_view(p.peek()) == "macro" && p.peek_kind_at(1) is .Ident {
+                let _ = p.bump()
+                let mname = p.parse_ident_span()
+                if p.peek_kind() is .LParen {
+                    p.skip_balanced(.LParen, .RParen)
+                }
+                if p.peek_kind() is .LBrace {
+                    p.skip_balanced(.LBrace, .RBrace)
+                }
+                return p.ast.push_item(Item {
+                    kind: .Unsupported(mname)
+                    span: p.span_from(start)
+                })
+            }
             // Contextual `union Name { ... }` item declaration
             if p.peek_kind() is .Ident && p.tok_text_view(p.peek()) == "union" && p.peek_kind_at(1) is .Ident {
                 let _ = p.bump()
@@ -217,6 +235,9 @@ pub fn Parser.parse_fn_params(mut p: Parser) -> IdRange {
         return empty_range()
     }
     while !p.is_eof() && !(p.peek_kind() is .RParen) {
+        if p.peek_kind() is .Pound || p.peek_kind() is .DocComment {
+            let _ = p.parse_attrs_and_docs()
+        }
         let ps = p.peek().start
         // Handle `self`, `mut self`, `&self`, `&'a self`, `&mut self`, `&'a mut self`
         if p.peek_kind() is .And {
@@ -553,9 +574,27 @@ pub fn Parser.parse_type_alias_decl(mut p: Parser, start: u32, vis: Visibility) 
     p.expect(.KwType, "expected `type`")
     let name = p.parse_ident_span()
     let generics = p.parse_generics()
-    // Associated type bounds in traits: `type Item: Clone;`
+    // Associated type bounds in traits: `type Item: Clone;` / `type Seg<'a>: Iterator<Item = Self::S<'a>> where Self: 'a;`
     if p.eat(.Colon) {
-        while !p.is_eof() && !(p.peek_kind() is .Eq) && !(p.peek_kind() is .Semi) && !(p.peek_kind() is .KwWhere) {
+        let angle: u64 = 0
+        let paren: u64 = 0
+        let bracket: u64 = 0
+        while !p.is_eof() {
+            let bk = p.peek_kind()
+            if angle == 0 && paren == 0 && bracket == 0 && (bk is .Eq || bk is .Semi || bk is .KwWhere) {
+                break
+            }
+            match bk {
+                .Lt => { angle += 1 }
+                .Shl => { angle += 2 }
+                .Gt => { if angle > 0 { angle -= 1 } }
+                .Shr => { if angle >= 2 { angle -= 2 } else { angle = 0 } }
+                .LParen => { paren += 1 }
+                .RParen => { if paren > 0 { paren -= 1 } }
+                .LBracket => { bracket += 1 }
+                .RBracket => { if bracket > 0 { bracket -= 1 } }
+                _ => {}
+            }
             let _ = p.bump()
         }
     }
@@ -635,7 +674,7 @@ pub fn Parser.parse_block(mut p: Parser, is_unsafe: bool) -> u32 {
         if p.eat(.Semi) {
             continue
         }
-        if p.peek_kind() is .Pound && (p.peek_kind_at(1) is .LBracket || p.peek_kind_at(1) is .Bang) {
+        if (p.peek_kind() is .Pound && (p.peek_kind_at(1) is .LBracket || p.peek_kind_at(1) is .Bang)) || p.peek_kind() is .DocComment {
             let _ = p.parse_attrs_and_docs()
             continue
         }

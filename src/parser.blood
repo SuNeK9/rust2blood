@@ -419,8 +419,21 @@ pub fn Parser.parse_generics(mut p: Parser) -> IdRange {
                 }
                 match k {
                     .Lt => { angle += 1 }
+                    .Shl => { angle += 2 }
                     .Gt => { if angle > 0 { angle -= 1 } }
-                    .Shr => { if angle >= 2 { angle -= 2 } else { angle = 0 } }
+                    .Shr => {
+                        if angle == 1 && p.pos < p.toks.len() {
+                            let t = p.toks[p.pos]
+                            p.toks[p.pos] = Token { kind: .Gt, start: t.start + 1, end: t.end }
+                            b_end = t.start + 1
+                            angle = 0
+                            continue
+                        } else if angle >= 2 {
+                            angle -= 2
+                        } else {
+                            angle = 0
+                        }
+                    }
                     .LParen => { paren += 1 }
                     .RParen => { if paren > 0 { paren -= 1 } }
                     _ => {}
@@ -439,8 +452,20 @@ pub fn Parser.parse_generics(mut p: Parser) -> IdRange {
                 }
                 match k {
                     .Lt => { angle += 1 }
+                    .Shl => { angle += 2 }
                     .Gt => { if angle > 0 { angle -= 1 } }
-                    .Shr => { if angle >= 2 { angle -= 2 } else { angle = 0 } }
+                    .Shr => {
+                        if angle == 1 && p.pos < p.toks.len() {
+                            let t = p.toks[p.pos]
+                            p.toks[p.pos] = Token { kind: .Gt, start: t.start + 1, end: t.end }
+                            angle = 0
+                            continue
+                        } else if angle >= 2 {
+                            angle -= 2
+                        } else {
+                            angle = 0
+                        }
+                    }
                     .LParen => { paren += 1 }
                     .RParen => { if paren > 0 { paren -= 1 } }
                     _ => {}
@@ -706,10 +731,16 @@ pub fn Parser.parse_type(mut p: Parser) -> u32 {
             return p.ast.push_ty(Ty { kind: .FnPtr { params: range, ret, is_fn_ptr: true }, span: p.span_from(start) })
         }
     }
-    // impl Trait / dyn Trait (including `impl Fn(A) -> R` / `FnMut` / `FnOnce`)
+    // impl Trait / dyn Trait (including `impl [const] Fn(A) -> R`)
     if k is .KwImpl || k is .KwDyn {
         let is_dyn = k is .KwDyn
         let _ = p.bump()
+        // Skip optional `[const]` modifier (Rust 1.101 `impl [const] FnMut(...)`)
+        if p.peek_kind() is .LBracket && p.peek_kind_at(1) is .KwConst && p.peek_kind_at(2) is .RBracket {
+            let _ = p.bump()
+            let _ = p.bump()
+            let _ = p.bump()
+        }
         let saved_pos = p.pos
         let fn_trait_match = false
         if p.peek_kind() is .Ident {
@@ -768,8 +799,21 @@ pub fn Parser.parse_type(mut p: Parser) -> u32 {
             }
             match tk {
                 .Lt => { angle += 1 }
+                .Shl => { angle += 2 }
                 .Gt => { if angle > 0 { angle -= 1 } }
-                .Shr => { if angle >= 2 { angle -= 2 } else { angle = 0 } }
+                .Shr => {
+                    if angle == 1 && p.pos < p.toks.len() {
+                        let t = p.toks[p.pos]
+                        p.toks[p.pos] = Token { kind: .Gt, start: t.start + 1, end: t.end }
+                        b_end = t.start + 1
+                        angle = 0
+                        continue
+                    } else if angle >= 2 {
+                        angle -= 2
+                    } else {
+                        angle = 0
+                    }
+                }
                 .LParen => { paren += 1 }
                 .RParen => { if paren > 0 { paren -= 1 } }
                 _ => {}
