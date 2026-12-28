@@ -235,6 +235,7 @@ pub fn map_rust_prim(name: str) -> Option<str> {
         "CStr" => .Some("str")
         "OsString" => .Some("str")
         "OsStr" => .Some("str")
+        "VarError" => .Some("str")
         "NonZeroU8" => .Some("u8")
         "NonZeroU16" => .Some("u16")
         "NonZeroU32" => .Some("u32")

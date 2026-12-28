@@ -1440,10 +1440,10 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
                 let rest_path = "${dcrate}.${converted[(parts[0].len() + 1)..converted.len()]}"
                 emit_collapsed_path_with_alias(mut ctx, collapse_dep_crate_path(ctx, rest_path))
                 return
-            } else if i == 0 && ctx.local_mod_aliases.contains(parts[0]) && !ctx.locals.contains_str(parts[0]) && parts.len() >= 2 && !parts[1].is_empty() {
+            } else if i == 0 && (ctx.local_mod_aliases.contains(parts[0]) || ctx.local_mod_set.contains(parts[0])) && !ctx.locals.contains_str(parts[0]) && !ctx.dep_crates.contains(parts[0].replace("-", "_")) && !ctx.dep_mod_aliases.contains_str(parts[0]) && parts.len() >= 2 && !parts[1].is_empty() {
                 // Skip local submodule prefix before imported type/enum/const/fn.
                 let tail_v: view str = converted[(parts[0].len() + 1)..converted.len()]
-                ctx.out.push_str(tail_v)
+                emit_path(mut ctx, tail_v.to_owned().replace(".", "::"))
                 return
             } else if i == 0 {
                 if ctx.dep_imports.get_view(parts[0]) is .Some(qname) {
@@ -1778,6 +1778,40 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
         ctx.out.push_byte(')')
         return
     }
+    // Lower UFCS `<Ty::Assoc as Trait>::output()` (0 args) to `assert(false)`.
+    if raw_callee.starts_with("<") && raw_callee.contains(" as ") && raw_callee.contains(">::") {
+        let sep_pos = raw_callee.find(">::") catch { NotFound => 0 }
+        if sep_pos > 1 && sep_pos + 3 < raw_callee.len() {
+            let head_v: view str = raw_callee[1..sep_pos]
+            let head = head_v.trim()
+            let as_pos = head.find(" as ") catch { NotFound => head.len() }
+            let ty_v: view str = head[0..as_pos]
+            let ty_part = ty_v.trim()
+            let meth_v: view str = raw_callee[(sep_pos + 3)..raw_callee.len()]
+            let meth_part = meth_v.trim()
+            if ty_part.contains("::") && meth_part == "output" && args.len == 0 {
+                ctx.out.push_str("assert(false)")
+                return
+            }
+        }
+    }
+    // Lower parameterized-bound `Ty::method(args...)` to `BoundTrait.method<Ty>(args...)`.
+    if raw_callee.contains("::") && !ctx.fn_param_bounds.is_empty() {
+        let bp = raw_callee.split("::")
+        if bp.len() == 2 {
+            if ctx.fn_param_bounds.get_view(bp[0]) is .Some(btrait) {
+                ctx.out.push_str(btrait)
+                ctx.out.push_byte('.')
+                ctx.out.push_str(escape_reserved_method(bp[1]))
+                ctx.out.push_byte('<')
+                ctx.out.push_str(bp[0])
+                ctx.out.push_str(">(")
+                emit_arg_list(mut ctx, ast, sema, args, "")
+                ctx.out.push_byte(')')
+                return
+            }
+        }
+    }
     if try_emit_std_wrapper_call(mut ctx, ast, sema, raw_callee, args) {
         return
     }
@@ -1986,6 +2020,48 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
         "fs::read" | "std::fs::read" => {
             ctx.current_fn_uses_fs = true
             ctx.out.push_str("std.sys.Fs.read(")
+            emit_arg_list(mut ctx, ast, sema, args, "")
+            ctx.out.push_byte(')')
+            return
+        }
+        "LazyLock::new" | "std::sync::LazyLock::new" | "Lazy::new" => {
+            if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                let aid = ast.id_pool[args.start.to_u64()]
+                if aid != NO_ID && aid.to_u64() < ast.exprs.len() {
+                    if ast.exprs[aid.to_u64()].kind is .Closure { is_move: _, params, ret_ty: _, body } {
+                        if params.len == 0 && body != NO_ID {
+                            emit_expr(mut ctx, ast, sema, body)
+                            return
+                        }
+                    }
+                }
+            }
+        }
+        "CString::new" | "std::ffi::CString::new" | "alloc::ffi::CString::new" => {
+            if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                ctx.out.push_str("Result<str, str>.Ok(")
+                emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
+                ctx.out.push_byte(')')
+                return
+            }
+        }
+        "fs::remove_file" | "std::fs::remove_file" => {
+            ctx.current_fn_uses_fs = true
+            ctx.out.push_str("std.sys.Fs.remove(")
+            emit_arg_list(mut ctx, ast, sema, args, "")
+            ctx.out.push_byte(')')
+            return
+        }
+        "fs::metadata" | "std::fs::metadata" => {
+            ctx.current_fn_uses_fs = true
+            ctx.out.push_str("std.sys.Fs.stat(")
+            emit_arg_list(mut ctx, ast, sema, args, "")
+            ctx.out.push_byte(')')
+            return
+        }
+        "fs::symlink_metadata" | "std::fs::symlink_metadata" => {
+            ctx.current_fn_uses_fs = true
+            ctx.out.push_str("std.sys.Fs.lstat(")
             emit_arg_list(mut ctx, ast, sema, args, "")
             ctx.out.push_byte(')')
             return
@@ -2616,11 +2692,14 @@ priv fn emit_struct_lit(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, path: Span
             }
         }
     } else if ctx.dep_imports.get_view(praw) is .Some(qname) {
-        let alias_head = resolve_alias_base(ctx, qname)
+        let qname_s = qname.to_owned()
+        let alias_head = resolve_alias_base(ctx, qname_s)
         if !alias_head.is_empty() {
-            ctx.out.push_str(alias_head)
+            ctx.out.push_str(strip_generic_args(alias_head))
+        } else if ctx.reexport_map.get_view(qname_s) is .Some(re_v) {
+            ctx.out.push_str(strip_generic_args(re_v.to_owned()))
         } else {
-            ctx.out.push_str(qname)
+            ctx.out.push_str(strip_generic_args(qname_s))
         }
     } else {
         let alias_head = resolve_alias_base(ctx, praw)

@@ -17,6 +17,7 @@ pub struct TranspileOptions {
     pub known_trait_assocs: Vec<str> = []
     pub mod_reexports: Vec<str> = []
     pub local_defs: Vec<str> = []
+    pub local_mods: Vec<str> = []
 }
 
 priv struct GenericTypeAlias {
@@ -100,6 +101,10 @@ pub struct EmitCtx {
     pub struct_impl_assocs: Map<str, Map<str, str>>
     pub trait_default_assocs: Map<str, str>
     pub fn_param_assoc_substs: Map<str, str>
+    pub fn_param_bounds: Map<str, str>
+    pub local_mod_set: Set<str>
+    pub base_local_mod_set: Set<str>
+    pub dirty_local_mods: bool
     pub is_foreign_impl: bool
     pub base_dep_mod_aliases: Map<str, str>
     pub base_generic_aliases: Map<str, GenericTypeAlias>
@@ -367,6 +372,14 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
     for (k, v) in ta_map.entries() {
         base_ta.insert(k.clone(), v.clone())
     }
+    let lm_set = Set.new<str>()
+    for li in 0..opts.local_mods.len() {
+        let _ = lm_set.insert(opts.local_mods[li].clone())
+    }
+    let base_lm = Set.new<str>()
+    for li in 0..opts.local_mods.len() {
+        let _ = base_lm.insert(opts.local_mods[li].clone())
+    }
     EmitCtx {
         out: std.bytes.Bytes.with_capacity(65536)
         indent: 0
@@ -421,6 +434,10 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         struct_impl_assocs: Map.new<str, Map<str, str>>()
         trait_default_assocs: Map.new<str, str>()
         fn_param_assoc_substs: Map.new<str, str>()
+        fn_param_bounds: Map.new<str, str>()
+        local_mod_set: lm_set
+        base_local_mod_set: base_lm
+        dirty_local_mods: false
         is_foreign_impl: false
         base_dep_mod_aliases: base_dma
         base_generic_aliases: base_ga
@@ -489,6 +506,13 @@ pub fn EmitCtx.reset_for_file(mut ctx: EmitCtx) {
     ctx.struct_impl_assocs.clear()
     ctx.trait_default_assocs.clear()
     ctx.fn_param_assoc_substs.clear()
+    ctx.fn_param_bounds.clear()
+    if ctx.dirty_local_mods {
+        let s = Set.new<str>()
+        for lm in ctx.base_local_mod_set.items() { let _ = s.insert(lm.clone()) }
+        ctx.local_mod_set = s
+        ctx.dirty_local_mods = false
+    }
     ctx.is_foreign_impl = false
     if ctx.dirty_dep_mod_aliases {
         let m = Map.new<str, str>()
@@ -810,6 +834,11 @@ priv fn EmitCtx.emit_type_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty
             let bstr = span_str(ast.src, bound)
             if is_any_trait_bound(bstr) {
                 ctx.out.push_str("std.ffi.Ptr<u8>")
+                return
+            }
+            let bclean = strip_self_prefix(bstr.trim())
+            if bclean == "PartialOrd" || bclean == "Ord" {
+                ctx.out.push_str("i64")
                 return
             }
             if bstr.contains("Iterator") && bstr.contains("Item") && bstr.contains("=") {
@@ -2627,7 +2656,7 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
     let next_assoc = Map.new<str, str>()
     // Seed defaulted trait associated types (RFC 2532) before sibling/current impl overrides.
     if !trait_raw.is_empty() {
-        let t_prefix = "${strip_generic_args(trait_raw)}."
+        let t_prefix = "${strip_self_prefix(strip_generic_args(trait_raw))}."
         for (dk, dv) in ctx.trait_default_assocs.entries() {
             if dk.starts_with(t_prefix) && dk.len() > t_prefix.len() {
                 let anm_v: view str = dk[t_prefix.len()..dk.len()]
@@ -3119,6 +3148,9 @@ priv fn emit_merged_generics(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, owner
             if is_clean_blood_trait_bound(qbound) {
                 ctx.out.push_str(": ")
                 ctx.out.push_str(qbound)
+                if qbound.contains("<") && !qbound.contains("+") {
+                    ctx.fn_param_bounds.insert(ename.clone(), strip_generic_args(qbound))
+                }
             }
         }
     }
@@ -3229,6 +3261,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     ctx.mut_vars = Set.new<str>()
     ctx.fn_bound_substs = Map.new<str, str>()
     ctx.fn_param_assoc_substs = Map.new<str, str>()
+    ctx.fn_param_bounds.clear()
     ctx.into_params = Set.new<str>()
     ctx.destructured_params = []
     let saved_fn_name = ctx.current_fn_name.clone()
@@ -3357,6 +3390,36 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
         "()"
     }
     ctx.current_fn_ret = ret_str.clone()
+    // Populate parameterized trait bounds before rendering the body (needed before emit_merged_generics).
+    let pre_where = extract_where_bounds(ast.src, fn_d.span, fn_d.body, ast)
+    let granges: Vec<IdRange> = [owner_generics, fn_d.generics]
+    for gri in 0..granges.len() {
+        let gr = granges[gri]
+        for gi in 0..gr.len {
+            let gidx = (gr.start + gi).to_u64()
+            if gidx >= ast.id_pool.len() { continue }
+            let gid = ast.id_pool[gidx]
+            if gid.to_u64() >= ast.generic_params.len() { continue }
+            let gp = ast.generic_params[gid.to_u64()]
+            if gp.is_const { continue }
+            let gname = escape_blood_ident(span_str(ast.src, gp.name))
+            let gb = if gp.bounds.start < gp.bounds.end {
+                strip_lifetimes_in_bound(span_str(ast.src, gp.bounds))
+            } else if pre_where.get_view(gname) is .Some(wb) {
+                strip_lifetimes_in_bound(wb.to_owned())
+            } else {
+                ""
+            }
+            if !gb.is_empty() && is_clean_blood_trait_bound(gb) {
+                let no_self_b = replace_self_ty(gb, strip_self_crate_prefix(ctx, owner_ty))
+                let flat_b = flatten_bound_paths(ctx, no_self_b)
+                let qbound = strip_self_crate_prefix(ctx, qualify_dep_ident(ctx, flat_b).replace(" <", "<"))
+                if is_clean_blood_trait_bound(qbound) && qbound.contains("<") && !qbound.contains("+") {
+                    ctx.fn_param_bounds.insert(gname, strip_generic_args(qbound))
+                }
+            }
+        }
+    }
 
     let body_buf = std.bytes.Bytes.with_capacity(512)
     let saved_main_out = std.mem.replace(mut ctx.out, body_buf)
@@ -3827,6 +3890,11 @@ priv fn collect_ctx_items(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, item_id:
         .Mod(mid) => {
             if mid.to_u64() < ast.mods.len() {
                 let md = ast.mods[mid.to_u64()]
+                let mname = escape_blood_ident(span_str(ast.src, md.name))
+                if !mname.is_empty() {
+                    let _ = ctx.local_mod_set.insert(mname)
+                    ctx.dirty_local_mods = true
+                }
                 if !md.is_external {
                     ctx.inline_mods.insert(span_str(ast.src, md.name))
                     for i in 0..md.items.len {
@@ -4414,6 +4482,11 @@ pub fn collapse_dep_crate_path(ctx: EmitCtx, dot_path: str) -> str {
     if parts.len() >= 2 && ctx.dep_mod_aliases.get_view(root) is .Some(aliased_crate) {
         let rest_v: view str = cur[(parts[0].len() + 1)..cur.len()]
         return collapse_dep_crate_path(ctx, "${aliased_crate}.${rest_v}")
+    }
+    // Strip same-crate private or pub module prefix in flat Blood namespaces.
+    if parts.len() >= 2 && ctx.local_mod_set.contains(root) && !ctx.dep_crates.contains(root) && !ctx.dep_mod_aliases.contains_str(root) {
+        let rest_v: view str = cur[(parts[0].len() + 1)..cur.len()]
+        return collapse_dep_crate_path(ctx, rest_v.to_owned())
     }
     // Same-crate prefix or `crate.` prefix: strip root and intermediate lowercase submodule segments.
     if root == ctx.opts.namespace_name || root == "crate" {

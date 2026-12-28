@@ -1463,3 +1463,38 @@ test "e2e wave 55 macro defining macro cross crate and same crate cross file mac
         assert rep.check_ok
     }
 }
+
+test "e2e wave 57 local mod strip transitive glob reexport aliased variant lit and obligation" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave57_ws_test"
+        let in_dir = "${base}/in"
+        let out_dir = "${base}/out"
+        let a_src = "${in_dir}/crate_a/src"
+        let b_src = "${in_dir}/crate_b/src"
+        let c_src = "${in_dir}/crate_c/src"
+        std.sys.Fs.make_dir_all(a_src) catch { _ => {} }
+        std.sys.Fs.make_dir_all(b_src) catch { _ => {} }
+        std.sys.Fs.make_dir_all(c_src) catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[workspace]\nmembers = [\"crate_a\", \"crate_b\", \"crate_c\"]\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_a/Cargo.toml", "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\n") catch { _ => {} }
+        std.sys.write_text("${a_src}/lib.rs", "pub struct NoSolution {}\npub enum TypingMode { Typeck { flag: bool }, Other }\npub enum Kind { Opaque { id: i32 }, Plain }\npub struct Obligation { pub n: i32 }\nimpl Obligation { pub fn new(n: i32) -> Obligation { Obligation { n } } }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_b/Cargo.toml", "[package]\nname = \"crate_b\"\nversion = \"0.1.0\"\n[dependencies]\ncrate_a = { path = \"../crate_a\" }\n") catch { _ => {} }
+        std.sys.write_text("${b_src}/lib.rs", "pub use crate_a::NoSolution;\npub use crate_a::Kind::*;\npub type TypingMode = crate_a::TypingMode;\npub type Obligation = crate_a::Obligation;\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_c/Cargo.toml", "[package]\nname = \"crate_c\"\nversion = \"0.1.0\"\n[dependencies]\ncrate_a = { path = \"../crate_a\" }\ncrate_b = { path = \"../crate_b\" }\n") catch { _ => {} }
+        std.sys.write_text("${c_src}/helper.rs", "pub fn run() -> i32 { 7 }\n") catch { _ => {} }
+        std.sys.write_text("${c_src}/lib.rs", "mod helper;\npub use crate_b::*;\nuse crate_b::{TypingMode, Opaque, Obligation};\npub fn use_all() -> (i32, crate_a::TypingMode, crate_a::Kind, crate_a::Obligation, crate_a::NoSolution) {\n    let h = helper::run();\n    let tm = TypingMode::Typeck { flag: true };\n    let k = Opaque { id: 1 };\n    let ob = Obligation::new(1);\n    (h, tm, k, ob, crate_b::NoSolution {})\n}\n") catch { _ => {} }
+
+        let rep = run_workspace(in_dir, out_dir, WorkspaceOptions {
+            namespace_name: "ws_root",
+            check: true,
+        }) catch { _ => { assert false; return } }
+        let c_out = std.sys.Fs.read_text("${out_dir}/crate_c/src/lib.blood") catch { _ => "" }
+        assert c_out.contains("let h = run()")
+        assert !c_out.contains("helper.run()")
+        assert c_out.contains("crate_a.TypingMode.Typeck")
+        assert c_out.contains("crate_a.Kind.Opaque")
+        assert c_out.contains("crate_a.Obligation.new(1)")
+        assert rep.total_blocked == 0
+        assert rep.check_ok
+    }
+}

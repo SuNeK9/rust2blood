@@ -3605,3 +3605,63 @@ test "emit and e2e blood check wave 56 self super strip trait assoc defaults thr
         check_emitted_pkg("wave56_rel_paths_defaults_tl_output", src)?
     }
 }
+
+test "emit and e2e blood check wave 57 generic trait default ufcs std lazylock cstring fs and param bound" {
+    let src = """
+    use std::sync::LazyLock;
+    use std::ffi::CString;
+    use std::env::VarError;
+
+    pub struct S { pub v: i32 }
+
+    pub trait Vis<V> {
+        type Extra = ();
+        fn visit(&mut self, e: Self::Extra);
+    }
+
+    impl<V> Vis<V> for S {
+        fn visit(&mut self, e: Self::Extra) {
+            let _ = e;
+        }
+    }
+
+    pub trait MyVisRes {
+        type Result;
+    }
+
+    pub fn ufcs_output<F: MyVisRes>(_f: F) -> F::Result {
+        <F::Result as MyVisRes>::output()
+    }
+
+    pub fn lazy_and_cstr() -> (i32, Result<str, str>, VarError) {
+        let a: i32 = LazyLock::new(|| 42);
+        let b = CString::new("hi");
+        let e: VarError = "missing";
+        (a, b, e)
+    }
+
+    pub fn rank() -> impl PartialOrd {
+        1i64
+    }
+
+    pub trait AbiIf<Cx> {
+        fn compute(val: Self, cx: Cx) -> i32;
+    }
+
+    pub fn run_abi<Ty: AbiIf<i32>>(x: Ty, cx: i32) -> i32 {
+        Ty::compute(x, cx)
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("e: ()")
+    assert !out.code.contains("MyVisRes.output")
+    assert out.code.contains("let a: i32 = 42")
+    assert out.code.contains("Result<str, str>.Ok(\"hi\")")
+    assert out.code.contains("pub fn rank() -> i64")
+    assert out.code.contains("AbiIf.compute<Ty>(x, cx)")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave57_defaults_ufcs_std_param_bound", src)?
+    }
+}

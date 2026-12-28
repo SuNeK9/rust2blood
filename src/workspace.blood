@@ -1590,6 +1590,7 @@ pub fn run_workspace(
         let crate_prelude_imports = Map.new<str, Vec<str>>()
         let crate_prelude_variants = Map.new<str, Vec<str>>()
         let crate_pub_mods = Map.new<str, Vec<str>>()
+        let crate_local_mods = Map.new<str, Vec<str>>()
         let crate_macros = Map.new<str, Vec<MacroRuleDef>>()
         let trait_direct_assocs = Map.new<str, Vec<str>>()
         let trait_supers = Map.new<str, Vec<str>>()
@@ -2067,6 +2068,36 @@ pub fn run_workspace(
             crate_enum_variants.insert(mpkg.clone(), enum_var_list)
             crate_prelude_imports.insert(mpkg.clone(), pre_imp_list)
             crate_prelude_variants.insert(mpkg.clone(), pre_var_list)
+            let lm_list: Vec<str> = []
+            let lm_seen = Set.new<str>()
+            for fi in 0..parsed_by_idx[i].files.len() {
+                let rel = parsed_by_idx[i].files[fi].rel
+                let sl: u64 = 0
+                for ri in 0..rel.len() {
+                    if rel.byte(ri) == '/' { sl = ri + 1 }
+                }
+                let rel_base_v: view str = rel[sl..rel.len()]
+                let rel_base = rel_base_v.to_owned()
+                let stem = if rel_base.ends_with(".rs") && rel_base.len() > 3 {
+                    let sv: view str = rel_base[0..(rel_base.len() - 3)]
+                    sv.to_owned()
+                } else {
+                    ""
+                }
+                if !stem.is_empty() && stem != "lib" && stem != "main" && stem != "mod" && !lm_seen.contains(stem) {
+                    let _ = lm_seen.insert(stem.clone())
+                    lm_list.push(stem)
+                }
+                let ast = parsed_by_idx[i].files[fi].ast
+                for mi in 0..ast.mods.len() {
+                    let mnm = escape_blood_ident(span_str(ast.src, ast.mods[mi].name))
+                    if !mnm.is_empty() && !lm_seen.contains(mnm) {
+                        let _ = lm_seen.insert(mnm.clone())
+                        lm_list.push(mnm)
+                    }
+                }
+            }
+            crate_local_mods.insert(mpkg.clone(), lm_list)
             crate_pub_mods.insert(mpkg.clone(), pub_mod_list)
             crate_macros.insert(mpkg.clone(), macro_list)
             trait_keys_by_crate.insert(mpkg.clone(), tkey_list)
@@ -2470,6 +2501,39 @@ pub fn run_workspace(
             crate_trait_assocs.insert(mpkg.clone(), t_entries)
         }
 
+        // 3-pass fixed point over `crate_globs` so 2-hop `pub use crate_b::*;` resolves `crate_a::Sym`.
+        for _ in 0..3 {
+            let changed_rx = false
+            for gi_c in 0..members.len() {
+                let gpkg = member_pkgs[gi_c].clone()
+                if crate_globs.get_view(gpkg) is .Some(targets) {
+                    for ti in 0..targets.len() {
+                        let gt = targets[ti]
+                        if crate_def_lists.get_view(gt) is .Some(glist) {
+                            for gli in 0..glist.len() {
+                                let gsym = glist[gli]
+                                if ws_is_upper_ident(gsym) && gsym != "Result" && gsym != "Option" && gsym != "Vec" && gsym != "Map" && gsym != "Set" {
+                                    let self_has = if crate_defs.get_view(gpkg) is .Some(sdefs) { sdefs.contains(gsym) } else { false }
+                                    let rk = "${gpkg}.${gsym}"
+                                    if !self_has && !crate_reexports.contains(rk) {
+                                        if ws_resolve_reexport(gt, gsym.clone(), crate_defs, crate_reexports, crate_globs, 0) is .Some(target) {
+                                            if target != rk {
+                                                crate_reexports.insert(rk, target)
+                                                changed_rx = true
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !changed_rx {
+                break
+            }
+        }
+
         // Stage 3: build per-crate EmitJobs and transpile + dedup in parallel (reusing 1 EmitCtx per crate).
         let emit_opts_list: Vec<TranspileOptions> = []
         let emit_mouts: Vec<str> = []
@@ -2739,6 +2803,10 @@ pub fn run_workspace(
             if crate_def_lists.get_view(mpkg) is .Some(sdl) {
                 for di in 0..sdl.len() { self_local_defs.push(sdl[di].clone()) }
             }
+            let self_local_mods: Vec<str> = []
+            if crate_local_mods.get_view(mpkg) is .Some(slm) {
+                for li in 0..slm.len() { self_local_mods.push(slm[li].clone()) }
+            }
             let t_opts = TranspileOptions {
                 namespace_name: mpkg.clone(),
                 emit_tests: opts.emit_tests,
@@ -2756,6 +2824,7 @@ pub fn run_workspace(
                 known_trait_assocs: ta_assoc_list,
                 mod_reexports: mod_reexports_list.clone(),
                 local_defs: self_local_defs,
+                local_mods: self_local_mods,
             }
             emit_opts_list.push(t_opts)
             emit_mouts.push(mout)
