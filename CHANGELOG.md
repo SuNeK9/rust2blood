@@ -2,6 +2,22 @@
 
 All notable changes to `rust2blood` are documented in this file.
 
+## [v0.1.2] - 2026-12-28
+
+### Added & Hardened
+- **Multi-crate Cargo workspace → unified Blood workspace (`workspace.blood`):** Automatic discovery of multi-crate workspaces, `Cargo.toml` `[dependencies]` parsing, `Dep { name, source: .Path }` manifest generation, cycle-safe transitive `pub use` & submodule/glob re-export forwarding, cross-crate wildcard `use dep::*;` uppercase symbol qualification, cross-crate generic `pub type` alias expansion, and cross-file symbol/type/const deduplication.
+- **`100.0%` `blood check` syntax & structural validity across all `79` `rust-lang/rust/compiler/` crates (`2,285` `.rs` files, `43 MB`):**
+  - `79 / 79` crates (`100.0%`) with `0` `syntax_error`, `0` `duplicate_definition`, `0` `reserved_copy`, `0` `unsupported_pattern`, and `0` `unclosed_delimiter` when checked as one unified Blood workspace (`14.24s` transpile + `9.69s` `blood check`).
+  - Reduced workspace `unbound_name` by `38.6%` (`24,963` → `15,331`) and `unsupported_type` by `97.0%` (`230` → `7`), with `6 / 79` crates (`rustc`, `rustc_driver`, `rustc_error_codes`, `rustc_graphviz`, `rustc_ty_walk`, `rustc_unicode`) reporting `0` errors in the unified workspace.
+- **Blood `v0.0.25` codegen & semantic lowering upgrades (Waves 8A–23):**
+  - Merged enclosing `impl<T, ...>` generics with method generics, substituted `impl`-scoped associated `type` aliases (guarded before `<`), qualified imported traits in generic bounds, and replaced `Self` across patterns/slices/callables.
+  - Expanded `newtype_index! { ... }` macro items to `@derive(Copy, Eq)` structs with `from_u32`/`from_usize`/`as_u32`/`as_usize`/`index`.
+  - Lowered `matches!` (with parsed scrutinee + range/OR guards), slice-pattern `match` arms, tuple/tuple-struct `(..)` rest patterns, nested `@` & range patterns, uninitialized `let`, anonymous `const _:`, local `const` in blocks, non-ASCII byte strings `b"\xDE..."`, literal `${` / odd-backslash `\u{`, `for<'a> fn(...)`, `Fn*` & `Into<Cow<str>>`/`AsRef<str>` generic lifting, const-generic literals (`<T, 3>`, `<N, true>`), builtin-owner free-function scoping (`str_*`, `Vec_*`), non-Linux `#[cfg(...)]` filtering, and Blood-reserved method renaming (`copy`/`clone`/`to_owned`).
+  - Mapped Rust `std`/ecosystem wrappers (`Range` → `std.Range`, `PhantomData` → `()`, `ControlFlow` → `Result`, `ThinVec`/`SmallVec` → `Vec`, `FxHashMap`/`FxIndexMap`/`IndexMap` → `Map`, `FxHashSet`/`FxIndexSet`/`IndexSet` → `Set`, `NonZero*` → ints, `CString`/`OsString`/`PathBuf` → `str`, `char::UNICODE_VERSION`).
+- **Fixed Issues #26–#27:**
+  - `#26`: Mangle non-identifier `impl` owner names on hoisted associated constants (e.g. `[u8]_ZERO_RESULT` → `slice_u8_ZERO_RESULT`).
+  - `#27`: Map `core::ops::Range<usize>` / `std::ops::Range<T>` to Blood `v0.0.25`'s non-generic `std.Range`.
+
 ## [v0.1.1] - 2026-12-28
 
 ### Added & Hardened
