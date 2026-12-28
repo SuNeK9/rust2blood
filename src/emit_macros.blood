@@ -415,6 +415,16 @@ priv fn emit_format_ids(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ids: Vec<u
                 } else if b == '}' && i + 1 < len && fmt_raw.byte(i + 1) == '}' {
                     out.push_byte('}')
                     i += 2
+                } else if b == '$' && i + 1 < len && fmt_raw.byte(i + 1) == '{' {
+                    out.push_byte('$')
+                    out.push_byte('$')
+                    out.push_byte('{')
+                    i += 2
+                } else if b == '\\' && i + 2 < len && fmt_raw.byte(i + 1) == 'u' && fmt_raw.byte(i + 2) == '{' {
+                    out.push_byte('\\')
+                    out.push_byte('\\')
+                    out.push_byte('u')
+                    i += 2
                 } else if b == '{' {
                     let close = i + 1
                     while close < len && fmt_raw.byte(close) != '}' {

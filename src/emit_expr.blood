@@ -179,14 +179,15 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
         .Wild => ctx.out.push_byte('_')
         .Rest => ctx.out.push_str("..")
         .Ident { is_mut: _, is_ref: _, name, subpat } => {
-            let raw = span_str(ast.src, name)
-            if raw == "None" {
-                ctx.out.push_str(".None")
-            } else {
-                ctx.out.push_str(escape_blood_ident(raw))
-            }
             if subpat != NO_ID {
                 emit_pat(mut ctx, ast, sema, subpat)
+            } else {
+                let raw = span_str(ast.src, name)
+                if raw == "None" {
+                    ctx.out.push_str(".None")
+                } else {
+                    ctx.out.push_str(escape_blood_ident(raw))
+                }
             }
         }
         .Lit { expr } => emit_expr(mut ctx, ast, sema, expr)
@@ -212,7 +213,7 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
             ctx.out.push_byte(')')
         }
         .TupleStruct { path, elems } => {
-            let praw = span_str(ast.src, path)
+            let praw = strip_generic_args(span_str(ast.src, path))
             ctx.out.push_str(lower_pat_path(praw, ctx.current_self_ty))
             ctx.out.push_byte('(')
             let emitted_elems: u64 = 0
@@ -758,6 +759,35 @@ pub fn strip_str_continuations(raw: str) -> str {
     out.to_str() catch { std.Malformed => raw.clone() }
 }
 
+priv fn escape_blood_dollar(s: str) -> str {
+    let has_di = false
+    let n = s.len()
+    for i in 0..n {
+        if s.byte(i) == '$' && i + 1 < n && s.byte(i + 1) == '{' {
+            has_di = true
+            break
+        }
+    }
+    if !has_di {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n + 8)
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == '$' && i + 1 < n && s.byte(i + 1) == '{' {
+            out.push_byte('$')
+            out.push_byte('$')
+            out.push_byte('{')
+            i += 2
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() catch { std.Malformed => s.clone() }
+}
+
 priv fn emit_str_lit(mut ctx: EmitCtx, raw: str, is_raw: bool) {
     if is_raw {
         let start: u64 = 0
@@ -775,13 +805,13 @@ priv fn emit_str_lit(mut ctx: EmitCtx, raw: str, is_raw: bool) {
         if content_end >= content_start && content_end <= raw.len() {
             let body: view str = raw[content_start..content_end]
             ctx.out.push_byte('"')
-            ctx.out.push_str(escape_str_content(body.to_owned()))
+            ctx.out.push_str(escape_blood_dollar(escape_str_content(body.to_owned())))
             ctx.out.push_byte('"')
         } else {
             ctx.out.push_str("\"\"")
         }
     } else {
-        ctx.out.push_str(strip_str_continuations(raw))
+        ctx.out.push_str(escape_blood_dollar(strip_str_continuations(raw)))
     }
 }
 
@@ -840,6 +870,30 @@ priv fn emit_byte_str_as_array(mut ctx: EmitCtx, s: str) {
     ctx.out.push_byte(']')
 }
 
+priv fn has_standalone_underscore(s: str) -> bool {
+    let n = s.len()
+    for i in 0..n {
+        if s.byte(i) == '_' {
+            let prev_ident = if i > 0 {
+                let pb = s.byte(i - 1)
+                (pb >= 'a' && pb <= 'z') || (pb >= 'A' && pb <= 'Z') || (pb >= '0' && pb <= '9') || pb == '_'
+            } else {
+                false
+            }
+            let next_ident = if i + 1 < n {
+                let nb = s.byte(i + 1)
+                (nb >= 'a' && nb <= 'z') || (nb >= 'A' && nb <= 'Z') || (nb >= '0' && nb <= '9') || nb == '_'
+            } else {
+                false
+            }
+            if !prev_ident && !next_ident {
+                return true
+            }
+        }
+    }
+    false
+}
+
 priv fn clean_turbofish_str(s: str) -> str {
     let lt = s.find("<") catch { NotFound => s.len() }
     if lt >= s.len() {
@@ -863,8 +917,8 @@ priv fn clean_turbofish_str(s: str) -> str {
     let args: view str = s[(lt + 1)..gt]
     let tail: view str = s[(gt + 1)..s.len()]
     let atrim = args.trim()
-    // Omit turbofish containing `_` wildcard type argument
-    if atrim == "_" || atrim.contains(", _") || atrim.contains("_,") || atrim.contains(" _ ") {
+    // Omit turbofish containing any standalone `_` wildcard type argument (including `[_; 2]`)
+    if has_standalone_underscore(atrim) {
         return "${head}${tail}"
     }
     // Strip `&` / `&mut` inside turbofish args and map `String` -> `str`
@@ -2259,7 +2313,18 @@ priv fn emit_match(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, scrutinee: u32,
             ctx.out.push_byte('_')
         }
         ctx.out.push_str(" => ")
-        emit_expr(mut ctx, ast, sema, arm.body)
+        let wrap_jump = arm.body != NO_ID && arm.body.to_u64() < ast.exprs.len() && (
+            ast.exprs[arm.body.to_u64()].kind is .Continue { .. }
+            || ast.exprs[arm.body.to_u64()].kind is .Break { .. }
+            || ast.exprs[arm.body.to_u64()].kind is .Return { .. }
+        )
+        if wrap_jump {
+            ctx.out.push_str("{ ")
+            emit_expr(mut ctx, ast, sema, arm.body)
+            ctx.out.push_str(" }")
+        } else {
+            emit_expr(mut ctx, ast, sema, arm.body)
+        }
         ctx.out.push_byte('\n')
     }
     ctx.indent -= 1

@@ -292,7 +292,7 @@ pub fn emit_generics(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, range: IdRang
 }
 
 pub fn strip_lifetimes_in_bound(raw: str) -> str {
-    if !raw.contains("'") && !raw.contains("true") && !raw.contains("false") && !raw.contains("<,") && !raw.contains(",>") && !raw.contains("<>") {
+    if !raw.contains("'") && !raw.contains("<") {
         return raw.clone()
     }
     let out = std.bytes.Bytes.with_capacity(raw.len())
@@ -339,13 +339,90 @@ pub fn strip_lifetimes_in_bound(raw: str) -> str {
         i += 1
     }
     let s = out.to_str() catch { std.Malformed => raw.clone() }
-    // Clean up empty `<>`, stray `<, `, `, ,`, trailing `,>`, and bool const-generic args
+    s = strip_const_generic_args(s)
+    // Clean up empty `<>`, stray `<, `, `, ,`, trailing `,>`
     let prev = ""
     while prev != s {
         prev = s.clone()
-        s = s.replace("<, ", "<").replace("<,", "<").replace(", ,", ",").replace(",,", ",").replace(", >", ">").replace(",>", ">").replace(", true>", ">").replace(", false>", ">").replace("<>", "")
+        s = s.replace("<, ", "<").replace("<,", "<").replace(", ,", ",").replace(",,", ",").replace(", >", ">").replace(",>", ">").replace("<>", "")
     }
     s
+}
+
+priv fn is_const_generic_lit_arg(arg: str) -> bool {
+    let t = arg.trim()
+    if t.is_empty() {
+        return false
+    }
+    if t == "true" || t == "false" {
+        return true
+    }
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn strip_const_generic_args(s: str) -> str {
+    if !s.contains("<") || !s.contains(">") {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let angle: u64 = 0
+    let bracket: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == '[' {
+            bracket += 1
+            out.push_byte(b)
+            i += 1
+        } else if b == ']' {
+            if bracket > 0 { bracket -= 1 }
+            out.push_byte(b)
+            i += 1
+        } else if b == '<' && bracket == 0 {
+            angle += 1
+            out.push_byte(b)
+            i += 1
+        } else if b == '>' && bracket == 0 {
+            if angle > 0 { angle -= 1 }
+            out.push_byte(b)
+            i += 1
+        } else if angle > 0 && bracket == 0 && b == ',' {
+            let j = i + 1
+            let sub_angle: u64 = 0
+            let sub_bracket: u64 = 0
+            while j < n {
+                let c = s.byte(j)
+                if c == '[' { sub_bracket += 1 }
+                else if c == ']' && sub_bracket > 0 { sub_bracket -= 1 }
+                else if c == '<' && sub_bracket == 0 { sub_angle += 1 }
+                else if c == '>' && sub_bracket == 0 {
+                    if sub_angle == 0 { break }
+                    sub_angle -= 1
+                } else if c == ',' && sub_angle == 0 && sub_bracket == 0 {
+                    break
+                }
+                j += 1
+            }
+            let seg: view str = s[(i + 1)..j]
+            if is_const_generic_lit_arg(seg.to_owned()) {
+                i = j
+                continue
+            }
+            out.push_byte(b)
+            i += 1
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() catch { std.Malformed => s.clone() }
 }
 
 priv fn strip_assoc_in_bound(raw: str) -> str {
@@ -454,6 +531,7 @@ pub fn emit_struct_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, s_id: u32)
     }
     ctx.out.push_str(" {\n")
     ctx.indent += 1
+    let seen_fields = Set.new<str>()
     for i in 0..st.fields.len {
         let idx = st.fields.start + i
         if idx.to_u64() >= ast.id_pool.len() {
@@ -464,8 +542,18 @@ pub fn emit_struct_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, s_id: u32)
             continue
         }
         let f = ast.fields[fid.to_u64()]
-        ctx.write_indent()
-        if st.is_tuple {
+        if !st.is_tuple {
+            let fname = span_str(ast.src, f.name)
+            let efname = escape_blood_ident(fname)
+            if seen_fields.contains(efname) {
+                continue
+            }
+            seen_fields.insert(efname.clone())
+            ctx.write_indent()
+            emit_vis(mut ctx, f.vis)
+            ctx.out.push_str(efname)
+        } else {
+            ctx.write_indent()
             if st.vis is .Pub || f.vis is .Pub {
                 ctx.out.push_str("pub ")
             } else {
@@ -473,10 +561,6 @@ pub fn emit_struct_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, s_id: u32)
             }
             ctx.out.push_byte('f')
             ctx.out.push_u64(i.to_u64())
-        } else {
-            emit_vis(mut ctx, f.vis)
-            let fname = span_str(ast.src, f.name)
-            ctx.out.push_str(escape_blood_ident(fname))
         }
         ctx.out.push_str(": ")
         ctx.emit_type(ast, sema, f.ty)
@@ -1299,11 +1383,11 @@ priv fn extract_fn_bound_sig(bounds: str) -> str {
                         pcount += 1
                     }
                 }
-                let pstr = pbuf.to_str() catch { std.Malformed => "" }
+                let pstr = (pbuf.to_str() catch { std.Malformed => "" }).replace("::", ".")
                 let arrow_pos = t.find("->") catch { NotFound => t.len() }
                 let ret: str = if arrow_pos < t.len() {
                     let r: view str = t[(arrow_pos + 2)..t.len()]
-                    strip_ref_in_sig(r)
+                    strip_ref_in_sig(r).replace("::", ".")
                 } else {
                     "()"
                 }

@@ -1760,3 +1760,126 @@ test "e2e blood check wave 13 trait val dup params open range mangle const defau
         check_emitted_pkg("wave13_check_fixes", src)?
     }
 }
+
+test "emit wave 14 nested underscore const generics dollar escape continue match arm struct dup fn bound" {
+    let src = """
+    pub fn small_vec_infer() {
+        let _ = SmallVec::<[_; 2]>::new();
+        let _ = SmallVec::<[_; 4]>::new();
+    }
+
+    pub fn const_gen_args(
+        a: IntoIter<u32, 3>,
+        b: ArrayVec<u32, 8>,
+        c: DeepRejectCtxt<u32, false, false>,
+        d: DelayedSet<u32, 512>,
+        e: VecGraph<u32, true>,
+    ) {
+        let _ = (a, b, c, d, e);
+    }
+
+    pub fn dollar_str() -> &'static str {
+        "`$${concat(a, b)}`"
+    }
+
+    pub fn unicode_fmt(x: u32) -> String {
+        format!("\\u{{{}}}", x)
+    }
+
+    pub fn match_continue(xs: &[(i32, i32)]) {
+        for p in xs {
+            match *p {
+                (_, 1) => continue,
+                (2, _) => {}
+                _ => {}
+            }
+        }
+    }
+
+    pub fn tuple_struct_gen(v: BlockAnd<()>) -> i32 {
+        let BlockAnd::<()>(b, ()) = v;
+        b
+    }
+
+    pub fn nested_at(x: Option<u32>) -> bool {
+        match x {
+            Some(delim @ 1) => true,
+            _ => false,
+        }
+    }
+
+    pub fn vec_impl_borrow(path: Vec<impl Borrow<u32>>) -> Vec<u32> {
+        let _ = path;
+        Vec::new()
+    }
+
+    pub struct DefId {
+        pub index: u32,
+        pub index: u32,
+    }
+
+    pub fn fn_bound_assoc<I, F: FnOnce(I::Ty) -> bool>(f: F, x: I::Ty) -> bool {
+        f(x)
+    }
+    """
+    let out = transpile_source(src, TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("SmallVec.new()")
+    assert !out.code.contains("[_;")
+    assert out.code.contains("IntoIter<u32>")
+    assert out.code.contains("ArrayVec<u32>")
+    assert out.code.contains("DeepRejectCtxt<u32>")
+    assert out.code.contains("DelayedSet<u32>")
+    assert out.code.contains("VecGraph<u32>")
+    assert out.code.contains("$$")
+    assert out.code.contains("{concat(a, b)}")
+    assert out.code.contains("{ continue }")
+    assert out.code.contains("let BlockAnd(b, ()) = v")
+    assert !out.code.contains("delim1")
+    assert out.code.contains("Vec<Borrow>")
+    assert !out.code.contains("Vec<impl")
+    assert out.code.contains("(I.Ty) -> bool")
+}
+
+test "e2e blood check wave 14 continue arm dollar escape dup field and fn bound" {
+    let src = """
+    pub fn dollar_literal() -> &'static str {
+        "`$${concat(a, b)}`"
+    }
+
+    pub fn continue_tuple_arm(xs: &[(i32, i32)]) -> i32 {
+        let mut s = 0;
+        for p in xs {
+            match *p {
+                (_, 1) => continue,
+                (a, b) => s += a + b,
+            }
+        }
+        s
+    }
+
+    pub struct DedupFields {
+        pub index: u32,
+        pub index: u32,
+    }
+
+    pub fn nested_at_match(x: Option<u32>) -> bool {
+        match x {
+            Some(delim @ 1) => true,
+            _ => false,
+        }
+    }
+
+    pub struct Visitor { pub x: i32 }
+    impl Visitor {
+        pub fn run(&self) -> Option<i32> { Some(self.x) }
+    }
+
+    pub fn struct_lit_chain() -> bool {
+        if (Visitor { x: 1 }).run().is_some() { true } else { false }
+    }
+    """
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave14_check_fixes", src)?
+    }
+}

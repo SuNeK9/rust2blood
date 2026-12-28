@@ -453,9 +453,15 @@ priv fn extract_assoc_item_type(raw: str) -> str {
 
 priv fn trait_obj_name(raw: str) -> str {
     let trimmed = raw.trim()
-    // Strip leading lifetime bounds such as `'_ + ` or `'tcx + ` and HRTB `for<'a> `
-    while trimmed.starts_with("'") || trimmed.starts_with("for<") || trimmed.starts_with("for <") {
-        if trimmed.starts_with("'") {
+    // Strip leading lifetime bounds such as `'_ + ` or `'tcx + `, HRTB `for<'a> `, and `impl `/`dyn `
+    while trimmed.starts_with("'") || trimmed.starts_with("for<") || trimmed.starts_with("for <") || trimmed.starts_with("impl ") || trimmed.starts_with("dyn ") {
+        if trimmed.starts_with("impl ") {
+            let after: view str = trimmed[5..trimmed.len()]
+            trimmed = after.trim()
+        } else if trimmed.starts_with("dyn ") {
+            let after: view str = trimmed[4..trimmed.len()]
+            trimmed = after.trim()
+        } else if trimmed.starts_with("'") {
             let plus = trimmed.find("+") catch { NotFound => trimmed.len() }
             if plus < trimmed.len() {
                 let after: view str = trimmed[(plus + 1)..trimmed.len()]

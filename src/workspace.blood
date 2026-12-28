@@ -286,11 +286,10 @@ priv fn dedup_workspace_code(code: str, unit: str, mut seen_fns: Set<str>) -> st
             let fname: view str = after[0..cut]
             let fstr = fname.to_owned()
             if !fstr.is_empty() && seen_fns.contains(fstr) {
-                let clean_fn = if fstr.starts_with("r#") {
-                    let v: view str = fstr[2..fstr.len()]
-                    v.to_owned()
-                } else {
-                    fstr.clone()
+                let clean_fn = fstr.replace(".r#", ".")
+                if clean_fn.starts_with("r#") {
+                    let v: view str = clean_fn[2..clean_fn.len()]
+                    clean_fn = v.to_owned()
                 }
                 let renamed = if clean_fn.contains(".") {
                     clean_fn.replace(".", "_${unit}_")
