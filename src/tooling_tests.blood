@@ -1296,3 +1296,51 @@ test "e2e wave 49 cross crate enum glob pat trait glob reexport and parallel par
         assert c4.contains("-> Result<i32, str>")
     }
 }
+
+test "e2e wave 50 large crate split across workers bit identical" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave50_split_test"
+        let in_dir = "${base}/in"
+        let out_j1 = "${base}/out_j1"
+        let out_j4 = "${base}/out_j4"
+        let big_src = "${in_dir}/big_crate/src"
+        std.sys.Fs.make_dir_all(big_src) catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[workspace]\nmembers = [\"big_crate\", \"small_a\", \"small_b\", \"small_c\"]\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/big_crate/Cargo.toml", "[package]\nname = \"big_crate\"\nversion = \"0.1.0\"\n") catch { _ => {} }
+        let lib_buf = std.bytes.Bytes.with_capacity(512)
+        for fi in 0..20 {
+            lib_buf.push_str("pub mod m${fi};\n")
+            // Include duplicate helper name across modules to verify deterministic dedup order.
+            std.sys.write_text("${big_src}/m${fi}.rs", "pub fn shared(x: i32) -> i32 { x + ${fi} }\npub fn get_${fi}() -> i32 { ${fi} }\n") catch { _ => {} }
+        }
+        std.sys.write_text("${big_src}/lib.rs", lib_buf.to_str() catch { _ => "" }) catch { _ => {} }
+        let smalls: Vec<str> = ["small_a", "small_b", "small_c"]
+        for si in 0..smalls.len() {
+            let nm = smalls[si]
+            let sd = "${in_dir}/${nm}/src"
+            std.sys.Fs.make_dir_all(sd) catch { _ => {} }
+            std.sys.write_text("${in_dir}/${nm}/Cargo.toml", "[package]\nname = \"${nm}\"\nversion = \"0.1.0\"\n[dependencies]\nbig_crate = { path = \"../big_crate\" }\n") catch { _ => {} }
+            std.sys.write_text("${sd}/lib.rs", "use big_crate::get_${si};\npub fn run_${nm}() -> i32 { get_${si}() }\n") catch { _ => {} }
+        }
+        let rep1 = run_workspace(in_dir, out_j1, WorkspaceOptions {
+            namespace_name: "ws_root",
+            check: true,
+            jobs: 1,
+        }) catch { _ => { assert false; return } }
+        let rep4 = run_workspace(in_dir, out_j4, WorkspaceOptions {
+            namespace_name: "ws_root",
+            check: true,
+            jobs: 4,
+        }) catch { _ => { assert false; return } }
+        assert rep1.check_ok
+        assert rep4.check_ok
+        assert rep1.total_files == rep4.total_files
+        assert rep1.files.len() == rep4.files.len()
+        for fi in 0..rep1.files.len() {
+            assert rep1.files[fi].blood_file == rep4.files[fi].blood_file
+            let t1 = std.sys.Fs.read_text("${out_j1}/${rep1.files[fi].blood_file}") catch { _ => "" }
+            let t4 = std.sys.Fs.read_text("${out_j4}/${rep4.files[fi].blood_file}") catch { _ => "" }
+            assert t1 == t4
+        }
+    }
+}
