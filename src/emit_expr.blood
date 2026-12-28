@@ -1502,16 +1502,55 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
             ctx.out.push_byte(')')
             return
         }
-        "HashMap::new" | "std::collections::HashMap::new" => {
+        "HashMap::new" | "HashMap::default" | "std::collections::HashMap::new" | "std::collections::HashMap::default"
+        | "FxHashMap::new" | "FxHashMap::default" | "FxIndexMap::new" | "FxIndexMap::default"
+        | "IndexMap::new" | "IndexMap::default" => {
             ctx.out.push_str("Map.new()")
             return
         }
-        "BTreeMap::new" | "std::collections::BTreeMap::new" => {
+        "BTreeMap::new" | "BTreeMap::default" | "std::collections::BTreeMap::new" | "std::collections::BTreeMap::default" => {
             ctx.out.push_str("std.OrderedMap.new()")
             return
         }
-        "HashSet::new" | "std::collections::HashSet::new" | "BTreeSet::new" => {
+        "HashSet::new" | "HashSet::default" | "std::collections::HashSet::new" | "std::collections::HashSet::default"
+        | "FxHashSet::new" | "FxHashSet::default" | "FxIndexSet::new" | "FxIndexSet::default"
+        | "IndexSet::new" | "IndexSet::default" | "BTreeSet::new" | "BTreeSet::default" => {
             ctx.out.push_str("Set.new()")
+            return
+        }
+        "ThinVec::new" | "ThinVec::default" | "SmallVec::new" | "SmallVec::default" => {
+            ctx.out.push_str("[]")
+            return
+        }
+        "Arc::new" | "std::sync::Arc::new" | "alloc::sync::Arc::new"
+        | "Rc::new" | "std::rc::Rc::new" | "alloc::rc::Rc::new"
+        | "Box::new" | "std::boxed::Box::new" | "alloc::boxed::Box::new"
+        | "Cell::new" | "std::cell::Cell::new" | "core::cell::Cell::new"
+        | "RefCell::new" | "std::cell::RefCell::new" | "core::cell::RefCell::new"
+        | "Mutex::new" | "std::sync::Mutex::new"
+        | "RwLock::new" | "std::sync::RwLock::new"
+        | "ManuallyDrop::new" | "std::mem::ManuallyDrop::new" | "core::mem::ManuallyDrop::new"
+        | "MaybeUninit::new" | "std::mem::MaybeUninit::new" | "core::mem::MaybeUninit::new"
+        | "Pin::new" | "std::pin::Pin::new" | "core::pin::Pin::new" => {
+            emit_arg_list(mut ctx, ast, sema, args, "")
+            return
+        }
+        "Arc::clone" | "std::sync::Arc::clone" | "alloc::sync::Arc::clone"
+        | "Rc::clone" | "std::rc::Rc::clone" | "alloc::rc::Rc::clone" => {
+            emit_arg_list(mut ctx, ast, sema, args, "")
+            ctx.out.push_str(".clone()")
+            return
+        }
+        "cmp::min" | "std::cmp::min" | "core::cmp::min" => {
+            ctx.out.push_str("std.num.min(")
+            emit_arg_list(mut ctx, ast, sema, args, "")
+            ctx.out.push_byte(')')
+            return
+        }
+        "cmp::max" | "std::cmp::max" | "core::cmp::max" => {
+            ctx.out.push_str("std.num.max(")
+            emit_arg_list(mut ctx, ast, sema, args, "")
+            ctx.out.push_byte(')')
             return
         }
         "mem::swap" | "std::mem::swap" | "core::mem::swap" => {
@@ -1748,21 +1787,6 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
             let rstr = span_str(ast.src, rpath)
             if rstr == "_" || rstr == "<_>" {
                 ctx.out.push_str("Default.")
-                ctx.out.push_str(escape_blood_ident(mraw))
-                ctx.out.push_byte('(')
-                emit_arg_list(mut ctx, ast, sema, args, "")
-                ctx.out.push_byte(')')
-                return
-            }
-            if ctx.dep_mod_aliases.get_view(rstr) is .Some(dcrate) {
-                let qkey = "${dcrate}.${escape_blood_ident(mraw)}"
-                ctx.out.push_str(resolve_reexport_key(ctx, qkey))
-                ctx.out.push_byte('(')
-                emit_arg_list(mut ctx, ast, sema, args, "")
-                ctx.out.push_byte(')')
-                return
-            }
-            if ctx.local_mod_aliases.contains(rstr) && !ctx.locals.contains_str(rstr) {
                 ctx.out.push_str(escape_blood_ident(mraw))
                 ctx.out.push_byte('(')
                 emit_arg_list(mut ctx, ast, sema, args, "")

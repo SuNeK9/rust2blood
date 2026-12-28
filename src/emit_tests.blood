@@ -2610,3 +2610,34 @@ test "emit and e2e blood check wave 30 strip rust only std bounds" {
         check_emitted_pkg("wave30_strip_rust_std_bounds", src)?
     }
 }
+
+test "emit and e2e blood check wave 31 nonzero smart ptrs collections write and cmp" {
+    let src = """
+    use std::num::NonZero;
+    use std::sync::Arc;
+    use std::cell::RefCell;
+    use std::cmp;
+
+    pub fn nz_id(x: NonZero<u32>) -> u32 { x }
+    pub fn wrap_arc() -> u32 { Arc::new(42) }
+    pub fn wrap_refcell() -> i32 { RefCell::new(1) }
+    pub fn mk_map() -> Map<u32, u32> { FxHashMap::default() }
+    pub fn mk_vec() -> Vec<u32> { ThinVec::new() }
+    pub fn write_buf(w: &mut dyn Write) { let _ = w; }
+    pub fn min_val(a: u64, b: u64) -> u64 { cmp::min(a, b) }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("pub fn nz_id(x: u32) -> u32")
+    assert out.code.contains("pub fn wrap_arc() -> u32 {")
+    assert out.code.contains("42")
+    assert !out.code.contains("Arc.new")
+    assert !out.code.contains("RefCell.new")
+    assert out.code.contains("Map.new()")
+    assert out.code.contains("[]")
+    assert out.code.contains("std.text.Builder")
+    assert out.code.contains("std.num.min(a, b)")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave31_nonzero_smart_ptrs_collections", src)?
+    }
+}

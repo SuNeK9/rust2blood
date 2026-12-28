@@ -3250,11 +3250,55 @@ priv fn subst_ident_word(src: str, param: str, repl: str) -> str {
     out.to_str() catch { std.Malformed => src.clone() }
 }
 
-priv fn expand_generic_type_aliases(ctx: EmitCtx, raw: str) -> str {
-    if ctx.generic_aliases.is_empty() || !raw.contains("<") {
+priv fn normalize_qualified_std_collections(raw: str) -> str {
+    if !raw.contains(".") {
         return raw.clone()
     }
-    let cur = raw.clone()
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let b = raw.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' {
+            let j = i + 1
+            while j < n && is_ident_byte(raw.byte(j)) {
+                j += 1
+            }
+            if j < n && raw.byte(j) == '.' {
+                let k = j + 1
+                while k < n && is_ident_byte(raw.byte(k)) {
+                    k += 1
+                }
+                let rhs_v: view str = raw[(j + 1)..k]
+                let rhs = rhs_v.to_owned()
+                let repl = match rhs {
+                    "FxHashMap" | "FxIndexMap" | "IndexMap" => "Map"
+                    "FxHashSet" | "FxIndexSet" | "IndexSet" => "Set"
+                    "ThinVec" | "SmallVec" => "Vec"
+                    _ => ""
+                }
+                if !repl.is_empty() {
+                    out.push_str(repl)
+                    i = k
+                    continue
+                }
+            }
+            let tok_v: view str = raw[i..j]
+            out.push_str(tok_v)
+            i = j
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() catch { std.Malformed => raw.clone() }
+}
+
+priv fn expand_generic_type_aliases(ctx: EmitCtx, raw: str) -> str {
+    let cur = normalize_qualified_std_collections(raw)
+    if ctx.generic_aliases.is_empty() || !cur.contains("<") {
+        return cur
+    }
     for _ in 0..2 {
         let changed = false
         let out = std.bytes.Bytes.with_capacity(cur.len() + 16)

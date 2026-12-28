@@ -202,7 +202,7 @@ priv fn map_rust_type_depth(ast: Ast, sema: SemaResult, ty_id: u32, depth: u32) 
                     return "()"
                 }
                 "RefCell" | "Mutex" | "RwLock" | "OnceLock" | "OnceCell"
-                | "ManuallyDrop" | "MaybeUninit" | "Pin" | "NonNull" => {
+                | "ManuallyDrop" | "MaybeUninit" | "Pin" | "NonNull" | "NonZero" => {
                     if args.len >= 1 {
                         return map_rust_type_depth(ast, sema, pool_id(ast, args, 0), depth + 1)
                     }
@@ -544,6 +544,9 @@ priv fn trait_obj_name(raw: str) -> str {
     }
     let head: view str = trimmed[0..cut]
     let base = last_path_segment(head.trim())
+    if base == "Write" {
+        return "std.text.Builder"
+    }
     if base == "Iterator" || base == "ExactSizeIterator" || base == "DoubleEndedIterator" || base == "IntoIterator" {
         let item_ty = extract_assoc_item_type(trimmed)
         if !item_ty.is_empty() {

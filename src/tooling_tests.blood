@@ -575,3 +575,31 @@ test "e2e wave 30 use self submod and local mod alias stripping" {
         assert ws_rep.check_ok
     }
 }
+
+test "e2e wave 31 method call receiver never shadowed by dep mod alias" {
+    provide { std.sys.Host } {
+        let base = "/tmp/r2b_wave31_ws_test"
+        let in_dir = "${base}/in"
+        let out_dir = "${base}/out"
+        let a_src = "${in_dir}/crate_a/src"
+        let b_src = "${in_dir}/crate_b/src"
+        std.sys.Fs.make_dir_all(a_src) catch { _ => {} }
+        std.sys.Fs.make_dir_all(b_src) catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[workspace]\nmembers = [\"crate_a\", \"crate_b\"]\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_a/Cargo.toml", "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\n") catch { _ => {} }
+        std.sys.write_text("${a_src}/lib.rs", "pub mod ty;\n") catch { _ => {} }
+        std.sys.write_text("${a_src}/ty.rs", "pub struct Foo { pub k: u32 }\nimpl Foo { pub fn kind(&self) -> u32 { self.k } }\npub fn helper() -> u32 { 9 }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_b/Cargo.toml", "[package]\nname = \"crate_b\"\nversion = \"0.1.0\"\n[dependencies]\ncrate_a = { path = \"../crate_a\" }\n") catch { _ => {} }
+        std.sys.write_text("${b_src}/lib.rs", "use crate_a::ty::{self, Foo};\npub fn f(ty: Foo) -> u32 { ty.kind() }\npub fn g() -> u32 { ty::helper() }\n") catch { _ => {} }
+
+        let ws_rep = run_workspace(in_dir, out_dir, WorkspaceOptions {
+            namespace_name: "ws_root",
+            check: true,
+        }) catch { _ => { assert false; return } }
+        let code_b = std.sys.Fs.read_text("${out_dir}/crate_b/src/lib.blood") catch { _ => "" }
+        assert code_b.contains("ty.kind()")
+        assert !code_b.contains("crate_a.kind()")
+        assert code_b.contains("crate_a.helper()")
+        assert ws_rep.check_ok
+    }
+}
