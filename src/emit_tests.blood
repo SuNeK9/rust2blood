@@ -1084,3 +1084,99 @@ test "emit non-ident fn param pattern sanitized" {
     assert !out.code.contains("pub fn take_pat(ty::")
     assert out.code.contains("_arg_")
 }
+
+test "emit wave 8a lifetimes matches rest range closures turbofish" {
+    let src = """
+    pub enum Kind {
+        Int(u32, u32),
+        Other,
+    }
+
+    pub fn lt_bound<T: Into<Cow<'a, str>>>(x: T) -> T { x }
+    pub fn lt_single<T: AbiStableHash<'tcx>>(x: T) -> T { x }
+
+    pub fn is_hex(c: char) -> bool {
+        matches!(c, '0'..='9' | 'a'..='f' | 'A'..='F')
+    }
+
+    pub fn kind_tag(k: Kind) -> u32 {
+        match k {
+            Kind::Int(..) => 1,
+            Kind::Other => 0,
+        }
+    }
+
+    pub fn char_cls(c: char) -> u32 {
+        match c {
+            '0'..='9' | '_' => 1,
+            'a'..='z' => 2,
+            _ => 0,
+        }
+    }
+
+    pub fn sum_pairs(xs: &[(i32, i32)]) -> i32 {
+        let _ = xs.iter().map(|(a, b)| a + b);
+        0
+    }
+
+    pub fn mk_vec() -> Vec<u32> {
+        Vec::<u32>::new()
+    }
+    """
+    let out = transpile_source(src, TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("Into<Cow<str>>")
+    assert out.code.contains("AbiStableHash")
+    assert !out.code.contains("'tcx")
+    assert !out.code.contains("Cow<'a")
+    assert out.code.contains("match c {")
+    assert out.code.contains(".Int(_, _)")
+    assert !out.code.contains(".Int(..)")
+    assert out.code.contains("if (_m_")
+    assert out.code.contains("let (a, b) = _p")
+    assert out.code.contains("Vec<u32>.new()")
+    assert !out.code.contains("Vec.<u32>")
+}
+
+test "e2e blood check wave 8a matches range tuple rest and turbofish" {
+    let src = """
+    pub enum Val {
+        Pair(i32, i32),
+        NoneVal,
+    }
+
+    pub fn is_ident_start(c: u32) -> bool {
+        matches!(c, 65..=90 | 97..=122 | 95)
+    }
+
+    pub fn val_tag(v: Val) -> i32 {
+        match v {
+            Val::Pair(..) => 1,
+            Val::NoneVal => 0,
+        }
+    }
+
+    pub fn classify_u32(c: u32) -> i32 {
+        match c {
+            48..=57 | 95 => 1,
+            97..=122 => 2,
+            _ => 0,
+        }
+    }
+
+    pub fn apply_pair(f: impl Fn((i32, i32)) -> i32, p: (i32, i32)) -> i32 {
+        f(p)
+    }
+
+    pub fn test_closure_tuple() -> i32 {
+        apply_pair(|(a, b)| a + b, (3, 4))
+    }
+
+    pub fn make_vec() -> Vec<u32> {
+        Vec::<u32>::new()
+    }
+    """
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave8a_syntax_fixes", src)?
+    }
+}

@@ -267,6 +267,58 @@ pub fn emit_generics(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, range: IdRang
     ctx.out.push_byte('>')
 }
 
+priv fn strip_lifetimes_in_bound(raw: str) -> str {
+    if !raw.contains("'") {
+        return raw.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let b = raw.byte(i)
+        if b == '\'' && i + 1 < n {
+            let nb = raw.byte(i + 1)
+            if (nb >= 'a' && nb <= 'z') || (nb >= 'A' && nb <= 'Z') || nb == '_' {
+                let j = i + 1
+                while j < n {
+                    let cb = raw.byte(j)
+                    if (cb >= 'a' && cb <= 'z') || (cb >= 'A' && cb <= 'Z') || (cb >= '0' && cb <= '9') || cb == '_' {
+                        j += 1
+                    } else {
+                        break
+                    }
+                }
+                // Preserve char literals like `'a'`
+                if j < n && raw.byte(j) == '\'' {
+                    for k in i..(j + 1) {
+                        out.push_byte(raw.byte(k))
+                    }
+                    i = j + 1
+                    continue
+                }
+                // Skip optional `,` + whitespace after lifetime
+                let k = j
+                while k < n && (raw.byte(k) == ' ' || raw.byte(k) == '\t') {
+                    k += 1
+                }
+                if k < n && raw.byte(k) == ',' {
+                    k += 1
+                    while k < n && (raw.byte(k) == ' ' || raw.byte(k) == '\t') {
+                        k += 1
+                    }
+                }
+                i = k
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    let s = out.to_str() catch { std.Malformed => raw.clone() }
+    // Clean up empty `<>` and trailing `,>`
+    s.replace(", >", ">").replace(",>", ">").replace("<>", "")
+}
+
 priv fn strip_lifetime_bounds(bounds: str) -> str {
     let parts = bounds.split("+")
     let out = std.bytes.Bytes.with_capacity(bounds.len())
@@ -276,13 +328,18 @@ priv fn strip_lifetime_bounds(bounds: str) -> str {
         if t.is_empty() || t.starts_with("'") || t == "Send" || t == "Sync" || t == "Sized" || t == "Unpin" || t == "Debug" {
             continue
         }
+        let cleaned = strip_lifetimes_in_bound(t)
+        let ctrim = cleaned.trim()
+        if ctrim.is_empty() {
+            continue
+        }
         if count > 0 {
             out.push_str(" + ")
         }
-        let mapped = match t {
+        let mapped = match ctrim {
             "PartialEq" => "Eq"
             "Display" => "Show"
-            _ => t.replace("::", ".")
+            _ => ctrim.replace("::", ".")
         }
         out.push_str(mapped)
         count += 1

@@ -198,13 +198,47 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
             let praw = span_str(ast.src, path)
             ctx.out.push_str(lower_pat_path(praw, ctx.current_self_ty))
             ctx.out.push_byte('(')
+            let emitted_elems: u64 = 0
+            let explicit_count: u64 = 0
+            let has_rest = false
             for i in 0..elems.len {
-                if i > 0 {
-                    ctx.out.push_str(", ")
-                }
                 let idx = elems.start + i
                 if idx.to_u64() < ast.id_pool.len() {
-                    emit_pat(mut ctx, ast, sema, ast.id_pool[idx.to_u64()])
+                    let pid = ast.id_pool[idx.to_u64()]
+                    if pid.to_u64() < ast.pats.len() && ast.pats[pid.to_u64()].kind is .Rest {
+                        has_rest = true
+                    } else {
+                        explicit_count += 1
+                    }
+                }
+            }
+            let wild_needed: u64 = 1
+            if has_rest {
+                let arity = lookup_tuple_variant_arity(ast, praw)
+                if arity > explicit_count {
+                    wild_needed = arity - explicit_count
+                }
+            }
+            for i in 0..elems.len {
+                let idx = elems.start + i
+                if idx.to_u64() >= ast.id_pool.len() {
+                    continue
+                }
+                let pid = ast.id_pool[idx.to_u64()]
+                if pid.to_u64() < ast.pats.len() && ast.pats[pid.to_u64()].kind is .Rest {
+                    for _ in 0..wild_needed {
+                        if emitted_elems > 0 {
+                            ctx.out.push_str(", ")
+                        }
+                        ctx.out.push_byte('_')
+                        emitted_elems += 1
+                    }
+                } else {
+                    if emitted_elems > 0 {
+                        ctx.out.push_str(", ")
+                    }
+                    emit_pat(mut ctx, ast, sema, pid)
+                    emitted_elems += 1
                 }
             }
             ctx.out.push_byte(')')
@@ -775,7 +809,7 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
         }
     }
     if raw.contains("::") {
-        let converted = raw.replace("::", ".")
+        let converted = raw.replace("::<", "<").replace("::", ".")
         let parts = converted.split(".")
         if parts.len() == 2 {
             let owner = if parts[0] == "Self" && !ctx.current_self_ty.is_empty() {
@@ -1646,9 +1680,18 @@ priv fn emit_pat_guard_cond(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, tmp: s
             }
         }
         .Lit { expr } => {
+            if in_or {
+                ctx.out.push_byte('(')
+            }
             ctx.out.push_str(tmp)
             ctx.out.push_str(" == ")
             emit_expr(mut ctx, ast, sema, expr)
+            if in_or {
+                ctx.out.push_byte(')')
+            }
+        }
+        .Wild => {
+            ctx.out.push_str("true")
         }
         _ => {
             ctx.out.push_str(tmp)
@@ -1704,7 +1747,21 @@ priv fn emit_match(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, scrutinee: u32,
     ctx.out.push_byte('}')
 }
 
+priv fn lookup_tuple_variant_arity(ast: Ast, path_raw: str) -> u64 {
+    let seg = strip_self_prefix(path_raw)
+    for vi in 0..ast.variants.len() {
+        let v = ast.variants[vi]
+        if span_str(ast.src, v.name) == seg {
+            if v.shape is .Tuple { tys } {
+                return tys.len.to_u64()
+            }
+        }
+    }
+    0
+}
+
 priv fn emit_closure(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, params: IdRange, body: u32) {
+    let destruct_binds: Vec<(str, u32)> = []
     ctx.out.push_str("{ ")
     for i in 0..params.len {
         if i > 0 {
@@ -1718,7 +1775,18 @@ priv fn emit_closure(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, params: IdRan
         if pid.to_u64() < ast.params.len() {
             let p = ast.params[pid.to_u64()]
             if p.pat != NO_ID && p.pat.to_u64() < ast.pats.len() {
-                emit_pat(mut ctx, ast, sema, p.pat)
+                let pk = ast.pats[p.pat.to_u64()].kind
+                match pk {
+                    .Ident { is_mut: _, is_ref: _, name, subpat: NO_ID } => {
+                        ctx.out.push_str(escape_blood_ident(span_str(ast.src, name)))
+                    }
+                    .Wild => ctx.out.push_byte('_')
+                    _ => {
+                        let tmp = ctx.fresh_tmp("p")
+                        ctx.out.push_str(tmp)
+                        destruct_binds.push((tmp, p.pat))
+                    }
+                }
             } else {
                 let raw = span_str(ast.src, p.name)
                 ctx.out.push_str(escape_blood_ident(raw))
@@ -1728,7 +1796,27 @@ priv fn emit_closure(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, params: IdRan
     if params.len > 0 {
         ctx.out.push_str(" => ")
     }
-    emit_expr(mut ctx, ast, sema, body)
+    if destruct_binds.len() > 0 {
+        ctx.out.push_str("{\n")
+        ctx.indent += 1
+        for bi in 0..destruct_binds.len() {
+            let (tmp, pat_id) = destruct_binds[bi]
+            ctx.write_indent()
+            ctx.out.push_str("let ")
+            emit_pat(mut ctx, ast, sema, pat_id)
+            ctx.out.push_str(" = ")
+            ctx.out.push_str(tmp)
+            ctx.out.push_byte('\n')
+        }
+        ctx.write_indent()
+        emit_expr(mut ctx, ast, sema, body)
+        ctx.out.push_byte('\n')
+        ctx.indent -= 1
+        ctx.write_indent()
+        ctx.out.push_byte('}')
+    } else {
+        emit_expr(mut ctx, ast, sema, body)
+    }
     ctx.out.push_str(" }")
 }
 

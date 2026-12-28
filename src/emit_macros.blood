@@ -37,13 +37,7 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
             ctx.out.push_str("assert(false)")
         }
         "matches" => {
-            if args.len >= 2 && (args.start + 1).to_u64() < ast.id_pool.len() {
-                emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
-                ctx.out.push_str(" is ")
-                emit_expr(mut ctx, ast, sema, ast.id_pool[(args.start + 1).to_u64()])
-            } else {
-                ctx.out.push_str("false")
-            }
+            emit_matches_macro(mut ctx, ast, sema, body_start, body_end, args)
         }
         "dbg" => {
             ctx.out.push_str("dbg(")
@@ -84,6 +78,213 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
         }
         _ => ctx.mark_unsupported("unsupported macro: ${name}!")
     }
+}
+
+priv fn find_top_level_comma(s: str) -> u64 {
+    let paren: u64 = 0
+    let bracket: u64 = 0
+    let brace: u64 = 0
+    let angle: u64 = 0
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == '"' || b == '\'' {
+            let q = b
+            i += 1
+            while i < n {
+                if s.byte(i) == '\\' {
+                    i += 2
+                    continue
+                }
+                if s.byte(i) == q {
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+            continue
+        }
+        if b == '(' { paren += 1 }
+        else if b == ')' && paren > 0 { paren -= 1 }
+        else if b == '[' { bracket += 1 }
+        else if b == ']' && bracket > 0 { bracket -= 1 }
+        else if b == '{' { brace += 1 }
+        else if b == '}' && brace > 0 { brace -= 1 }
+        else if b == '<' { angle += 1 }
+        else if b == '>' && angle > 0 { angle -= 1 }
+        else if b == ',' && paren == 0 && bracket == 0 && brace == 0 && angle == 0 {
+            return i
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn split_top_level_or(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let paren: u64 = 0
+    let bracket: u64 = 0
+    let brace: u64 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == '"' || b == '\'' {
+            let q = b
+            i += 1
+            while i < n {
+                if s.byte(i) == '\\' {
+                    i += 2
+                    continue
+                }
+                if s.byte(i) == q {
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+            continue
+        }
+        if b == '(' { paren += 1 }
+        else if b == ')' && paren > 0 { paren -= 1 }
+        else if b == '[' { bracket += 1 }
+        else if b == ']' && bracket > 0 { bracket -= 1 }
+        else if b == '{' { brace += 1 }
+        else if b == '}' && brace > 0 { brace -= 1 }
+        else if b == '|' && paren == 0 && bracket == 0 && brace == 0 {
+            let part: view str = s[start..i]
+            let pt = part.trim()
+            if !pt.is_empty() {
+                out.push(pt)
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    let tail: view str = s[start..n]
+    let tt = tail.trim()
+    if !tt.is_empty() {
+        out.push(tt)
+    }
+    out
+}
+
+priv fn emit_matches_macro(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, body_start: u32, body_end: u32, args: IdRange) {
+    let raw = span_str(ast.src, Span { start: body_start, end: body_end })
+    let comma_pos = find_top_level_comma(raw)
+    if comma_pos >= raw.len() {
+        if args.len >= 1 && args.start.to_u64() < ast.id_pool.len() {
+            ctx.out.push_str("match ")
+            emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
+            ctx.out.push_str(" {\n")
+            ctx.indent += 1
+            ctx.push_line("_ => false")
+            ctx.indent -= 1
+            ctx.write_indent()
+            ctx.out.push_byte('}')
+        } else {
+            ctx.out.push_str("false")
+        }
+        return
+    }
+    let expr_part: view str = raw[0..comma_pos]
+    let pat_part: view str = raw[(comma_pos + 1)..raw.len()]
+    let pat_trim = pat_part.trim()
+    // Strip trailing comma if present
+    while pat_trim.ends_with(",") {
+        let v: view str = pat_trim[0..(pat_trim.len() - 1)]
+        pat_trim = v.trim()
+    }
+    // Check if pattern contains range (`..` or `..=`)
+    let has_range = pat_trim.contains("..")
+    ctx.out.push_str("match ")
+    if args.len >= 1 && args.start.to_u64() < ast.id_pool.len() {
+        emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
+    } else {
+        ctx.out.push_str(expr_part.trim())
+    }
+    ctx.out.push_str(" {\n")
+    ctx.indent += 1
+    ctx.write_indent()
+    if has_range {
+        let tmp = ctx.fresh_tmp("m")
+        ctx.out.push_str(tmp)
+        ctx.out.push_str(" if ")
+        let alts = split_top_level_or(pat_trim)
+        for i in 0..alts.len() {
+            if i > 0 {
+                ctx.out.push_str(" || ")
+            }
+            let alt = alts[i]
+            let inc_pos = alt.find("..=") catch { NotFound => alt.len() }
+            if inc_pos < alt.len() {
+                let lo: view str = alt[0..inc_pos]
+                let hi: view str = alt[(inc_pos + 3)..alt.len()]
+                ctx.out.push_byte('(')
+                if !lo.trim().is_empty() {
+                    ctx.out.push_str(tmp)
+                    ctx.out.push_str(" >= ")
+                    ctx.out.push_str(lo.trim())
+                    ctx.out.push_str(" && ")
+                }
+                ctx.out.push_str(tmp)
+                ctx.out.push_str(" <= ")
+                ctx.out.push_str(hi.trim())
+                ctx.out.push_byte(')')
+            } else {
+                let exc_pos = alt.find("..") catch { NotFound => alt.len() }
+                if exc_pos < alt.len() {
+                    let lo: view str = alt[0..exc_pos]
+                    let hi: view str = alt[(exc_pos + 2)..alt.len()]
+                    ctx.out.push_byte('(')
+                    if !lo.trim().is_empty() {
+                        ctx.out.push_str(tmp)
+                        ctx.out.push_str(" >= ")
+                        ctx.out.push_str(lo.trim())
+                        if !hi.trim().is_empty() {
+                            ctx.out.push_str(" && ")
+                        }
+                    }
+                    if !hi.trim().is_empty() {
+                        ctx.out.push_str(tmp)
+                        ctx.out.push_str(" < ")
+                        ctx.out.push_str(hi.trim())
+                    }
+                    ctx.out.push_byte(')')
+                } else {
+                    ctx.out.push_byte('(')
+                    ctx.out.push_str(tmp)
+                    ctx.out.push_str(" == ")
+                    ctx.out.push_str(alt)
+                    ctx.out.push_byte(')')
+                }
+            }
+        }
+        ctx.out.push_str(" => true\n")
+    } else if args.len >= 2 && (args.start + 1).to_u64() < ast.id_pool.len() {
+        let p_id = ast.id_pool[(args.start + 1).to_u64()]
+        if p_id.to_u64() < ast.exprs.len() {
+            emit_expr(mut ctx, ast, sema, p_id)
+        } else {
+            ctx.out.push_str(pat_trim)
+        }
+        ctx.out.push_str(" => true\n")
+    } else {
+        let alts = split_top_level_or(pat_trim)
+        for i in 0..alts.len() {
+            if i > 0 {
+                ctx.out.push_str(" | ")
+            }
+            ctx.out.push_str(alts[i])
+        }
+        ctx.out.push_str(" => true\n")
+    }
+    ctx.push_line("_ => false")
+    ctx.indent -= 1
+    ctx.write_indent()
+    ctx.out.push_byte('}')
 }
 
 priv fn emit_vec_macro(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, body_start: u32, body_end: u32, args: IdRange) {
