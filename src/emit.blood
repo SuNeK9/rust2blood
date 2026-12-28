@@ -62,6 +62,7 @@ pub struct EmitCtx {
     pub reexport_map: Map<str, str>
     pub dep_export_lists: Map<str, Vec<str>>
     pub generic_aliases: Map<str, GenericTypeAlias>
+    pub impl_assoc_types: Map<str, str>
     pub static_assert_counter: u64
     pub self_ident: str
     pub return_as_break: bool
@@ -176,6 +177,7 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         reexport_map: rx_map
         dep_export_lists: exp_lists
         generic_aliases: g_aliases
+        impl_assoc_types: Map.new<str, str>()
         static_assert_counter: 0
         self_ident: "val"
         return_as_break: false
@@ -325,7 +327,7 @@ pub fn EmitCtx.emit_type(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty_id: u3
     } else {
         ctrim
     }
-    let expanded = expand_generic_type_aliases(ctx, mapped)
+    let expanded = subst_impl_assoc_types(ctx, expand_generic_type_aliases(ctx, mapped))
     if expanded == "Self" && !ctx.current_self_ty.is_empty() {
         ctx.out.push_str(ctx.current_self_ty)
     } else if !ctx.current_self_ty.is_empty() && expanded.contains("Self") {
@@ -333,6 +335,55 @@ pub fn EmitCtx.emit_type(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty_id: u3
     } else {
         ctx.out.push_str(qualify_dep_ident(ctx, expanded))
     }
+}
+
+priv fn subst_impl_assoc_types(ctx: EmitCtx, raw: str) -> str {
+    if ctx.impl_assoc_types.is_empty() || raw.is_empty() {
+        return raw.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 16)
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        if i + 5 < n && raw.byte(i) == 'S' && raw.byte(i + 1) == 'e' && raw.byte(i + 2) == 'l'
+            && raw.byte(i + 3) == 'f' && (raw.byte(i + 4) == '.' || (i + 6 < n && raw.byte(i + 4) == ':' && raw.byte(i + 5) == ':'))
+        {
+            let start = if raw.byte(i + 4) == '.' { i + 5 } else { i + 6 }
+            let j = start
+            while j < n && is_ident_byte(raw.byte(j)) {
+                j += 1
+            }
+            let name_v: view str = raw[start..j]
+            if ctx.impl_assoc_types.get_view(name_v.to_owned()) is .Some(target) {
+                out.push_str(target)
+                i = j
+                continue
+            }
+        }
+        let b = raw.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' {
+            let prev_dot = i > 0 && raw.byte(i - 1) == '.'
+            let j = i + 1
+            while j < n && is_ident_byte(raw.byte(j)) {
+                j += 1
+            }
+            let tok_v: view str = raw[i..j]
+            let tok = tok_v.to_owned()
+            if !prev_dot {
+                if ctx.impl_assoc_types.get_view(tok) is .Some(target) {
+                    out.push_str(target)
+                    i = j
+                    continue
+                }
+            }
+            out.push_str(tok)
+            i = j
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() catch { std.Malformed => raw.clone() }
 }
 
 pub fn strip_self_prefix(path: str) -> str {
@@ -614,7 +665,7 @@ priv fn strip_lifetime_bounds(bounds: str) -> str {
     let count: u64 = 0
     for p in parts {
         let t = p.trim()
-        if t.is_empty() || t.starts_with("'") || t == "Send" || t == "Sync" || t == "Sized" || t == "Unpin" || t == "Debug" {
+        if t.is_empty() || t.starts_with("'") || t == "Send" || t == "Sync" || t == "Sized" || t == "Unpin" || t == "Debug" || t == "RefUnwindSafe" || t == "UnwindSafe" {
             continue
         }
         let cleaned = strip_lifetimes_in_bound(t)
@@ -1121,7 +1172,16 @@ pub fn emit_trait_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, t_id: u32) 
         }
         if ast.items[item_id.to_u64()].kind is .TypeAlias(ta_id) {
             if ta_id.to_u64() < ast.type_aliases.len() {
-                assoc_types.push(escape_blood_ident(span_str(ast.src, ast.type_aliases[ta_id.to_u64()].name)))
+                let raw_at = escape_blood_ident(span_str(ast.src, ast.type_aliases[ta_id.to_u64()].name))
+                let safe_at = match raw_at {
+                    "Result" => "AssocResult"
+                    "Option" => "AssocOption"
+                    "Vec" => "AssocVec"
+                    "Map" => "AssocMap"
+                    "Set" => "AssocSet"
+                    _ => raw_at
+                }
+                assoc_types.push(safe_at)
             }
         }
     }
@@ -1443,7 +1503,7 @@ priv fn emit_param_list(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, params: Id
                 } else {
                     bty
                 }
-                let final_ty = qualify_dep_ident(ctx, expand_generic_type_aliases(ctx, strip_lifetimes_in_bound(mapped_bty)))
+                let final_ty = qualify_dep_ident(ctx, replace_self_ty(subst_impl_assoc_types(ctx, expand_generic_type_aliases(ctx, strip_lifetimes_in_bound(mapped_bty))), clean_self_ty))
                 let is_ref = if p.ty != NO_ID && p.ty.to_u64() < ast.tys.len() {
                     ast.tys[p.ty.to_u64()].kind is .Ref { is_mut: _, inner: _ }
                 } else {
@@ -1480,7 +1540,31 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
         ""
     }
     let saved_self = ctx.current_self_ty.clone()
+    let next_assoc = Map.new<str, str>()
     ctx.current_self_ty = target_ty.clone()
+    for i in 0..imp.items.len {
+        let idx = imp.items.start + i
+        if idx.to_u64() >= ast.id_pool.len() {
+            continue
+        }
+        let item_id = ast.id_pool[idx.to_u64()]
+        if item_id.to_u64() >= ast.items.len() {
+            continue
+        }
+        if ast.items[item_id.to_u64()].kind is .TypeAlias(ta_id) {
+            if ta_id.to_u64() < ast.type_aliases.len() {
+                let ta = ast.type_aliases[ta_id.to_u64()]
+                if ta.ty != NO_ID {
+                    let anm = escape_blood_ident(span_str(ast.src, ta.name))
+                    let arhs = replace_self_ty(strip_lifetimes_in_bound(map_rust_type(ast, sema, ta.ty)), target_ty)
+                    if !arhs.is_empty() && arhs != anm {
+                        next_assoc.insert(anm, arhs)
+                    }
+                }
+            }
+        }
+    }
+    let saved_assoc = std.mem.replace(mut ctx.impl_assoc_types, next_assoc)
     for i in 0..imp.items.len {
         let idx = imp.items.start + i
         if idx.to_u64() >= ast.id_pool.len() {
@@ -1509,6 +1593,7 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
         }
     }
     ctx.current_self_ty = saved_self
+    ctx.impl_assoc_types = saved_assoc
 }
 
 priv fn trait_suffix_snake(trait_name: str) -> str {
@@ -1616,6 +1701,66 @@ priv fn strip_r_hash_ident(s: str) -> str {
         return v.to_owned()
     }
     s.clone()
+}
+
+priv fn extract_str_conv_bound(bounds: str) -> str {
+    let parts = bounds.split("+")
+    for p in parts {
+        let t = strip_lifetimes_in_bound(p.trim())
+        if t.starts_with("Into<Cow<str>>") || t == "Into<str>" || t == "Into<String>"
+            || t == "AsRef<str>" || t == "AsRef<Path>" || t == "AsRef<OsStr>"
+        {
+            return "str"
+        }
+    }
+    ""
+}
+
+priv fn emit_merged_generics(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, owner_generics: IdRange, fn_generics: IdRange) {
+    let seen = Set.new<str>()
+    let items: Vec<(str, str)> = []
+    let ranges: Vec<IdRange> = [owner_generics, fn_generics]
+    for ri in 0..ranges.len() {
+        let range = ranges[ri]
+        for i in 0..range.len {
+            let idx = (range.start + i).to_u64()
+            if idx >= ast.id_pool.len() { continue }
+            let gid = ast.id_pool[idx]
+            if gid.to_u64() >= ast.generic_params.len() { continue }
+            let gp = ast.generic_params[gid.to_u64()]
+            if gp.is_const { continue }
+            let name = span_str(ast.src, gp.name)
+            if ctx.fn_bound_substs.contains_str(name) { continue }
+            let ename = escape_blood_ident(name)
+            if seen.contains(ename) { continue }
+            let _ = seen.insert(ename.clone())
+            let bound = ""
+            if gp.bounds.start < gp.bounds.end {
+                let braw = span_str(ast.src, gp.bounds)
+                let btrim = braw.trim()
+                if !btrim.is_empty() && btrim != "Clone" && btrim != "Send" && btrim != "Sync" && btrim != "'static"
+                    && extract_fn_bound_sig(btrim).is_empty() && extract_str_conv_bound(btrim).is_empty()
+                {
+                    bound = strip_lifetime_bounds(btrim)
+                }
+            }
+            items.push((ename, bound))
+        }
+    }
+    if items.is_empty() {
+        return
+    }
+    ctx.out.push_byte('<')
+    for i in 0..items.len() {
+        if i > 0 { ctx.out.push_str(", ") }
+        let (ename, bound) = items[i]
+        ctx.out.push_str(ename)
+        if !bound.is_empty() {
+            ctx.out.push_str(": ")
+            ctx.out.push_str(bound)
+        }
+    }
+    ctx.out.push_byte('>')
 }
 
 pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, owner_ty: str, trait_name: str, owner_generics: IdRange) -> FnReport {
@@ -1743,9 +1888,15 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
             if gid.to_u64() < ast.generic_params.len() {
                 let gp = ast.generic_params[gid.to_u64()]
                 if !gp.is_const && gp.bounds.start < gp.bounds.end {
-                    let fsig = extract_fn_bound_sig(span_str(ast.src, gp.bounds))
+                    let braw = span_str(ast.src, gp.bounds)
+                    let fsig = extract_fn_bound_sig(braw)
                     if !fsig.is_empty() {
-                        ctx.fn_bound_substs.insert(span_str(ast.src, gp.name), fsig)
+                        ctx.fn_bound_substs.insert(span_str(ast.src, gp.name), replace_self_ty(fsig, owner_ty))
+                    } else {
+                        let sconv = extract_str_conv_bound(braw)
+                        if !sconv.is_empty() {
+                            ctx.fn_bound_substs.insert(span_str(ast.src, gp.name), sconv)
+                        }
                     }
                 }
             }
@@ -1759,7 +1910,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     ctx.current_fn_has_fail = !sig_fails.is_empty()
     ctx.blocked_reason = ""
     let ret_str = if fn_d.ret_ty != NO_ID {
-        let r = qualify_dep_ident(ctx, expand_generic_type_aliases(ctx, strip_lifetimes_in_bound(map_rust_type(ast, sema, fn_d.ret_ty))))
+        let r = qualify_dep_ident(ctx, subst_impl_assoc_types(ctx, expand_generic_type_aliases(ctx, strip_lifetimes_in_bound(map_rust_type(ast, sema, fn_d.ret_ty)))))
         if r == "Self" && !owner_ty.is_empty() {
             owner_ty.clone()
         } else if !owner_ty.is_empty() && r.contains("Self") {
@@ -1805,11 +1956,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
             ctx.out.push_str("priv fn ")
         }
         ctx.out.push_str(blood_name)
-        if fn_d.generics.len > 0 {
-            emit_generics(mut ctx, ast, sema, fn_d.generics)
-        } else if owner_generics.len > 0 {
-            emit_generics(mut ctx, ast, sema, owner_generics)
-        }
+        emit_merged_generics(mut ctx, ast, sema, owner_generics, fn_d.generics)
         ctx.out.push_byte('(')
         let const_emitted: u64 = 0
         for gi in 0..fn_d.generics.len {

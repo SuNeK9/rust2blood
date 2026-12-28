@@ -223,6 +223,22 @@ priv fn map_rust_type_depth(ast: Ast, sema: SemaResult, ty_id: u32, depth: u32) 
                 "Range" => {
                     return "std.Range"
                 }
+                "PhantomData" => {
+                    return "()"
+                }
+                "ControlFlow" => {
+                    let b_t = if args.len >= 1 {
+                        map_rust_type_depth(ast, sema, pool_id(ast, args, 0), depth + 1)
+                    } else {
+                        "()"
+                    }
+                    let c_t = if args.len >= 2 {
+                        map_rust_type_depth(ast, sema, pool_id(ast, args, 1), depth + 1)
+                    } else {
+                        "()"
+                    }
+                    return format_generic_2("Result", c_t, b_t)
+                }
                 "Self" => return "Self"
                 _ => {
                     let escaped = escape_blood_ident(base)

@@ -1125,7 +1125,7 @@ test "emit wave 8a lifetimes matches rest range closures turbofish" {
     """
     let out = transpile_source(src, TranspileOptions {})
     assert out.parse_errors.is_empty()
-    assert out.code.contains("Into<Cow<str>>")
+    assert out.code.contains("pub fn lt_bound(x: str) -> T") || out.code.contains("pub fn lt_bound(move x: str) -> str") || out.code.contains("pub fn lt_bound(x: str)")
     assert out.code.contains("AbiStableHash")
     assert !out.code.contains("'tcx")
     assert !out.code.contains("Cow<'a")
@@ -1544,7 +1544,7 @@ test "emit wave 11 impl iter lifetimes macro fallback hrtb fn turbofish fails st
     assert out.code.contains("SmallVec<[str; 2]>.new()")
     assert out.code.contains("Default.default()")
     assert !out.code.contains("fails { Option<str> }")
-    assert out.code.contains("Into<str>")
+    assert out.code.contains(": str")
     assert out.code.contains("(.Some(_), 2)")
     assert out.code.contains("let ty.RawHandleField { a } = x")
 }
@@ -1628,7 +1628,7 @@ test "emit wave 12 tuple rest matches expr stray comma hrtb dyn byte str empty m
     assert out.code.contains("_ => assert(false)")
     assert out.code.contains("mut this: Stack, val: i32")
     assert out.code.contains("this.top = val")
-    assert out.code.contains("pub trait Visitor<Result>")
+    assert out.code.contains("pub trait Visitor<AssocResult>")
     assert out.code.contains("CacheDecoder")
     assert !out.code.contains("<, >")
     assert out.code.contains("Feed<u32>")
@@ -2174,5 +2174,100 @@ test "emit and e2e blood check wave 21 std collection and nonzero wrappers" {
     assert out.code.contains("e: Vec<u32>")
     provide { std.sys.Host } {
         check_emitted_pkg("wave21_std_wrappers", src)?
+    }
+}
+
+test "emit and e2e blood check wave 22 impl generics assoc types into prelude shadow and wrappers" {
+    let src = """
+    pub struct Boxed<T> { pub val: T }
+    impl<T> Boxed<T> {
+        pub fn map<U>(self, f: impl FnOnce(T) -> U) -> Boxed<U> {
+            Boxed { val: f(self.val) }
+        }
+    }
+
+    pub trait HasVal {
+        type Value;
+        fn get_val(&self, x: Self::Value) -> Self::Value;
+    }
+    pub struct Holder { pub n: u32 }
+    impl HasVal for Holder {
+        type Value = u32;
+        fn get_val(&self, x: Self::Value) -> Self::Value { x }
+    }
+
+    pub struct SliceOwner { pub x: u32 }
+    impl SliceOwner {
+        pub fn count_slice(s: &[Self]) -> usize { s.len() }
+    }
+
+    pub trait SpannedVisitor {
+        type Result;
+        fn visit(&self) -> Result<(), str>;
+    }
+
+    pub fn make_id<Name: Into<Cow<'a, str>>>(name: Name) -> str {
+        name
+    }
+
+    pub fn phantom_and_cf<T>(p: PhantomData<T>, c: ControlFlow<u32, bool>, ps: Vec<PathBuf>) -> (u32, u32, u32) {
+        let _ = (p.clone(), c.clone(), ps.len());
+        char::UNICODE_VERSION
+    }
+
+    pub fn range_pat(r: core::ops::Range<usize>) -> u64 {
+        match r {
+            core::ops::Range { start, end } => end - start,
+        }
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("pub fn Boxed.map<T, U>(")
+    assert out.code.contains("pub fn Holder.get_val(val: Holder, x: u32) -> u32")
+    assert out.code.contains("pub fn SliceOwner.count_slice(s: [SliceOwner]) -> u64")
+    assert out.code.contains("pub trait SpannedVisitor<AssocResult>")
+    assert out.code.contains("pub fn make_id(move name: str) -> str")
+    assert out.code.contains("p: ()")
+    assert out.code.contains("c: Result<bool, u32>")
+    assert out.code.contains("ps: Vec<str>")
+    assert out.code.contains("(16, 0, 0)")
+    assert out.code.contains("std.Range { cur: start, end }")
+}
+
+test "e2e blood check wave 22 merged generics assoc types self slice and into lift" {
+    let src = """
+    pub struct Boxed<T> { pub inner: T }
+    impl<T> Boxed<T> {
+        pub fn tag<U>(&self, _u: U) -> bool {
+            true
+        }
+    }
+
+    pub trait HasVal {
+        type Value;
+        fn get_val(&self, x: Self::Value) -> Self::Value;
+    }
+    pub struct Holder { pub n: u32 }
+    impl HasVal for Holder {
+        type Value = u32;
+        fn get_val(&self, x: Self::Value) -> Self::Value { x }
+    }
+
+    pub struct SliceOwner { pub x: u32 }
+    impl SliceOwner {
+        pub fn count_slice(s: &[Self]) -> usize { s.len() }
+    }
+
+    pub fn make_id<Name: Into<Cow<'a, str>>>(name: Name) -> str {
+        name
+    }
+
+    pub fn unicode_ver() -> (u32, u32, u32) {
+        char::UNICODE_VERSION
+    }
+    """
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave22_check_fixes", src)?
     }
 }

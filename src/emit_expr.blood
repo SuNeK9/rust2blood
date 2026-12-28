@@ -265,7 +265,10 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
             let praw = span_str(ast.src, path)
             let self_base = strip_generic_args(ctx.current_self_ty)
             let pclean = replace_self_ty(strip_generic_args(praw), self_base)
-            if pclean.contains("::") {
+            let is_range_pat = pclean == "Range" || pclean == "core::ops::Range" || pclean == "std::ops::Range"
+            if is_range_pat {
+                ctx.out.push_str("std.Range")
+            } else if pclean.contains("::") {
                 ctx.out.push_str(pclean.replace("::", "."))
             } else {
                 ctx.out.push_str(replace_self_ty(strip_generic_args(lower_pat_path(praw, ctx.current_self_ty)), self_base))
@@ -285,10 +288,19 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
                 }
                 let fi = ast.field_inits[fid.to_u64()]
                 let fname = escape_blood_ident(span_str(ast.src, fi.name))
-                ctx.out.push_str(fname)
-                if !fi.shorthand && fi.value != NO_ID {
-                    ctx.out.push_str(": ")
-                    emit_pat(mut ctx, ast, sema, fi.value)
+                if is_range_pat && fname == "start" {
+                    ctx.out.push_str("cur: ")
+                    if !fi.shorthand && fi.value != NO_ID {
+                        emit_pat(mut ctx, ast, sema, fi.value)
+                    } else {
+                        ctx.out.push_str(fname)
+                    }
+                } else {
+                    ctx.out.push_str(fname)
+                    if !fi.shorthand && fi.value != NO_ID {
+                        ctx.out.push_str(": ")
+                        emit_pat(mut ctx, ast, sema, fi.value)
+                    }
                 }
             }
             if has_rest {
@@ -1027,6 +1039,8 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
         "f64::INFINITY" => { ctx.out.push_str("(1.0 / 0.0)"); return }
         "f64::NEG_INFINITY" => { ctx.out.push_str("(-1.0 / 0.0)"); return }
         "f64::NAN" => { ctx.out.push_str("(0.0 / 0.0)"); return }
+        "char::UNICODE_VERSION" => { ctx.out.push_str("(16, 0, 0)"); return }
+        "PhantomData" => { ctx.out.push_str("()"); return }
         "None" => { ctx.out.push_str(".None"); return }
         "Option::None" => { ctx.out.push_str(".None"); return }
         "_::default" | "<_>::default" => { ctx.out.push_str("Default.default"); return }
