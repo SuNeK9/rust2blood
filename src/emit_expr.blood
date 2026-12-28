@@ -263,11 +263,12 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
         }
         .Struct { path, fields, has_rest } => {
             let praw = span_str(ast.src, path)
-            let pclean = replace_self_ty(strip_generic_args(praw), ctx.current_self_ty)
+            let self_base = strip_generic_args(ctx.current_self_ty)
+            let pclean = replace_self_ty(strip_generic_args(praw), self_base)
             if pclean.contains("::") {
                 ctx.out.push_str(pclean.replace("::", "."))
             } else {
-                ctx.out.push_str(replace_self_ty(strip_generic_args(lower_pat_path(praw, ctx.current_self_ty)), ctx.current_self_ty))
+                ctx.out.push_str(replace_self_ty(strip_generic_args(lower_pat_path(praw, ctx.current_self_ty)), self_base))
             }
             ctx.out.push_str(" { ")
             for i in 0..fields.len {
@@ -321,12 +322,13 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
 }
 
 priv fn lower_pat_path(praw: str, current_self_ty: str) -> str {
-    if praw == "Self" && !current_self_ty.is_empty() {
-        return current_self_ty.clone()
+    let self_base = strip_generic_args(current_self_ty)
+    if praw == "Self" && !self_base.is_empty() {
+        return self_base
     }
-    if praw.starts_with("Self::") && !current_self_ty.is_empty() {
+    if praw.starts_with("Self::") && !self_base.is_empty() {
         let tail: view str = praw[6..praw.len()]
-        return "${current_self_ty}.${tail.to_owned().replace("::", ".")}"
+        return "${self_base}.${tail.to_owned().replace("::", ".")}"
     }
     let seg = strip_self_prefix(praw)
     match seg {

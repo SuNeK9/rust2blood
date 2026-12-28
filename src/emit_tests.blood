@@ -2096,3 +2096,27 @@ test "e2e blood check wave 17 self pat reserved methods flat namespace dedup" {
         check_emitted_pkg("wave17_check_fixes", src)?
     }
 }
+
+test "emit and e2e blood check wave 17b generic Self pattern strips type args" {
+    let src = """
+    pub enum FlatSet<T> {
+        Top,
+        Elem(T),
+    }
+    impl<T> FlatSet<T> {
+        pub fn is_top(&self) -> bool {
+            match self {
+                Self::Top => true,
+                _ => false,
+            }
+        }
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("FlatSet.Top => true")
+    assert !out.code.contains("FlatSet<T>.Top")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave17b_generic_self_pat", src)?
+    }
+}
