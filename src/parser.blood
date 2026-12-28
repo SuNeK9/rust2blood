@@ -589,7 +589,20 @@ pub fn Parser.parse_type_args(mut p: Parser) -> IdRange {
 pub fn Parser.parse_type(mut p: Parser) -> u32 {
     let start = p.peek().start
     let k = p.peek_kind()
-    // Reference &T / &mut T / &'a T / &'a mut T
+    // Reference &T / &mut T / &'a T / &'a mut T / &&T
+    if k is .AndAnd {
+        let _ = p.bump()
+        if p.peek_kind() is .Pound {
+            let _ = p.parse_attrs_and_docs()
+        }
+        if p.peek_kind() is .Lifetime {
+            let _ = p.bump()
+        }
+        let is_mut = p.eat(.KwMut)
+        let inner = p.parse_type()
+        let inner_ref = p.ast.push_ty(Ty { kind: .Ref { is_mut, inner }, span: p.span_from(start) })
+        return p.ast.push_ty(Ty { kind: .Ref { is_mut: false, inner: inner_ref }, span: p.span_from(start) })
+    }
     if k is .And {
         let _ = p.bump()
         if p.peek_kind() is .Pound {
@@ -816,7 +829,14 @@ pub fn Parser.parse_single_pat(mut p: Parser) -> u32 {
         let _ = p.bump()
         return p.ast.push_pat(Pat { kind: .Rest, span: p.span_from(start) })
     }
-    // Reference pattern `&p` / `&mut p`
+    // Reference pattern `&p` / `&mut p` / `&&p` / `&&mut p`
+    if k is .AndAnd {
+        let _ = p.bump()
+        let is_mut = p.eat(.KwMut)
+        let inner = p.parse_single_pat()
+        let inner_ref = p.ast.push_pat(Pat { kind: .Ref { is_mut, inner }, span: p.span_from(start) })
+        return p.ast.push_pat(Pat { kind: .Ref { is_mut: false, inner: inner_ref }, span: p.span_from(start) })
+    }
     if k is .And {
         let _ = p.bump()
         let is_mut = p.eat(.KwMut)

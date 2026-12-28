@@ -598,6 +598,8 @@ pub fn Parser.parse_block(mut p: Parser, is_unsafe: bool) -> u32 {
     }
     let stmts = Vec.new<u32>()
     let tail = NO_ID
+    let saved_no_struct = p.no_struct_lit
+    p.no_struct_lit = false
     while !p.is_eof() && !(p.peek_kind() is .RBrace) {
         let before = p.pos
         if p.eat(.Semi) {
@@ -680,6 +682,7 @@ pub fn Parser.parse_block(mut p: Parser, is_unsafe: bool) -> u32 {
         }
     }
     p.expect(.RBrace, "expected `}` to close block")
+    p.no_struct_lit = saved_no_struct
     let range = p.ast.push_ids(stmts)
     p.ast.push_expr(Expr {
         kind: .Block { stmts: range, tail, is_unsafe }

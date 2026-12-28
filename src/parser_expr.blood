@@ -99,7 +99,7 @@ priv fn Parser.can_start_expr(k: TokKind) -> bool {
     match k {
         .IntLit | .FloatLit | .CharLit | .ByteLit | .StrLit | .RawStrLit | .ByteStrLit | .KwTrue | .KwFalse
         | .Ident | .RawIdent | .KwSelfVal | .KwSelfTy | .KwSuper | .KwCrate | .ColonColon
-        | .LParen | .LBracket | .LBrace | .Bang | .Minus | .Star | .And | .Or | .OrOr
+        | .LParen | .LBracket | .LBrace | .Bang | .Minus | .Star | .And | .AndAnd | .Or | .OrOr
         | .KwIf | .KwWhile | .KwLoop | .KwFor | .KwMatch | .KwMove | .KwUnsafe | .KwConst | .KwReturn | .KwBreak | .KwContinue
         | .DotDot | .DotDotEq | .Lifetime | .Pound => true
         _ => false
@@ -148,6 +148,13 @@ pub fn Parser.parse_prefix_expr(mut p: Parser) -> u32 {
         let _ = p.bump()
         let operand = p.parse_expr(25)
         return p.ast.push_expr(Expr { kind: .Unary { op: .Deref, operand }, span: p.span_from(start) })
+    }
+    if k is .AndAnd {
+        let _ = p.bump()
+        let op: UnOp = if p.eat(.KwMut) { .RefMut } else { .Ref }
+        let operand = p.parse_expr(25)
+        let inner = p.ast.push_expr(Expr { kind: .Unary { op, operand }, span: p.span_from(start) })
+        return p.ast.push_expr(Expr { kind: .Unary { op: .Ref, operand: inner }, span: p.span_from(start) })
     }
     if k is .And {
         let _ = p.bump()
@@ -228,7 +235,10 @@ pub fn Parser.parse_prefix_expr(mut p: Parser) -> u32 {
     // Parenthesized expr or tuple
     if k is .LParen {
         let _ = p.bump()
+        let saved_ns = p.no_struct_lit
+        p.no_struct_lit = false
         if p.eat(.RParen) {
+            p.no_struct_lit = saved_ns
             return p.ast.push_expr(Expr { kind: .Tuple { elems: empty_range() }, span: p.span_from(start) })
         }
         let first = p.parse_expr(0)
@@ -242,21 +252,27 @@ pub fn Parser.parse_prefix_expr(mut p: Parser) -> u32 {
                 }
             }
             p.expect(.RParen, "expected `)` in tuple expression")
+            p.no_struct_lit = saved_ns
             return p.ast.push_expr(Expr { kind: .Tuple { elems: p.ast.push_ids(elems) }, span: p.span_from(start) })
         }
         p.expect(.RParen, "expected `)` after expression")
+        p.no_struct_lit = saved_ns
         return p.ast.push_expr(Expr { kind: .Paren { inner: first }, span: p.span_from(start) })
     }
     // Array literal `[a, b]` or repeat `[val; n]`
     if k is .LBracket {
         let _ = p.bump()
+        let saved_ns = p.no_struct_lit
+        p.no_struct_lit = false
         if p.eat(.RBracket) {
+            p.no_struct_lit = saved_ns
             return p.ast.push_expr(Expr { kind: .Array { elems: empty_range() }, span: p.span_from(start) })
         }
         let first = p.parse_expr(0)
         if p.eat(.Semi) {
             let count = p.parse_expr(0)
             p.expect(.RBracket, "expected `]` after array repeat count")
+            p.no_struct_lit = saved_ns
             return p.ast.push_expr(Expr { kind: .ArrayRepeat { val: first, count }, span: p.span_from(start) })
         }
         let elems = Vec.new<u32>()
@@ -270,6 +286,7 @@ pub fn Parser.parse_prefix_expr(mut p: Parser) -> u32 {
             }
         }
         p.expect(.RBracket, "expected `]` in array literal")
+        p.no_struct_lit = saved_ns
         return p.ast.push_expr(Expr { kind: .Array { elems: p.ast.push_ids(elems) }, span: p.span_from(start) })
     }
     // Block or unsafe block

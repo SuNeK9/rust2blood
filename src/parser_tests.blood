@@ -173,3 +173,31 @@ pub fn match_struct_pat(s: S) -> i32 {
     let ast = parse_rust(src)
     assert ast.parse_errors.len() == 0
 }
+
+test "parse double ref and struct lit inside nested if condition block" {
+    let src = """
+pub struct Foo { pub a: i32, pub b: bool }
+pub fn f(xs: &[&i32], cond: bool) -> bool {
+    let _ = xs.iter().filter(|x: &&i32| **x > 0).count();
+    let r = &&42;
+    let rm = &&mut 1;
+    let _ = (r, rm);
+    match Some(&&1) {
+        Some(&&v) => { let _ = v; }
+        None => {}
+    }
+    if cond && {
+        let s = Foo { a: 1, b: false };
+        s.a == 1
+    } {
+        true
+    } else if cond && (Foo { a: 2, b: true }).b {
+        [Foo { a: 3, b: false }].len() == 1
+    } else {
+        false
+    }
+}
+"""
+    let ast = parse_rust(src)
+    assert ast.parse_errors.len() == 0
+}
