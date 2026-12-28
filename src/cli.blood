@@ -338,7 +338,9 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host } {
             }
         }
         if cfg.do_check {
-            let cmd = std.sys.command("blood").arg("check").cwd(cfg.out_dir)
+            let cmd = std.sys.command("blood")
+            cmd.args = ["check"]
+            cmd.cwd = cfg.out_dir
             let _cr = std.sys.Process.run(cmd) catch {
                 std.sys.IoError { .. } => {
                     std.sys.Stdio.eprintln("error: failed to run blood check")

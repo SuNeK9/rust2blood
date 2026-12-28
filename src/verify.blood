@@ -347,18 +347,11 @@ pub fn run_verify(
     let verify_bin = std.path.join(pkg_dir, "verify_bin")
     std.sys.write_text(verify_rs_path, verify_code)?
     let rustc_cmd = std.sys.command("rustc")
-        .arg("--edition")
-        .arg(opts.edition)
-        .arg("-C")
-        .arg("overflow-checks=yes")
-        .arg("verify.rs")
-        .arg("-L")
-        .arg(".")
-        .arg("-o")
-        .arg(verify_bin)
-        .cwd(pkg_dir)
+    rustc_cmd.args = ["--edition", opts.edition.clone(), "-C", "overflow-checks=yes", "verify.rs", "-L", ".", "-o", verify_bin.clone()]
+    rustc_cmd.cwd = pkg_dir.clone()
     let _c = std.sys.Process.run(rustc_cmd)?
-    let run_cmd = std.sys.command(verify_bin).cwd(pkg_dir)
+    let run_cmd = std.sys.command(verify_bin)
+    run_cmd.cwd = pkg_dir.clone()
     let _r = std.sys.Process.run(run_cmd)?
 
     let timing_report: str = ""
@@ -368,21 +361,13 @@ pub fn run_verify(
         let timing_bin = std.path.join(pkg_dir, "timing_bin")
         std.sys.write_text(timing_rs_path, timing_code)?
         let rustc_t = std.sys.command("rustc")
-            .arg("--edition")
-            .arg(opts.edition)
-            .arg("-O")
-            .arg("-C")
-            .arg("overflow-checks=yes")
-            .arg("timing.rs")
-            .arg("-L")
-            .arg(".")
-            .arg("-o")
-            .arg(timing_bin)
-            .cwd(pkg_dir)
+        rustc_t.args = ["--edition", opts.edition.clone(), "-O", "-C", "overflow-checks=yes", "timing.rs", "-L", ".", "-o", timing_bin.clone()]
+        rustc_t.cwd = pkg_dir.clone()
         let _tc = std.sys.Process.run(rustc_t)?
-        let run_t = std.sys.command(timing_bin).cwd(pkg_dir)
+        let run_t = std.sys.command(timing_bin)
+        run_t.cwd = pkg_dir.clone()
         let tout = std.sys.Process.run(run_t)?
-        timing_report = tout.stdout.to_str() catch { std.Malformed { .. } => "" }
+        timing_report = tout.stdout
         std.sys.write_text(std.path.join(pkg_dir, "timings.raw"), timing_report)?
     }
     let total_samples = fns.len() * opts.count

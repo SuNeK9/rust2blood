@@ -45,3 +45,14 @@ Run the head-to-head benchmark suite comparing `rust2blood` against `ba.py trans
 ```sh
 python3 benches/run_bench.py --r2b ./rust2blood
 ```
+
+Measured results (Linux x86_64, `runs=7`, release `rust2blood` built with `blood 0.0.25 --release` vs `python3 ba.py`):
+
+| Fixture | LOC | Bytes | `rust2blood` median | `ba.py translate` median | `ba.py translate --ast` |
+|---|---:|---:|---:|---:|---|
+| `small_numeric` | 51 | 885 | **4.735 ms** (10,771 LOC/s) | 56.462 ms (903 LOC/s) | FAIL (no Tree-sitter) |
+| `medium_module` | 139 | 2,685 | **4.461 ms** (31,159 LOC/s) | FAIL (unsupported syntax) | FAIL (no Tree-sitter) |
+| `large_numeric_2201loc` | 2,201 | 34,895 | **6.328 ms** (347,819 LOC/s) | FAIL | FAIL (no Tree-sitter) |
+
+`rust2blood` is **11.9x faster** than `ba.py translate` on `small_numeric` and processes 2,201 LOC in **6.3 ms** (~348k LOC/s) with zero Python or Tree-sitter dependencies.
+

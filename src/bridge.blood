@@ -1384,6 +1384,7 @@ pub fn build_bridge_dir(
     }
     let port_text = std.sys.Fs.read_text(std.path.join(out_dir, "port.blood")) catch {
         std.Malformed { .. } => fail BridgeError { message: "port.blood is not valid UTF-8" }
+        std.sys.IoError { .. } => fail BridgeError { message: "failed to read port.blood" }
     }
     if port_text.contains("TODO_IMPLEMENT_PORT") {
         fail BridgeError { message: "implement the Blood functions in port.blood first" }
@@ -1392,27 +1393,11 @@ pub fn build_bridge_dir(
     let static_path = std.path.join(out_dir, "libba_bridge.a")
     let shared_path = std.path.join(out_dir, "libba_bridge.so")
     let cmd_static = std.sys.command("blood")
-        .arg("build")
-        .arg(ns)
-        .arg("--release")
-        .arg("--emit")
-        .arg("staticlib")
-        .arg("--emit-header")
-        .arg(header_path)
-        .arg("-o")
-        .arg(static_path)
-        .cwd(out_dir)
+    cmd_static.args = ["build", ns.clone(), "--release", "--emit", "staticlib", "--emit-header", header_path.clone(), "-o", static_path]
+    cmd_static.cwd = out_dir.clone()
     let _out1 = std.sys.Process.run(cmd_static)?
     let cmd_shared = std.sys.command("blood")
-        .arg("build")
-        .arg(ns)
-        .arg("--release")
-        .arg("--emit")
-        .arg("cdylib")
-        .arg("--emit-header")
-        .arg(header_path)
-        .arg("-o")
-        .arg(shared_path)
-        .cwd(out_dir)
+    cmd_shared.args = ["build", ns.clone(), "--release", "--emit", "cdylib", "--emit-header", header_path, "-o", shared_path]
+    cmd_shared.cwd = out_dir.clone()
     let _out2 = std.sys.Process.run(cmd_shared)?
 }
