@@ -805,7 +805,7 @@ priv fn ws_collect_pub_use_syms_prefixed(tree: str, prefix: str, owner_crate: st
         return
     }
     let orig_name = strip_self_prefix(orig_part)
-    // Submodule re-export such as `pub use rustc_span::def_id;` forwards symbols from `target_crate`.
+    // Submodule re-export such as `pub use other_crate::submod;` forwards symbols from `target_crate`.
     if !orig_name.is_empty() && orig_name.byte(0) >= 'a' && orig_name.byte(0) <= 'z' && alias_part.is_empty() {
         if !ws_contains(globs, target_crate) {
             globs.push(target_crate.clone())

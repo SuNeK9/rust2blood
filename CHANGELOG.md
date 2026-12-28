@@ -2,6 +2,24 @@
 
 All notable changes to `rust2blood` are documented in this file.
 
+## [v0.1.4] - 2026-12-28
+
+### Added & Hardened
+- **Pure-Blood `macro_rules!` expander (`src/macro_expand.blood`, Waves 32–33, 39):**
+  - Fuel-bounded (`32,768` steps) and output-budgeted (`256 KiB`) declarative macro expander supporting 2-level nested repetitions `$( ... )*`, `///` / `//!` doc-comment desugaring for `$(#[$attr:meta])*`, expression-position macro expansion, cross-crate `#[macro_export]` indexing in workspace Pass 1b, and clean `<'a>` generic lifetime spacing.
+- **Rust 2024 `[unsafe] extern "C" { ... }` FFI blocks & C FFI types (Wave 39 & 39b):**
+  - Parses and emits `extern "C"` / `unsafe extern "C"` blocks (with `safe`/`unsafe`, `pub`/`pub(crate)`, C variadics `...`, opaque `type Opaque;`, and token-stream parameter paren lookup immune to attribute parens), indexes extern symbols in workspace Pass 1, and maps standard `std::ffi`/`core::ffi`/`libc` primitive types (`c_char`, `c_int`, `c_uint`, `c_long`, `size_t`, `c_void`, etc.).
+- **Trait, `impl`, pattern & scoping upgrades (Waves 33–43):**
+  - Transitive supertrait associated-type inheritance (`trait Sub: Super`), sibling-`impl` associated-type inheritance (`impl IndexMut` inheriting `Index::Output`), `where`-clause trait bounds (strictly validated), foreign-type `impl` lowering to package-scoped free functions, and empty uninhabited enum lowering (`Never`).
+  - Flat-namespace multi-segment path flattening across types, bounds, struct literals, and struct patterns (stripping `<...>` from `PatKind.Struct`, resolving aliases in `emit_pat` / `emit_struct_lit` / `emit_path` / `emit_impl_decl` / `resolve_alias_base`, preventing self-recursive/cross-package alias collisions, and stripping `<current_crate>.` prefixes unconditionally in `EmitCtx.emit_type`).
+  - Order-independent `pub use self::Enum::*;` & 3-segment re-exported enum variants, uppercase `use dep::Enum::{self, *};`, `pub use dep::submod;` module re-exports, braced/multi-line `use dep::{self as alias, ...};`, private root `use dep as alias;` propagation, submodule `mod.rs` glob propagation, and braced `use crate::sub::{Local, Dep};` local-def guards.
+  - Desugared `for` variant/tuple-struct/`@`-subpattern binders (`else { continue }`), labeled blocks with direct `break` (`loop { ... break }`), indirect/chained calls (`(obj.field)(args)`, `f(a)(b)`), `let Cow::Borrowed(x) = e else { ... }`, string pattern `$` escaping, and `std` lowerings (`Cow`, `NonZero::new`/`new_unchecked`, `Prim::from`/`try_from`, `f16`/`f128`, `std::mem::{size_of, align_of}`, `std::error::Error`, `std::io`/`std::fmt`, `std::iter::zip`).
+- **Unified 79-crate `rust-lang/rust/compiler/` benchmark (`2,285` `.rs` files, `43 MB`):**
+  - Parse: `2,285 / 2,285` (`100.00%`, `0` parse errors, `0` crashes).
+  - Transpile (`--no-tests`): `1,733` `.blood` files, **`25,682`** translated items in **`17.6s`**; unified `blood check --all-errors` in **`7.8s`**.
+  - `79 / 79` crates (`100.0%`) with `0` `syntax_error`, `0` `duplicate_definition`, `0` `unsupported_type`, `0` `unsupported_pattern`, `0` `region_escape_loop_control`, and `0` `priv`-qualified cross-file errors.
+  - Reduced workspace `unbound_name` by **`60.9%`** (`24,963` → **`9,754`**) and `not_built_yet` by **`68.3%`** (`120` → **`38`**); total diagnostics **`9,851`**.
+
 ## [v0.1.3] - 2026-12-28
 
 ### Added & Hardened
