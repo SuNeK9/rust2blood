@@ -139,7 +139,8 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
         }
         .Item { item } => {
             if item != NO_ID && item.to_u64() < ast.items.len() {
-                if ast.items[item.to_u64()].kind is .Const(cid) {
+                let ik = ast.items[item.to_u64()].kind
+                if ik is .Const(cid) {
                     if cid.to_u64() < ast.consts.len() {
                         let cd = ast.consts[cid.to_u64()]
                         let raw_name = span_str(ast.src, cd.name)
@@ -163,6 +164,32 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
                             ctx.out.push_str(default_expr_for_blood_type(dty))
                         }
                         ctx.out.push_byte('\n')
+                        return
+                    }
+                } else if ik is .Fn(fid) {
+                    if fid.to_u64() < ast.fns.len() {
+                        let raw_name = span_str(ast.src, ast.fns[fid.to_u64()].name)
+                        let saved_out = std.mem.replace(mut ctx.out, std.bytes.Bytes.with_capacity(256))
+                        let saved_indent = ctx.indent
+                        let saved_locals = std.mem.replace(mut ctx.locals, Map.new<str, str>())
+                        let saved_muts = std.mem.replace(mut ctx.mut_vars, Set.new<str>())
+                        let saved_ret = ctx.current_fn_ret.clone()
+                        let saved_self_ty = ctx.current_self_ty.clone()
+                        ctx.indent = 0
+                        let rep = emit_fn_decl(mut ctx, ast, sema, fid, "", "", empty_range())
+                        if rep.blood_name != raw_name && !raw_name.is_empty() && !rep.blood_name.is_empty() {
+                            ctx.local_fn_renames.insert(raw_name, rep.blood_name)
+                        }
+                        let rendered = ctx.out.to_str() catch { std.Malformed => "" }
+                        ctx.out = saved_out
+                        ctx.indent = saved_indent
+                        ctx.locals = saved_locals
+                        ctx.mut_vars = saved_muts
+                        ctx.current_fn_ret = saved_ret
+                        ctx.current_self_ty = saved_self_ty
+                        if !rendered.is_empty() {
+                            ctx.hoisted_fns.push(rendered)
+                        }
                         return
                     }
                 }
@@ -214,6 +241,8 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
                 let raw = span_str(ast.src, name)
                 if raw == "None" {
                     ctx.out.push_str(".None")
+                } else if ctx.wildcard_enum_variants.get_view(raw) is .Some(qvar) {
+                    ctx.out.push_str(qvar)
                 } else {
                     ctx.out.push_str(escape_blood_ident(raw))
                 }
@@ -342,6 +371,12 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
         }
         .Path { path } => {
             let praw = span_str(ast.src, path)
+            if !praw.contains("::") {
+                if ctx.wildcard_enum_variants.get_view(praw) is .Some(qvar) {
+                    ctx.out.push_str(qvar)
+                    return
+                }
+            }
             ctx.out.push_str(lower_pat_path(praw, ctx.current_self_ty))
         }
         .Or { alts } => {
@@ -1164,6 +1199,15 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
             } else if i == 0 && ctx.dep_crates.contains(parts[0].replace("-", "_")) {
                 ctx.out.push_str(collapse_dep_crate_path(ctx, converted))
                 return
+            } else if i == 0 && ctx.dep_mod_aliases.get_view(parts[0]) is .Some(dcrate) {
+                let rest_path = "${dcrate}.${converted[(parts[0].len() + 1)..converted.len()]}"
+                ctx.out.push_str(collapse_dep_crate_path(ctx, rest_path))
+                return
+            } else if i == 0 && ctx.local_mod_aliases.contains(parts[0]) && parts.len() >= 2 && !parts[1].is_empty() && parts[1].byte(0) >= 'A' && parts[1].byte(0) <= 'Z' {
+                // Skip local submodule prefix before capitalized type/enum/const.
+                let tail_v: view str = converted[(parts[0].len() + 1)..converted.len()]
+                ctx.out.push_str(tail_v)
+                return
             } else if i == 0 {
                 if ctx.dep_imports.get_view(parts[0]) is .Some(qname) {
                     ctx.out.push_str(qname)
@@ -1175,7 +1219,9 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
             }
         }
     } else {
-        if ctx.wildcard_enum_variants.get_view(raw) is .Some(qname) {
+        if ctx.local_fn_renames.get_view(raw) is .Some(renamed) {
+            ctx.out.push_str(renamed)
+        } else if ctx.wildcard_enum_variants.get_view(raw) is .Some(qname) {
             ctx.out.push_str(qname)
         } else if ctx.dep_imports.get_view(raw) is .Some(qname) {
             ctx.out.push_str(qname)

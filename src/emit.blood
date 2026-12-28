@@ -9,6 +9,7 @@ pub struct TranspileOptions {
     pub reexports: Vec<str> = []
     pub dep_exports: Vec<str> = []
     pub dep_type_aliases: Vec<str> = []
+    pub known_enum_variants: Vec<str> = []
 }
 
 priv struct GenericTypeAlias {
@@ -60,10 +61,17 @@ pub struct EmitCtx {
     pub wildcard_enum_variants: Map<str, str>
     pub dep_crates: Set<str>
     pub dep_imports: Map<str, str>
+    pub dep_mod_aliases: Map<str, str>
+    pub local_mod_aliases: Set<str>
     pub reexport_map: Map<str, str>
     pub dep_export_lists: Map<str, Vec<str>>
+    pub enum_variants_map: Map<str, Vec<str>>
     pub generic_aliases: Map<str, GenericTypeAlias>
+    pub non_generic_aliases: Map<str, str>
     pub impl_assoc_types: Map<str, str>
+    pub hoisted_fns: Vec<str>
+    pub local_fn_renames: Map<str, str>
+    pub current_fn_name: str
     pub static_assert_counter: u64
     pub self_ident: str
     pub return_as_break: bool
@@ -110,7 +118,30 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         }
         exp_vec.push(entry.clone())
     }
+    let ev_map = Map.new<str, Vec<str>>()
+    let ev_vec: Vec<str> = []
+    for i in 0..opts.known_enum_variants.len() {
+        let entry = opts.known_enum_variants[i]
+        let eq = entry.find("=") catch { NotFound => entry.len() }
+        if eq > 0 && eq + 1 < entry.len() {
+            let k_v: view str = entry[0..eq]
+            let v_v: view str = entry[(eq + 1)..entry.len()]
+            let vparts = v_v.to_owned().split(",")
+            let vlist: Vec<str> = []
+            for vi in 0..vparts.len() {
+                let vt = vparts[vi].trim()
+                if !vt.is_empty() {
+                    vlist.push(vt)
+                }
+            }
+            if !vlist.is_empty() {
+                ev_map.insert(k_v.to_owned(), vlist)
+            }
+        }
+        ev_vec.push(entry.clone())
+    }
     let g_aliases = Map.new<str, GenericTypeAlias>()
+    let ng_aliases = Map.new<str, str>()
     let ta_vec: Vec<str> = []
     for i in 0..opts.dep_type_aliases.len() {
         let entry = opts.dep_type_aliases[i]
@@ -130,9 +161,19 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
                         clean_p.push(pt)
                     }
                 }
-                if !clean_p.is_empty() {
-                    let rhs_s = rhs_v.to_owned()
-                    let full_nm = name_v.to_owned()
+                let rhs_s = rhs_v.to_owned()
+                let full_nm = name_v.to_owned()
+                if clean_p.is_empty() {
+                    ng_aliases.insert(full_nm.clone(), rhs_s.clone())
+                    let dpos = full_nm.find(".") catch { NotFound => full_nm.len() }
+                    if dpos < full_nm.len() {
+                        let short_v: view str = full_nm[(dpos + 1)..full_nm.len()]
+                        let short_nm = short_v.to_owned()
+                        if !ng_aliases.contains_str(short_nm) {
+                            ng_aliases.insert(short_nm, rhs_s)
+                        }
+                    }
+                } else {
                     g_aliases.insert(full_nm.clone(), GenericTypeAlias {
                         params: clean_p.clone()
                         rhs: rhs_s.clone()
@@ -176,10 +217,17 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         wildcard_enum_variants: Map.new<str, str>()
         dep_crates: dep_set
         dep_imports: Map.new<str, str>()
+        dep_mod_aliases: Map.new<str, str>()
+        local_mod_aliases: Set.new<str>()
         reexport_map: rx_map
         dep_export_lists: exp_lists
+        enum_variants_map: ev_map
         generic_aliases: g_aliases
+        non_generic_aliases: ng_aliases
         impl_assoc_types: Map.new<str, str>()
+        hoisted_fns: []
+        local_fn_renames: Map.new<str, str>()
+        current_fn_name: ""
         static_assert_counter: 0
         self_ident: "val"
         return_as_break: false
@@ -192,6 +240,7 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
             reexports: rx_vec
             dep_exports: exp_vec
             dep_type_aliases: ta_vec
+            known_enum_variants: ev_vec
         }
     }
 }
@@ -1874,6 +1923,9 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     ctx.mut_vars = Set.new<str>()
     ctx.fn_bound_substs = Map.new<str, str>()
     ctx.into_params = Set.new<str>()
+    let saved_fn_name = ctx.current_fn_name.clone()
+    let saved_local_fn_renames = std.mem.replace(mut ctx.local_fn_renames, Map.new<str, str>())
+    ctx.current_fn_name = raw_name.clone()
     let saved_self_ident = ctx.self_ident.clone()
     let has_val_param = false
     for pi in 0..fn_d.params.len {
@@ -2075,6 +2127,15 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
         ctx.out.push_str("}\n\n")
     }
 
+    // Flush any nested helper functions hoisted out of this function body.
+    if owner_ty.is_empty() || saved_fn_name.is_empty() {
+        let hoisted = std.mem.replace(mut ctx.hoisted_fns, [])
+        for hi in 0..hoisted.len() {
+            ctx.out.push_str(hoisted[hi])
+        }
+    }
+    ctx.current_fn_name = saved_fn_name
+    ctx.local_fn_renames = saved_local_fn_renames
     ctx.self_ident = saved_self_ident
     FnReport {
         rust_name: raw_name
@@ -2286,7 +2347,7 @@ priv fn collect_ctx_items(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, item_id:
                         }
                     }
                 }
-                if !ctx.dep_crates.is_empty() {
+                if !ctx.dep_crates.is_empty() || !ctx.enum_variants_map.is_empty() {
                     register_use_dep_imports(mut ctx, sema, ut)
                 }
             }
@@ -2306,12 +2367,58 @@ priv fn is_local_symbol(sema: SemaResult, name: str) -> bool {
         || sema.fn_sigs.contains_str(name)
 }
 
+priv fn register_enum_wildcard_variants(mut ctx: EmitCtx, sema: SemaResult, root_crate: str, enum_name: str) {
+    let is_self_ns = root_crate == ctx.opts.namespace_name
+    let base_key = "${root_crate}.${escape_blood_ident(enum_name)}"
+    let resolved_key = if ctx.reexport_map.get_view(base_key) is .Some(t) { t.to_owned() } else { base_key }
+    if ctx.enum_variants_map.get_view(resolved_key) is .Some(vs) {
+        let owner_prefix = if is_self_ns && resolved_key.starts_with("${root_crate}.") {
+            escape_blood_ident(enum_name)
+        } else {
+            resolved_key.clone()
+        }
+        for vi in 0..vs.len() {
+            let vn = vs[vi]
+            if !is_local_symbol(sema, vn) && !ctx.wildcard_enum_variants.contains_str(vn) {
+                ctx.wildcard_enum_variants.insert(vn.clone(), "${owner_prefix}.${vn}")
+            }
+        }
+    }
+}
+
 priv fn parse_use_tree_into(mut ctx: EmitCtx, sema: SemaResult, prefix: str, tree: str, root_crate: str) {
     let t = tree.trim()
     if t.is_empty() {
         return
     }
+    let is_self_ns = root_crate == ctx.opts.namespace_name
     if t == "*" || t.ends_with("::*") {
+        let star_prefix = if t.ends_with("::*") {
+            let pv: view str = t[0..(t.len() - 3)]
+            let pt = pv.trim()
+            if prefix.is_empty() { pt.clone() } else { "${prefix}::${pt}" }
+        } else {
+            prefix.clone()
+        }
+        let last_seg = strip_self_prefix(star_prefix)
+        if !last_seg.is_empty() && last_seg.byte(0) >= 'A' && last_seg.byte(0) <= 'Z' {
+            register_enum_wildcard_variants(mut ctx, sema, root_crate, last_seg)
+            return
+        }
+        if is_self_ns {
+            if ctx.dep_export_lists.get_view(root_crate) is .Some(syms) {
+                for si in 0..syms.len() {
+                    let sym = syms[si]
+                    let key = "${root_crate}.${sym}"
+                    if !is_local_symbol(sema, sym) && !ctx.dep_imports.contains_str(sym) {
+                        if ctx.reexport_map.get_view(key) is .Some(target) {
+                            ctx.dep_imports.insert(sym.clone(), target.to_owned())
+                        }
+                    }
+                }
+            }
+            return
+        }
         if ctx.dep_export_lists.get_view(root_crate) is .Some(syms) {
             for si in 0..syms.len() {
                 let sym = syms[si]
@@ -2400,14 +2507,39 @@ priv fn parse_use_tree_into(mut ctx: EmitCtx, sema: SemaResult, prefix: str, tre
         return
     }
     let local_name = if !alias_part.is_empty() && alias_part != "_" { alias_part.clone() } else { orig_name.clone() }
+    // Check if parent segment is a known enum (e.g. `use MyEnum::{A, B}` or `use MyEnum::A`).
+    let parent_seg = if !prefix.is_empty() { strip_self_prefix(prefix) } else { "" }
+    if !parent_seg.is_empty() && parent_seg.byte(0) >= 'A' && parent_seg.byte(0) <= 'Z' {
+        let ekey = "${root_crate}.${escape_blood_ident(parent_seg)}"
+        let resolved_ekey = if ctx.reexport_map.get_view(ekey) is .Some(rt) { rt.to_owned() } else { ekey }
+        if ctx.enum_variants_map.contains_str(resolved_ekey) && !is_local_symbol(sema, local_name) {
+            let owner_prefix = if is_self_ns && resolved_ekey.starts_with("${root_crate}.") {
+                escape_blood_ident(parent_seg)
+            } else {
+                resolved_ekey
+            }
+            if !is_self_ns && !is_local_symbol(sema, parent_seg) && !ctx.dep_imports.contains_str(parent_seg) {
+                ctx.dep_imports.insert(escape_blood_ident(parent_seg), owner_prefix.clone())
+            }
+            ctx.wildcard_enum_variants.insert(local_name, "${owner_prefix}.${escape_blood_ident(orig_name)}")
+            return
+        }
+    }
+    // Lowercase leaf indicates a submodule alias (`use dep::ty;` / `use crate::submod;`).
+    if !orig_name.is_empty() && orig_name.byte(0) >= 'a' && orig_name.byte(0) <= 'z' && !is_local_symbol(sema, local_name) {
+        if is_self_ns {
+            let _ = ctx.local_mod_aliases.insert(local_name.clone())
+        } else {
+            ctx.dep_mod_aliases.insert(local_name.clone(), root_crate.clone())
+        }
+    }
     if !is_local_symbol(sema, local_name) {
         let key = "${root_crate}.${escape_blood_ident(orig_name)}"
-        let resolved = if ctx.reexport_map.get_view(key) is .Some(target) {
-            target.to_owned()
-        } else {
-            key
+        if ctx.reexport_map.get_view(key) is .Some(target) {
+            ctx.dep_imports.insert(local_name, target.to_owned())
+        } else if !is_self_ns {
+            ctx.dep_imports.insert(local_name, key)
         }
-        ctx.dep_imports.insert(local_name, resolved)
     }
 }
 
@@ -2442,7 +2574,12 @@ priv fn register_use_dep_imports(mut ctx: EmitCtx, sema: SemaResult, use_path: s
     }
     let root_v: view str = t[0..sep]
     let root = root_v.trim().replace("-", "_")
-    if root == "std" || root == "core" || root == "alloc" || root == "self" || root == "super" || root == "crate" {
+    if root == "std" || root == "core" || root == "alloc" {
+        return
+    }
+    if root == "self" || root == "super" || root == "crate" {
+        let rest_v: view str = t[(sep + 2)..t.len()]
+        parse_use_tree_into(mut ctx, sema, "", rest_v.trim(), ctx.opts.namespace_name)
         return
     }
     if !ctx.dep_crates.contains(root) {
@@ -2453,7 +2590,10 @@ priv fn register_use_dep_imports(mut ctx: EmitCtx, sema: SemaResult, use_path: s
 }
 
 pub fn qualify_dep_ident(ctx: EmitCtx, raw: str) -> str {
-    if ctx.dep_imports.is_empty() || raw.is_empty() {
+    if raw.is_empty() {
+        return raw.clone()
+    }
+    if ctx.dep_imports.is_empty() && ctx.dep_mod_aliases.is_empty() && ctx.local_mod_aliases.is_empty() && ctx.non_generic_aliases.is_empty() && ctx.dep_crates.is_empty() {
         return raw.clone()
     }
     let out = std.bytes.Bytes.with_capacity(raw.len() + 16)
@@ -2469,8 +2609,25 @@ pub fn qualify_dep_ident(ctx: EmitCtx, raw: str) -> str {
             }
             let tok_v: view str = raw[i..j]
             let tok = tok_v.to_owned()
+            let next_dot = j < n && raw.byte(j) == '.'
             let next_single_colon = j < n && raw.byte(j) == ':' && !(j + 1 < n && raw.byte(j + 1) == ':')
             if !prev_dot && !next_single_colon {
+                if next_dot {
+                    if ctx.dep_mod_aliases.get_view(tok) is .Some(dcrate) {
+                        out.push_str(dcrate)
+                        i = j
+                        continue
+                    }
+                    if ctx.local_mod_aliases.contains(tok) && j + 1 < n && raw.byte(j + 1) >= 'A' && raw.byte(j + 1) <= 'Z' {
+                        i = j + 1
+                        continue
+                    }
+                }
+                if ctx.non_generic_aliases.get_view(tok) is .Some(ng_rhs) {
+                    out.push_str(ng_rhs)
+                    i = j
+                    continue
+                }
                 if ctx.dep_imports.get_view(tok) is .Some(qname) {
                     out.push_str(qname)
                     i = j
@@ -2484,7 +2641,15 @@ pub fn qualify_dep_ident(ctx: EmitCtx, raw: str) -> str {
             i += 1
         }
     }
-    out.to_str() catch { std.Malformed => raw.clone() }
+    let res = out.to_str() catch { std.Malformed => raw.clone() }
+    // Safety guard: collapse accidental `<dep>.<dep>.` double-qualification.
+    for dep in ctx.opts.dep_crates {
+        let dbl = "${dep}.${dep}."
+        if res.contains(dbl) {
+            res = res.replace(dbl, "${dep}.")
+        }
+    }
+    res
 }
 
 pub fn collapse_dep_crate_path(ctx: EmitCtx, dot_path: str) -> str {

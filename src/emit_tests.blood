@@ -2368,3 +2368,34 @@ test "e2e runtime blood test issue 28 matches guard" {
         assert res.stdout.contains("passed=1")
     }
 }
+
+test "emit and e2e runtime blood test wave 24 hoisted nested fn" {
+    let src = """
+    pub fn outer(n: u32) -> u32 {
+        fn helper(x: u32) -> u32 {
+            x + 1
+        }
+        helper(n) + helper(n + 1)
+    }
+
+    #[test]
+    fn verify_nested_fn() {
+        assert_eq!(outer(3), 9);
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions { namespace_name: "e2e", emit_tests: true })
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("priv fn helper(")
+    provide { std.sys.Host } {
+        let dir = "/tmp/r2b_e2e_wave24_nested_fn"
+        let src_dir = "${dir}/src"
+        std.sys.Fs.make_dir_all(src_dir)?
+        std.sys.write_text("${dir}/package.blood", "Package {\n    name: \"e2e\"\n    version: \"0.1.0\"\n}\n")?
+        std.sys.write_text("${src_dir}/lib.blood", out.code)?
+        let cmd = std.sys.command("blood")
+        cmd.args = ["test"]
+        cmd.cwd = dir
+        let res = std.sys.Process.run(cmd) catch { _ => { assert false; return } }
+        assert res.stdout.contains("passed=1")
+    }
+}

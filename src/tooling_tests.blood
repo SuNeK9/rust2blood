@@ -391,3 +391,32 @@ test "e2e workspace generic trait bound qualification blood check" {
         assert ws_rep.check_ok
     }
 }
+
+test "e2e wave 24 crate reexport submod alias enum variants and non generic type alias" {
+    provide { std.sys.Host } {
+        let base = "/tmp/r2b_wave24_ws_test"
+        let in_dir = "${base}/in"
+        let out_dir = "${base}/out"
+        let a_src = "${in_dir}/crate_a/src"
+        let b_src = "${in_dir}/crate_b/src"
+        std.sys.Fs.make_dir_all(a_src) catch { _ => {} }
+        std.sys.Fs.make_dir_all(b_src) catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[workspace]\nmembers = [\"crate_a\", \"crate_b\"]\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_a/Cargo.toml", "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\n") catch { _ => {} }
+        std.sys.write_text("${a_src}/lib.rs", "pub struct Item { pub v: u32 }\npub type ItemList = Vec<u32>;\npub enum Color { Red, Blue }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_b/Cargo.toml", "[package]\nname = \"crate_b\"\nversion = \"0.1.0\"\n[dependencies]\ncrate_a = { path = \"../crate_a\" }\n") catch { _ => {} }
+        std.sys.write_text("${b_src}/lib.rs", "mod sub;\npub use crate_a::Item;\n") catch { _ => {} }
+        std.sys.write_text("${b_src}/sub.rs", "use crate::Item;\nuse crate_a::submod;\nuse crate_a::ItemList;\nuse crate_a::Color::{Red, Blue};\npub fn use_item(x: Item) -> u32 { x.v }\npub fn use_submod(x: submod::Item) -> u32 { x.v }\npub fn use_alias(xs: ItemList) -> usize { xs.len() }\npub fn color_code(c: crate_a::Color) -> u32 { match c { Red => 1, Blue => 2 } }\n") catch { _ => {} }
+
+        let ws_rep = run_workspace(in_dir, out_dir, WorkspaceOptions {
+            namespace_name: "ws_root",
+            check: true,
+        }) catch { _ => { assert false; return } }
+        let code_sub = std.sys.Fs.read_text("${out_dir}/crate_b/src/sub.blood") catch { _ => "" }
+        assert code_sub.contains("x: crate_a.Item")
+        assert code_sub.contains("xs: Vec<u32>")
+        assert !code_sub.contains("crate_a.crate_a.")
+        assert code_sub.contains("crate_a.Color.Red => 1")
+        assert ws_rep.check_ok
+    }
+}
