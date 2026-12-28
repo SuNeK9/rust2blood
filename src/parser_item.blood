@@ -730,6 +730,7 @@ pub fn Parser.parse_block(mut p: Parser, is_unsafe: bool) -> u32 {
         }
         // Local `macro_rules! name { ... }` definition
         if k is .Ident && p.tok_text_view(p.peek()) == "macro_rules" && p.peek_kind_at(1) is .Bang {
+            let ms = p.peek().start
             let _ = p.bump()
             let _ = p.bump()
             if p.peek_kind() is .Ident || p.peek_kind() is .RawIdent {
@@ -747,6 +748,10 @@ pub fn Parser.parse_block(mut p: Parser, is_unsafe: bool) -> u32 {
                 }
                 _ => {}
             }
+            let mspan = p.span_from(ms)
+            let mid = p.ast.push_item(Item { kind: .Unsupported(mspan), span: mspan })
+            let sid = p.ast.push_stmt(Stmt { kind: .Item { item: mid }, span: mspan })
+            stmts.push(sid)
             continue
         }
         // Local item statement (skip inline `const { ... }` block expressions)

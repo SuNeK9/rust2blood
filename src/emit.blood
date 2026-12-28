@@ -725,6 +725,10 @@ priv fn EmitCtx.emit_type_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty
                 ctx.out.push_str(", std.sys.IoError>")
                 return
             }
+            if rp == "std::panic::Location" || rp == "core::panic::Location" || rp == "panic::Location" {
+                ctx.out.push_str("str")
+                return
+            }
             if rp == "fmt::Result" || rp == "std::fmt::Result" || rp == "core::fmt::Result" {
                 ctx.out.push_str("Result<(), str>")
                 return
@@ -3630,6 +3634,10 @@ priv fn emit_item(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, item_id: u32, mu
                 }
                 return
             }
+            if full_raw.contains("bitflags!") {
+                emit_bitflags_items(mut ctx, full_raw)
+                return
+            }
             if is_extern_block_text(full_raw) {
                 emit_extern_block_stubs(mut ctx, full_raw)
                 return
@@ -3813,6 +3821,10 @@ priv fn collect_ctx_items(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, item_id:
                 }
                 if (ut == "std::any::Any" || ut == "core::any::Any" || ((ut.contains("std::any::") || ut.contains("core::any::")) && ut.contains("Any") && !ut.contains("Any as "))) && !is_local_symbol(sema, "Any") && !ctx.non_generic_aliases.contains_str("Any") {
                     ctx.non_generic_aliases.insert("Any", "std.ffi.Ptr<u8>")
+                    ctx.dirty_non_generic_aliases = true
+                }
+                if (ut == "std::panic::Location" || ut == "core::panic::Location" || ut == "panic::Location" || ((ut.contains("std::panic::") || ut.contains("core::panic::")) && ut.contains("Location") && !ut.contains("Location as "))) && !is_local_symbol(sema, "Location") && !ctx.non_generic_aliases.contains_str("Location") {
+                    ctx.non_generic_aliases.insert("Location", "str")
                     ctx.dirty_non_generic_aliases = true
                 }
                 if !ctx.dep_crates.is_empty() || !ctx.enum_variants_map.is_empty() || !ctx.prelude_import_map.is_empty() || !ctx.prelude_variant_map.is_empty() {
@@ -5041,6 +5053,71 @@ priv fn expand_generic_type_aliases(ctx: EmitCtx, raw: str) -> str {
         }
     }
     cur
+}
+
+pub fn extract_bitflags_names(raw: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let toks = lex(raw)
+    let i: u64 = 0
+    while i + 3 < toks.len() {
+        if toks[i].kind is .KwStruct {
+            let nm = span_str(raw, tok_span(toks[i + 1]))
+            if !nm.is_empty() && toks[i + 2].kind is .Colon {
+                names.push(nm)
+            }
+        }
+        i += 1
+    }
+    names
+}
+
+priv fn emit_bitflags_items(mut ctx: EmitCtx, raw: str) {
+    let toks = lex(raw)
+    let i: u64 = 0
+    while i + 4 < toks.len() {
+        if toks[i].kind is .KwStruct && toks[i + 2].kind is .Colon {
+            let nm = escape_blood_ident(span_str(raw, tok_span(toks[i + 1])))
+            let bty_raw = span_str(raw, tok_span(toks[i + 3]))
+            let bty = match bty_raw {
+                "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" => bty_raw
+                "usize" | "u128" => "u64"
+                "isize" | "i128" => "i64"
+                _ => "u32"
+            }
+            if !nm.is_empty() && !ctx.emitted_types.contains(nm) {
+                let _ = ctx.emitted_types.insert(nm.clone())
+                ctx.push_line("@derive(Copy, Eq)")
+                ctx.push_line("pub struct ${nm} {")
+                ctx.push_line("    pub bits: ${bty}")
+                ctx.push_line("}")
+                ctx.out.push_byte('\n')
+                let k_empty = "${nm}.empty"
+                if !ctx.emitted_fns.contains(k_empty) {
+                    let _ = ctx.emitted_fns.insert(k_empty)
+                    ctx.push_line("pub fn ${nm}.empty() -> ${nm} { ${nm} { bits: 0 } }")
+                }
+                let k_bits = "${nm}.bits"
+                if !ctx.emitted_fns.contains(k_bits) {
+                    let _ = ctx.emitted_fns.insert(k_bits)
+                    ctx.push_line("pub fn ${nm}.bits(val: ${nm}) -> ${bty} { val.bits }")
+                }
+                let k_contains = "${nm}.contains"
+                if !ctx.emitted_fns.contains(k_contains) {
+                    let _ = ctx.emitted_fns.insert(k_contains)
+                    ctx.push_line("pub fn ${nm}.contains(val: ${nm}, other: ${nm}) -> bool { (val.bits & other.bits) == other.bits }")
+                }
+                let k_fbt = "${nm}.from_bits_truncate"
+                if !ctx.emitted_fns.contains(k_fbt) {
+                    let _ = ctx.emitted_fns.insert(k_fbt)
+                    ctx.push_line("pub fn ${nm}.from_bits_truncate(bits: ${bty}) -> ${nm} { ${nm} { bits } }")
+                }
+                ctx.out.push_byte('\n')
+            }
+            i += 4
+            continue
+        }
+        i += 1
+    }
 }
 
 pub fn transpile_parsed_with_ctx(mut ctx: EmitCtx, ast: Ast, sema: SemaResult) -> TranspileOutput {

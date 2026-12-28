@@ -735,6 +735,15 @@ priv fn ws_collect_index_item(
                         defs.insert(nm)
                     }
                 }
+            } else if raw.contains("bitflags!") {
+                let bf_names = extract_bitflags_names(raw)
+                for bi in 0..bf_names.len() {
+                    let nm = escape_blood_ident(bf_names[bi])
+                    if !defs.contains(nm) {
+                        def_list.push(nm.clone())
+                        defs.insert(nm)
+                    }
+                }
             } else if is_extern_block_text(raw) {
                 let ext_names = extract_extern_block_names(raw)
                 for ei in 0..ext_names.len() {
@@ -2038,6 +2047,60 @@ pub fn run_workspace(
             crate_defs.insert(mpkg.clone(), defs)
             crate_globs.insert(mpkg.clone(), globs)
             reexport_keys_by_crate.insert(mpkg.clone(), rx_keys)
+        }
+
+        // Add acyclic workspace dependency edges declared via `extern crate <dep> [as <alias>];` in crate roots.
+        for i in 0..parsed_by_idx.len() {
+            let mpkg = parsed_by_idx[i].mpkg.clone()
+            let added_deps: Vec<str> = []
+            let added_aliases: Vec<str> = []
+            for fi in 0..parsed_by_idx[i].files.len() {
+                let rel = parsed_by_idx[i].files[fi].rel
+                if rel != "lib.rs" && rel != "main.rs" {
+                    continue
+                }
+                let ast = parsed_by_idx[i].files[fi].ast
+                if !ast.src.contains("extern") || !ast.src.contains("crate") {
+                    continue
+                }
+                let toks = lex(ast.src)
+                for ti in 0..toks.len() {
+                    if toks[ti].kind is .KwExtern && ti + 2 < toks.len() && toks[ti + 1].kind is .KwCrate {
+                        let dname = span_str(ast.src, tok_span(toks[ti + 2])).replace("-", "_")
+                        if dname != mpkg && member_set.contains(dname) {
+                            if !ws_can_reach(dep_graph, dname, mpkg) && !ws_contains(added_deps, dname) {
+                                added_deps.push(dname.clone())
+                            }
+                            if ti + 4 < toks.len() && toks[ti + 3].kind is .KwAs {
+                                let alias = span_str(ast.src, tok_span(toks[ti + 4]))
+                                if !alias.is_empty() && alias != "_" {
+                                    added_aliases.push("__MOD_ALIAS__:${alias}=${dname}")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !added_deps.is_empty() {
+                let cur_deps: Vec<str> = []
+                if dep_graph.get_view(mpkg) is .Some(ds) {
+                    for di in 0..ds.len() { cur_deps.push(ds[di].clone()) }
+                }
+                for ai in 0..added_deps.len() {
+                    if !ws_contains(cur_deps, added_deps[ai]) {
+                        cur_deps.push(added_deps[ai].clone())
+                    }
+                }
+                dep_graph.insert(mpkg.clone(), cur_deps)
+            }
+            if !added_aliases.is_empty() {
+                let cur_pre: Vec<str> = []
+                if crate_prelude_imports.get_view(mpkg) is .Some(ps) {
+                    for pi in 0..ps.len() { cur_pre.push(ps[pi].clone()) }
+                }
+                for ai in 0..added_aliases.len() { cur_pre.push(added_aliases[ai].clone()) }
+                crate_prelude_imports.insert(mpkg, cur_pre)
+            }
         }
 
         // Resolve cross-crate `pub use dep::Enum::*;` globs now that all crates' enums are indexed.

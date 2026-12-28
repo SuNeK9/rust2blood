@@ -3351,3 +3351,51 @@ test "emit and e2e blood check wave 51 core macros stringify concat cfg format_a
         check_emitted_pkg("wave51_core_macros", src)?
     }
 }
+
+test "emit and e2e blood check wave 52 format dollar let else underscore method location local macro tracing and bitflags" {
+    let src = """
+    use std::panic::Location;
+
+    bitflags::bitflags! {
+        pub struct Perms: u32 {
+            const READ = 1;
+            const WRITE = 2;
+        }
+    }
+
+    pub fn objc_name(cls: &str) -> String {
+        format!("OBJC_CLASS_$$_{}", cls)
+    }
+
+    pub fn loc_caller() -> &'static Location<'static> {
+        Location::caller()
+    }
+
+    pub fn use_local_macro(x: i32) -> i32 {
+        macro_rules! inc {
+            ($$v:expr) => { $$v + 1 };
+        }
+        inc!(x)
+    }
+
+    pub fn with_span(x: i32) -> i32 {
+        let _sp = tracing::info_span!("work");
+        x
+    }
+
+    pub fn use_perms(p: Perms) -> u32 {
+        p.bits()
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("\"OBJC_CLASS_$$$$_$${cls}\"")
+    assert out.code.contains("pub fn loc_caller() -> str")
+    assert out.code.contains("x + 1")
+    assert out.code.contains("pub struct Perms")
+    assert out.code.contains("pub fn Perms.bits(")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave52_fmt_loc_local_mac_bitflags", src)?
+    }
+}

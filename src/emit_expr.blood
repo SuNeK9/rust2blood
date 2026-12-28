@@ -107,7 +107,12 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
         .Let { pat, ty, init, else_br } => {
             ctx.write_indent()
             ctx.out.push_str("let ")
+            let pbuf = std.bytes.Bytes.with_capacity(32)
+            let saved_p = std.mem.replace(mut ctx.out, pbuf)
             emit_pat(mut ctx, ast, sema, pat)
+            let rendered_pat = ctx.out.to_str() catch { std.Malformed => "_" }
+            ctx.out = saved_p
+            ctx.out.push_str(rendered_pat)
             if ty != NO_ID && !type_has_infer(ast, ty) {
                 ctx.out.push_str(": ")
                 ctx.emit_type(ast, sema, ty)
@@ -131,7 +136,15 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
                 ctx.out.push_str(default_expr_for_blood_type(dty))
                 record_pat_local(mut ctx, ast, sema, pat, ty, init)
             }
-            if else_br != NO_ID && !is_unwrapped_cow_pat(ast, pat) {
+            let pt = rendered_pat.trim()
+            let is_irrefutable_ident = !pt.is_empty()
+            for pi in 0..pt.len() {
+                if !is_ident_byte(pt.byte(pi)) {
+                    is_irrefutable_ident = false
+                    break
+                }
+            }
+            if else_br != NO_ID && !is_unwrapped_cow_pat(ast, pat) && !is_irrefutable_ident {
                 ctx.out.push_str(" else {\n")
                 ctx.indent += 1
                 emit_block_contents(mut ctx, ast, sema, else_br)
@@ -199,6 +212,12 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
                         if !rendered.is_empty() {
                             ctx.hoisted_fns.push(rendered)
                         }
+                        return
+                    }
+                } else if ik is .Unsupported(_) {
+                    if parse_macro_rules_def(ast.src, ast.items[item.to_u64()].span, ctx.opts.namespace_name, false) is .Some(mdef) {
+                        ctx.macro_defs.insert(mdef.name.clone(), mdef)
+                        ctx.dirty_macro_defs = true
                         return
                     }
                 }
@@ -1625,7 +1644,29 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
     } else {
         ""
     }
+    if raw_callee.starts_with("<_>::") && raw_callee.len() > 5 && args.len >= 1 && args.start.to_u64() < ast.id_pool.len() {
+        let m_v: view str = raw_callee[5..raw_callee.len()]
+        let mname = escape_reserved_method(m_v.trim())
+        ctx.out.push_byte('(')
+        emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
+        ctx.out.push_str(").")
+        ctx.out.push_str(mname)
+        ctx.out.push_byte('(')
+        for i in 1..args.len {
+            if i > 1 { ctx.out.push_str(", ") }
+            let idx = (args.start + i).to_u64()
+            if idx < ast.id_pool.len() {
+                emit_expr(mut ctx, ast, sema, ast.id_pool[idx])
+            }
+        }
+        ctx.out.push_byte(')')
+        return
+    }
     match raw_callee {
+        "Location::caller" | "panic::Location::caller" | "std::panic::Location::caller" | "core::panic::Location::caller" => {
+            ctx.out.push_str("\"\"")
+            return
+        }
         "Some" | "Option::Some" => {
             ctx.out.push_str(".Some(")
             emit_arg_list(mut ctx, ast, sema, args, "")
