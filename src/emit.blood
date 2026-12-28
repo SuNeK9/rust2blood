@@ -7,6 +7,8 @@ pub struct TranspileOptions {
     pub strict: bool = false
     pub dep_crates: Vec<str> = []
     pub reexports: Vec<str> = []
+    pub dep_exports: Vec<str> = []
+    pub dep_type_aliases: Vec<str> = []
 }
 
 priv struct GenericTypeAlias {
@@ -58,6 +60,7 @@ pub struct EmitCtx {
     pub dep_crates: Set<str>
     pub dep_imports: Map<str, str>
     pub reexport_map: Map<str, str>
+    pub dep_export_lists: Map<str, Vec<str>>
     pub generic_aliases: Map<str, GenericTypeAlias>
     pub static_assert_counter: u64
     pub self_ident: str
@@ -85,6 +88,69 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         }
         rx_vec.push(entry.clone())
     }
+    let exp_lists = Map.new<str, Vec<str>>()
+    let exp_vec: Vec<str> = []
+    for i in 0..opts.dep_exports.len() {
+        let entry = opts.dep_exports[i]
+        let dot = entry.find(".") catch { NotFound => entry.len() }
+        if dot > 0 && dot + 1 < entry.len() {
+            let c_v: view str = entry[0..dot]
+            let s_v: view str = entry[(dot + 1)..entry.len()]
+            let ck = c_v.to_owned()
+            let list: Vec<str> = []
+            if exp_lists.get_view(ck) is .Some(prev) {
+                for pi in 0..prev.len() {
+                    list.push(prev[pi].clone())
+                }
+            }
+            list.push(s_v.to_owned())
+            exp_lists.insert(ck, list)
+        }
+        exp_vec.push(entry.clone())
+    }
+    let g_aliases = Map.new<str, GenericTypeAlias>()
+    let ta_vec: Vec<str> = []
+    for i in 0..opts.dep_type_aliases.len() {
+        let entry = opts.dep_type_aliases[i]
+        let p1 = entry.find("|") catch { NotFound => entry.len() }
+        if p1 > 0 && p1 + 1 < entry.len() {
+            let rest_v: view str = entry[(p1 + 1)..entry.len()]
+            let p2 = rest_v.find("|") catch { NotFound => rest_v.len() }
+            if p2 < rest_v.len() {
+                let name_v: view str = entry[0..p1]
+                let params_v: view str = rest_v[0..p2]
+                let rhs_v: view str = rest_v[(p2 + 1)..rest_v.len()]
+                let plist = params_v.to_owned().split(",")
+                let clean_p: Vec<str> = []
+                for pi in 0..plist.len() {
+                    let pt = plist[pi].trim()
+                    if !pt.is_empty() {
+                        clean_p.push(pt)
+                    }
+                }
+                if !clean_p.is_empty() {
+                    let rhs_s = rhs_v.to_owned()
+                    let full_nm = name_v.to_owned()
+                    g_aliases.insert(full_nm.clone(), GenericTypeAlias {
+                        params: clean_p.clone()
+                        rhs: rhs_s.clone()
+                    })
+                    let dpos = full_nm.find(".") catch { NotFound => full_nm.len() }
+                    if dpos < full_nm.len() {
+                        let short_v: view str = full_nm[(dpos + 1)..full_nm.len()]
+                        let short_nm = short_v.to_owned()
+                        if !g_aliases.contains_str(short_nm) {
+                            g_aliases.insert(short_nm, GenericTypeAlias {
+                                params: move clean_p
+                                rhs: rhs_s
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        ta_vec.push(entry.clone())
+    }
     EmitCtx {
         out: std.bytes.Bytes.with_capacity(4096)
         indent: 0
@@ -108,7 +174,8 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         dep_crates: dep_set
         dep_imports: Map.new<str, str>()
         reexport_map: rx_map
-        generic_aliases: Map.new<str, GenericTypeAlias>()
+        dep_export_lists: exp_lists
+        generic_aliases: g_aliases
         static_assert_counter: 0
         self_ident: "val"
         return_as_break: false
@@ -119,6 +186,8 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
             strict: opts.strict
             dep_crates: dep_vec
             reexports: rx_vec
+            dep_exports: exp_vec
+            dep_type_aliases: ta_vec
         }
     }
 }
@@ -2061,7 +2130,24 @@ priv fn is_local_symbol(sema: SemaResult, name: str) -> bool {
 
 priv fn parse_use_tree_into(mut ctx: EmitCtx, sema: SemaResult, prefix: str, tree: str, root_crate: str) {
     let t = tree.trim()
-    if t.is_empty() || t == "*" {
+    if t.is_empty() {
+        return
+    }
+    if t == "*" || t.ends_with("::*") {
+        if ctx.dep_export_lists.get_view(root_crate) is .Some(syms) {
+            for si in 0..syms.len() {
+                let sym = syms[si]
+                if !is_local_symbol(sema, sym) && !ctx.dep_imports.contains_str(sym) {
+                    let key = "${root_crate}.${sym}"
+                    let resolved = if ctx.reexport_map.get_view(key) is .Some(target) {
+                        target.to_owned()
+                    } else {
+                        key
+                    }
+                    ctx.dep_imports.insert(sym.clone(), resolved)
+                }
+            }
+        }
         return
     }
     let lb = t.find("{") catch { NotFound => t.len() }

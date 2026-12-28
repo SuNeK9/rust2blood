@@ -2151,3 +2151,28 @@ test "emit and e2e blood check wave 20 type aliases and newtype_index" {
         check_emitted_pkg("wave20_type_alias_newtype", src)?
     }
 }
+
+test "emit and e2e blood check wave 21 std collection and nonzero wrappers" {
+    let src = """
+    pub fn wrap_types(
+        a: ThinVec<u32>,
+        b: FxHashMap<String, u64>,
+        c: Cow<'_, str>,
+        d: NonZeroU32,
+        e: SmallVec<[u32; 4]>,
+    ) -> u32 {
+        let _ = (a.len(), b.len(), c.len(), e.len());
+        d
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("a: Vec<u32>")
+    assert out.code.contains("b: Map<str, u64>")
+    assert out.code.contains("c: str")
+    assert out.code.contains("d: u32")
+    assert out.code.contains("e: Vec<u32>")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave21_std_wrappers", src)?
+    }
+}

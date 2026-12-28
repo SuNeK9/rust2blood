@@ -661,7 +661,7 @@ priv fn ws_collect_index_item(
                                     globs.push(root)
                                 }
                             } else {
-                                ws_collect_pub_use_syms(rest, crate_name, root, mut reexports)
+                                ws_collect_pub_use_syms(rest, crate_name, root, mut reexports, mut globs)
                             }
                         }
                     }
@@ -685,7 +685,7 @@ priv fn ws_collect_index_item(
     }
 }
 
-priv fn ws_collect_pub_use_syms(tree: str, owner_crate: str, target_crate: str, mut reexports: Map<str, str>) {
+priv fn ws_collect_pub_use_syms(tree: str, owner_crate: str, target_crate: str, mut reexports: Map<str, str>, mut globs: Vec<str>) {
     let t = tree.trim()
     if t.is_empty() || t == "*" {
         return
@@ -713,13 +713,13 @@ priv fn ws_collect_pub_use_syms(tree: str, owner_crate: str, target_crate: str, 
                 else if b == '}' && sub_depth > 0 { sub_depth -= 1 }
                 else if b == ',' && sub_depth == 0 {
                     let part_v: view str = inner[start..i]
-                    ws_collect_pub_use_syms(part_v.trim(), owner_crate, target_crate, mut reexports)
+                    ws_collect_pub_use_syms(part_v.trim(), owner_crate, target_crate, mut reexports, mut globs)
                     start = i + 1
                 }
             }
             if start < inner.len() {
                 let tail_v: view str = inner[start..inner.len()]
-                ws_collect_pub_use_syms(tail_v.trim(), owner_crate, target_crate, mut reexports)
+                ws_collect_pub_use_syms(tail_v.trim(), owner_crate, target_crate, mut reexports, mut globs)
             }
         }
         return
@@ -741,10 +741,53 @@ priv fn ws_collect_pub_use_syms(tree: str, owner_crate: str, target_crate: str, 
         return
     }
     let orig_name = strip_self_prefix(orig_part)
+    // Submodule re-export such as `pub use rustc_span::def_id;` forwards symbols from `target_crate`.
+    if !orig_name.is_empty() && orig_name.byte(0) >= 'a' && orig_name.byte(0) <= 'z' && alias_part.is_empty() {
+        if !ws_contains(globs, target_crate) {
+            globs.push(target_crate.clone())
+        }
+    }
     let local_name = if !alias_part.is_empty() && alias_part != "_" { alias_part.clone() } else { orig_name.clone() }
     if !orig_name.is_empty() && !local_name.is_empty() {
         reexports.insert("${owner_crate}.${escape_blood_ident(local_name)}", "${target_crate}.${escape_blood_ident(orig_name)}")
     }
+}
+
+priv fn ws_is_upper_ident(s: str) -> bool {
+    !s.is_empty() && s.byte(0) >= 'A' && s.byte(0) <= 'Z'
+}
+
+priv fn ws_qualify_alias_rhs(rhs: str, crate_name: str, defs: Set<str>, params: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(rhs.len() + 16)
+    let n = rhs.len()
+    let i: u64 = 0
+    while i < n {
+        let b = rhs.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' {
+            let prev_dot = i > 0 && rhs.byte(i - 1) == '.'
+            let j = i + 1
+            while j < n {
+                let c = rhs.byte(j)
+                if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
+                    j += 1
+                } else {
+                    break
+                }
+            }
+            let tok_v: view str = rhs[i..j]
+            let tok = tok_v.to_owned()
+            if !prev_dot && !ws_contains(params, tok) && defs.contains(tok) {
+                out.push_str(crate_name)
+                out.push_byte('.')
+            }
+            out.push_str(tok)
+            i = j
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    ws_bytes_str(move out)
 }
 
 priv fn ws_can_reach(graph: Map<str, Vec<str>>, src: str, dst: str) -> bool {
@@ -818,6 +861,8 @@ priv fn run_single_crate_into(
     pkg_name: str,
     dep_crates: Vec<str>,
     reexports: Vec<str>,
+    dep_exports: Vec<str>,
+    dep_type_aliases: Vec<str>,
     opts: WorkspaceOptions,
     mut reports: Vec<WorkspaceFileReport>,
     file_prefix: str,
@@ -857,6 +902,8 @@ priv fn run_single_crate_into(
             strict: opts.strict,
             dep_crates: dep_crates.clone(),
             reexports: reexports.clone(),
+            dep_exports: dep_exports.clone(),
+            dep_type_aliases: dep_type_aliases.clone(),
         }
         let result = transpile_source(move src, t_opts)
         let deduped = dedup_workspace_code(result.code, unit, mut seen_fns, mut seen_types, mut seen_consts)
@@ -917,6 +964,7 @@ pub fn run_workspace(
         let crate_def_lists = Map.new<str, Vec<str>>()
         let crate_reexports = Map.new<str, str>()
         let crate_globs = Map.new<str, Vec<str>>()
+        let crate_aliases = Map.new<str, Vec<str>>()
         let dep_graph = Map.new<str, Vec<str>>()
         let reexport_keys_by_crate = Map.new<str, Vec<str>>()
         for i in 0..members.len() {
@@ -937,6 +985,7 @@ pub fn run_workspace(
             let def_list: Vec<str> = []
             let globs: Vec<str> = []
             let rx_keys: Vec<str> = []
+            let raw_aliases: Vec<(str, Vec<str>, str)> = []
             let (_, mrels) = ws_discover_rs_files(mabs)?
             for fi in 0..mrels.len() {
                 let rel = mrels[fi]
@@ -945,15 +994,62 @@ pub fn run_workspace(
                 }
                 let fsrc = std.sys.Fs.read_text(std.path.join(std.path.join(mabs, "src"), rel))?
                 let ast = parse_rust(move fsrc)
+                let sema = analyze_ast(ast)
                 let file_rx = Map.new<str, str>()
                 for ii in 0..ast.root_items.len() {
-                    ws_collect_index_item(ast, ast.root_items[ii], member_set, mpkg, mut defs, mut def_list, mut file_rx, mut globs)
+                    let iid = ast.root_items[ii]
+                    ws_collect_index_item(ast, iid, member_set, mpkg, mut defs, mut def_list, mut file_rx, mut globs)
+                    if iid.to_u64() < ast.items.len() {
+                        if ast.items[iid.to_u64()].kind is .TypeAlias(ta_id) {
+                            if ta_id.to_u64() < ast.type_aliases.len() {
+                                let ta = ast.type_aliases[ta_id.to_u64()]
+                                if ta.ty != NO_ID {
+                                    let tparams: Vec<str> = []
+                                    for gi in 0..ta.generics.len {
+                                        let gidx = (ta.generics.start + gi).to_u64()
+                                        if gidx < ast.id_pool.len() {
+                                            let gid = ast.id_pool[gidx]
+                                            if gid.to_u64() < ast.generic_params.len() {
+                                                let gp = ast.generic_params[gid.to_u64()]
+                                                if !gp.is_const {
+                                                    let gn = span_str(ast.src, gp.name)
+                                                    if !gn.is_empty() && !gn.starts_with("'") {
+                                                        tparams.push(escape_blood_ident(gn))
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if !tparams.is_empty() {
+                                        let anm = escape_blood_ident(span_str(ast.src, ta.name))
+                                        let rhs = strip_lifetimes_in_bound(map_rust_type(ast, sema, ta.ty))
+                                        if !rhs.is_empty() && !rhs.contains("Self") {
+                                            raw_aliases.push((anm, tparams, rhs))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 for (k, v) in file_rx.entries() {
                     crate_reexports.insert(k.clone(), v.clone())
                     rx_keys.push(k.clone())
                 }
             }
+            let encoded_aliases: Vec<str> = []
+            for ai in 0..raw_aliases.len() {
+                let (anm, aparams, arhs) = raw_aliases[ai]
+                let qrhs = ws_qualify_alias_rhs(arhs, mpkg, defs, aparams)
+                let pbuf = std.bytes.Bytes.with_capacity(16)
+                for pi in 0..aparams.len() {
+                    if pi > 0 { pbuf.push_byte(',') }
+                    pbuf.push_str(aparams[pi])
+                }
+                let pstr = ws_bytes_str(move pbuf)
+                encoded_aliases.push("${mpkg}.${anm}|${pstr}|${qrhs}")
+            }
+            crate_aliases.insert(mpkg.clone(), encoded_aliases)
             crate_def_lists.insert(mpkg.clone(), def_list)
             crate_defs.insert(mpkg.clone(), defs)
             crate_globs.insert(mpkg.clone(), globs)
@@ -974,20 +1070,45 @@ pub fn run_workspace(
                     sibling_deps.push(base_deps[j].clone())
                 }
             }
-            // Build flattened re-export forwarding list for all sibling deps of `mpkg`.
+            // Build flattened re-export forwarding list, uppercase export list, and generic alias list.
             let rx_list: Vec<str> = []
+            let exp_list: Vec<str> = []
+            let ta_list: Vec<str> = []
+            let exp_seen = Set.new<str>()
             let base_count = sibling_deps.len()
             for j in 0..base_count {
                 let d = sibling_deps[j].clone()
+                if crate_def_lists.get_view(d) is .Some(dlist) {
+                    for di in 0..dlist.len() {
+                        let sym = dlist[di]
+                        if ws_is_upper_ident(sym) {
+                            let ek = "${d}.${sym}"
+                            if !exp_seen.contains(ek) {
+                                let _ = exp_seen.insert(ek.clone())
+                                exp_list.push(ek)
+                            }
+                        }
+                    }
+                }
+                if crate_aliases.get_view(d) is .Some(alist) {
+                    for ai in 0..alist.len() {
+                        ta_list.push(alist[ai].clone())
+                    }
+                }
                 if reexport_keys_by_crate.get_view(d) is .Some(keys) {
                     for ki in 0..keys.len() {
                         let k = keys[ki]
                         let dot = k.find(".") catch { NotFound => k.len() }
                         if dot > 0 && dot + 1 < k.len() {
                             let sym_v: view str = k[(dot + 1)..k.len()]
-                            if ws_resolve_reexport(d, sym_v.to_owned(), crate_defs, crate_reexports, crate_globs, 0) is .Some(target) {
+                            let sym = sym_v.to_owned()
+                            if ws_resolve_reexport(d, sym.clone(), crate_defs, crate_reexports, crate_globs, 0) is .Some(target) {
                                 if target != k {
                                     rx_list.push("${k}=${target}")
+                                    if ws_is_upper_ident(sym) && !exp_seen.contains(k) {
+                                        let _ = exp_seen.insert(k.clone())
+                                        exp_list.push(k.clone())
+                                    }
                                     let tdot = target.find(".") catch { NotFound => target.len() }
                                     if tdot > 0 {
                                         let tc_v: view str = target[0..tdot]
@@ -1011,6 +1132,10 @@ pub fn run_workspace(
                                     let k = "${d}.${gsym}"
                                     if target != k {
                                         rx_list.push("${k}=${target}")
+                                        if ws_is_upper_ident(gsym) && !exp_seen.contains(k) {
+                                            let _ = exp_seen.insert(k.clone())
+                                            exp_list.push(k)
+                                        }
                                         let tdot = target.find(".") catch { NotFound => target.len() }
                                         if tdot > 0 {
                                             let tc_v: view str = target[0..tdot]
@@ -1027,7 +1152,7 @@ pub fn run_workspace(
                 }
             }
             let mout = std.path.join(out_dir, mpkg)
-            let (mf, mt, mb) = run_single_crate_into(mabs, mout, mpkg.clone(), sibling_deps, rx_list, opts, mut reports, mpkg)?
+            let (mf, mt, mb) = run_single_crate_into(mabs, mout, mpkg.clone(), sibling_deps, rx_list, exp_list, ta_list, opts, mut reports, mpkg)?
             total_files += mf
             total_translated += mt
             total_blocked += mb
@@ -1054,8 +1179,10 @@ pub fn run_workspace(
 
     let empty_deps: Vec<str> = []
     let empty_rx: Vec<str> = []
+    let empty_exp: Vec<str> = []
+    let empty_ta: Vec<str> = []
     let reports: Vec<WorkspaceFileReport> = []
-    let (total_files, total_translated, total_blocked) = run_single_crate_into(input_path, out_dir, opts.namespace_name.clone(), empty_deps, empty_rx, opts, mut reports, "")?
+    let (total_files, total_translated, total_blocked) = run_single_crate_into(input_path, out_dir, opts.namespace_name.clone(), empty_deps, empty_rx, empty_exp, empty_ta, opts, mut reports, "")?
 
     let check_ok: bool = true
     let check_output: str = ""
