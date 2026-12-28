@@ -2,6 +2,26 @@
 
 All notable changes to `rust2blood` are documented in this file.
 
+## [v0.1.7] - 2026-12-28
+
+### Added & Hardened
+- **Rust Declarative Macros 2.0 (`pub macro`, RFC 1584) & cross-crate macro expansion (Waves 51–52):**
+  - Multi-arm `pub macro name { ... }` and single-arm shorthand `pub macro name(...) { ... }`, qualified cross-crate macro calls (`dep::mac!`), transitive `macro_defs` propagation, statement/block macro bodies, and function-local `macro_rules!` inside blocks.
+- **Standard Rust `core`/`std` macros, expressions & wrapper constructors (Waves 51–54):**
+  - `stringify!`, `concat!`, `format_args!`, compile-time `cfg!` evaluator (`not`/`all`/`any`), `assert_matches!` / `debug_assert_matches!`, `option_env!`, `u128`/`i128` `MAX`/`MIN`, `do yeet [expr]` (RFC 3058), `std::panic::Location::caller()`, and `tracing::*_span!`.
+  - Expression-position std wrapper lowering (guarded against local shadows in `local_def_set`): `Arc`/`Rc`/`Box`/`Cell`/`RefCell`/`Mutex`/`RwLock`/`Pin`/`ManuallyDrop`/`MaybeUninit` (`::clone`, `::new`, `::new_unchecked`, `::from`, `::into_inner`, `::take`, `::unwrap_or_clone`, `::make_mut`, `::get_mut`, `::ptr_eq`, `::strong_count`, `::weak_count`), `NonNull` (`::new` → `Option.Some`, `::new_unchecked`/`::from`, `::dangling` → `0u64`), and `OnceLock`/`OnceCell` (`::new` → `.None`).
+- **Item macros & workspace dependency discovery (Waves 52–53):**
+  - `bitflags!` struct/method lowering, `newtype_index!` `const NAME = VALUE;` constants (indexed in workspace Pass 1, skipping string-literal format consts), `extern crate <dep> [as <alias>];` acyclic workspace dependency discovery, and aliased `pub use AliasEnum::*;` glob expansion through type-alias chains.
+- **Hygiene & lowering fixes (Waves 52–53):**
+  - Full `$` → `$$` escaping in all plain/raw string literals and `format!` segments, irrefutable `let ... else` guard, and `<_>::method` universal call lowering in direct calls and iterator chains (`_.to_string` → `std.text.show(...)`).
+- **Verified 79-crate `rust-lang/rust/compiler/` benchmark (`2,285` `.rs` files, `43 MB`, 12-core Linux host, zero `rustc`-specific code):**
+  - **Translated functions/items (`--no-tests`):** **`27,225` translated, only `495` blocked (`98.21%` of all `rustc` functions translated — `blocked` slashed `2,035 → 495`, `−75.7%`!)**.
+  - **Real-disk transpile time (auto `-j 12`):** **`1.23 s`** across all 79 crates (`1,651` non-test `.blood` files, `43 MB` Rust).
+  - **Unified `blood check --all-errors`:** **`7.8 s`** across all 79 crates.
+  - **`79 / 79` crates (`100.0%`):** `0` `syntax_error`, `0` `duplicate_definition`, `0` `unsupported_type`, `0` `unsupported_pattern`, `0` `region_escape_loop_control`, and `0` `priv`-qualified cross-file errors.
+  - **`unbound_name`:** `24,963` → **`7,990` (`−68.0%`)** even with **`+1,543` newly translated function bodies**; `not_built_yet`: `41`; `type_argument`: `78`; total diagnostics: **`8,109`**.
+  - **Test suite:** **`171 / 171`** passing (`blood check --all-errors`: `ok: check`).
+
 ## [v0.1.6] - 2026-12-28
 
 ### Added & Hardened
