@@ -201,7 +201,8 @@ priv fn map_rust_type_depth(ast: Ast, sema: SemaResult, ty_id: u32, depth: u32) 
                     }
                     return "()"
                 }
-                "RefCell" => {
+                "RefCell" | "Mutex" | "RwLock" | "OnceLock" | "OnceCell"
+                | "ManuallyDrop" | "MaybeUninit" | "Pin" | "NonNull" => {
                     if args.len >= 1 {
                         return map_rust_type_depth(ast, sema, pool_id(ast, args, 0), depth + 1)
                     }

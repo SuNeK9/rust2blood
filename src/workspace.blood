@@ -870,6 +870,81 @@ priv fn ws_resolve_reexport(
     .None
 }
 
+priv fn ws_is_prelude_file(rel: str) -> bool {
+    rel == "lib.rs" || rel == "mod.rs" || rel.ends_with("/mod.rs")
+        || rel == "prelude.rs" || rel.ends_with("/prelude.rs")
+}
+
+priv fn ws_extract_type_alias_params(ast: Ast, sema: SemaResult, ta: TypeAliasDecl) -> (Vec<str>, Vec<str>) {
+    let params: Vec<str> = []
+    let param_names: Vec<str> = []
+    let raw_head = span_str(ast.src, Span { start: ta.name.end, end: ta.span.end })
+    let lt = raw_head.find("<") catch { NotFound => raw_head.len() }
+    let eq_after = raw_head.find("=") catch { NotFound => raw_head.len() }
+    if lt < eq_after {
+        let depth: u64 = 0
+        let gt = raw_head.len()
+        for k in lt..raw_head.len() {
+            let c = raw_head.byte(k)
+            if c == '<' { depth += 1 }
+            else if c == '>' {
+                if depth > 0 { depth -= 1 }
+                if depth == 0 { gt = k; break }
+            }
+        }
+        if gt > lt && gt < raw_head.len() {
+            let inner_v: view str = raw_head[(lt + 1)..gt]
+            let parts = split_top_level_commas(inner_v.to_owned())
+            for pi in 0..parts.len() {
+                let p = parts[pi].trim()
+                if p.is_empty() || p.starts_with("'") || p.starts_with("const ") {
+                    continue
+                }
+                let eqp = p.find("=") catch { NotFound => p.len() }
+                let lhs_p = if eqp < p.len() {
+                    let lv: view str = p[0..eqp]
+                    lv.trim()
+                } else {
+                    p
+                }
+                let colon = lhs_p.find(":") catch { NotFound => lhs_p.len() }
+                let pname_v: view str = lhs_p[0..colon]
+                let pname = escape_blood_ident(pname_v.trim())
+                if pname.is_empty() {
+                    continue
+                }
+                param_names.push(pname.clone())
+                if eqp < p.len() {
+                    let dv: view str = p[(eqp + 1)..p.len()]
+                    let dclean = strip_lifetimes_in_bound(dv.trim())
+                    params.push("${pname}=${dclean}")
+                } else {
+                    params.push(pname)
+                }
+            }
+            return (params, param_names)
+        }
+    }
+    for gi in 0..ta.generics.len {
+        let gidx = (ta.generics.start + gi).to_u64()
+        if gidx < ast.id_pool.len() {
+            let gid = ast.id_pool[gidx]
+            if gid.to_u64() < ast.generic_params.len() {
+                let gp = ast.generic_params[gid.to_u64()]
+                if !gp.is_const {
+                    let gn = span_str(ast.src, gp.name)
+                    if !gn.is_empty() && !gn.starts_with("'") {
+                        let eg = escape_blood_ident(gn)
+                        params.push(eg.clone())
+                        param_names.push(eg)
+                    }
+                }
+            }
+        }
+    }
+    (params, param_names)
+}
+
 priv fn run_single_crate_into(
     input_path: str,
     out_dir: str,
@@ -879,6 +954,8 @@ priv fn run_single_crate_into(
     dep_exports: Vec<str>,
     dep_type_aliases: Vec<str>,
     known_enum_variants: Vec<str>,
+    prelude_imports: Vec<str>,
+    prelude_variants: Vec<str>,
     opts: WorkspaceOptions,
     mut reports: Vec<WorkspaceFileReport>,
     file_prefix: str,
@@ -921,6 +998,8 @@ priv fn run_single_crate_into(
             dep_exports: dep_exports.clone(),
             dep_type_aliases: dep_type_aliases.clone(),
             known_enum_variants: known_enum_variants.clone(),
+            prelude_imports: prelude_imports.clone(),
+            prelude_variants: prelude_variants.clone(),
         }
         let result = transpile_source(move src, t_opts)
         let deduped = dedup_workspace_code(result.code, unit, mut seen_fns, mut seen_types, mut seen_consts)
@@ -983,6 +1062,8 @@ pub fn run_workspace(
         let crate_reexports = Map.new<str, str>()
         let crate_globs = Map.new<str, Vec<str>>()
         let crate_aliases = Map.new<str, Vec<str>>()
+        let crate_prelude_imports = Map.new<str, Vec<str>>()
+        let crate_prelude_variants = Map.new<str, Vec<str>>()
         let dep_graph = Map.new<str, Vec<str>>()
         let reexport_keys_by_crate = Map.new<str, Vec<str>>()
         for i in 0..members.len() {
@@ -1002,15 +1083,18 @@ pub fn run_workspace(
             let defs = Set.new<str>()
             let def_list: Vec<str> = []
             let enum_var_list: Vec<str> = []
+            let pre_imp_list: Vec<str> = []
+            let pre_var_list: Vec<str> = []
             let globs: Vec<str> = []
             let rx_keys: Vec<str> = []
-            let raw_aliases: Vec<(str, Vec<str>, str)> = []
+            let raw_aliases: Vec<(str, Vec<str>, Vec<str>, str)> = []
             let (_, mrels) = ws_discover_rs_files(mabs)?
             for fi in 0..mrels.len() {
                 let rel = mrels[fi]
                 if !opts.emit_tests && is_test_rs_file(rel) {
                     continue
                 }
+                let is_prelude = ws_is_prelude_file(rel)
                 let fsrc = std.sys.Fs.read_text(std.path.join(std.path.join(mabs, "src"), rel))?
                 let ast = parse_rust(move fsrc)
                 let sema = analyze_ast(ast)
@@ -1020,30 +1104,44 @@ pub fn run_workspace(
                     let iid = ast.root_items[ii]
                     ws_collect_index_item(ast, iid, member_set, mpkg, mut defs, mut def_list, mut file_ev, mut file_rx, mut globs)
                     if iid.to_u64() < ast.items.len() {
-                        if ast.items[iid.to_u64()].kind is .TypeAlias(ta_id) {
-                            if ta_id.to_u64() < ast.type_aliases.len() {
-                                let ta = ast.type_aliases[ta_id.to_u64()]
-                                if ta.ty != NO_ID {
-                                    let tparams: Vec<str> = []
-                                    for gi in 0..ta.generics.len {
-                                        let gidx = (ta.generics.start + gi).to_u64()
-                                        if gidx < ast.id_pool.len() {
-                                            let gid = ast.id_pool[gidx]
-                                            if gid.to_u64() < ast.generic_params.len() {
-                                                let gp = ast.generic_params[gid.to_u64()]
-                                                if !gp.is_const {
-                                                    let gn = span_str(ast.src, gp.name)
-                                                    if !gn.is_empty() && !gn.starts_with("'") {
-                                                        tparams.push(escape_blood_ident(gn))
-                                                    }
+                        let ik = ast.items[iid.to_u64()].kind
+                        if is_prelude && ik is .Use(uid) {
+                            if uid.to_u64() < ast.uses.len() {
+                                let up = span_str(ast.src, ast.uses[uid.to_u64()].path).trim()
+                                if up.starts_with("::") {
+                                    let v: view str = up[2..up.len()]
+                                    up = v.trim()
+                                }
+                                let sep = up.find("::") catch { NotFound => up.len() }
+                                if sep < up.len() {
+                                    let root_v: view str = up[0..sep]
+                                    let root = root_v.trim().replace("-", "_")
+                                    if root != mpkg && member_set.contains(root) {
+                                        let rest_v: view str = up[(sep + 2)..up.len()]
+                                        let tmp_rx = Map.new<str, str>()
+                                        let tmp_gl: Vec<str> = []
+                                        ws_collect_pub_use_syms(rest_v.trim(), mpkg, root, mut tmp_rx, mut tmp_gl)
+                                        for (rk, rv) in tmp_rx.entries() {
+                                            let dot = rk.find(".") catch { NotFound => rk.len() }
+                                            if dot < rk.len() {
+                                                let lv: view str = rk[(dot + 1)..rk.len()]
+                                                if ws_is_upper_ident(lv.to_owned()) {
+                                                    pre_imp_list.push("${lv}=${rv}")
                                                 }
                                             }
                                         }
                                     }
+                                }
+                            }
+                        } else if ik is .TypeAlias(ta_id) {
+                            if ta_id.to_u64() < ast.type_aliases.len() {
+                                let ta = ast.type_aliases[ta_id.to_u64()]
+                                if ta.ty != NO_ID {
+                                    let (tparams, tnames) = ws_extract_type_alias_params(ast, sema, ta)
                                     let anm = escape_blood_ident(span_str(ast.src, ta.name))
                                     let rhs = strip_lifetimes_in_bound(map_rust_type(ast, sema, ta.ty))
                                     if !rhs.is_empty() && !rhs.contains("Self") && rhs != anm && rhs != "_" {
-                                        raw_aliases.push((anm, tparams, rhs))
+                                        raw_aliases.push((anm, tparams, tnames, rhs))
                                     }
                                 }
                             }
@@ -1055,6 +1153,16 @@ pub fn run_workspace(
                     for vi in 0..ev.len() {
                         if vi > 0 { vbuf.push_byte(',') }
                         vbuf.push_str(ev[vi])
+                        if is_prelude {
+                            let edot = ek.find(".") catch { NotFound => ek.len() }
+                            let short_ev = if edot < ek.len() {
+                                let sv: view str = ek[(edot + 1)..ek.len()]
+                                sv.to_owned()
+                            } else {
+                                ek.clone()
+                            }
+                            pre_var_list.push("${ev[vi]}=${short_ev}.${ev[vi]}")
+                        }
                     }
                     enum_var_list.push("${ek}=${ws_bytes_str(move vbuf)}")
                 }
@@ -1065,8 +1173,8 @@ pub fn run_workspace(
             }
             let encoded_aliases: Vec<str> = []
             for ai in 0..raw_aliases.len() {
-                let (anm, aparams, arhs) = raw_aliases[ai]
-                let qrhs = ws_qualify_alias_rhs(arhs, mpkg, defs, aparams)
+                let (anm, aparams, anames, arhs) = raw_aliases[ai]
+                let qrhs = ws_qualify_alias_rhs(arhs, mpkg, defs, anames)
                 let pbuf = std.bytes.Bytes.with_capacity(16)
                 for pi in 0..aparams.len() {
                     if pi > 0 { pbuf.push_byte(',') }
@@ -1078,6 +1186,8 @@ pub fn run_workspace(
             crate_aliases.insert(mpkg.clone(), encoded_aliases)
             crate_def_lists.insert(mpkg.clone(), def_list)
             crate_enum_variants.insert(mpkg.clone(), enum_var_list)
+            crate_prelude_imports.insert(mpkg.clone(), pre_imp_list)
+            crate_prelude_variants.insert(mpkg.clone(), pre_var_list)
             crate_defs.insert(mpkg.clone(), defs)
             crate_globs.insert(mpkg.clone(), globs)
             reexport_keys_by_crate.insert(mpkg.clone(), rx_keys)
@@ -1103,7 +1213,24 @@ pub fn run_workspace(
             let ta_list: Vec<str> = []
             let ev_list: Vec<str> = []
             let exp_seen = Set.new<str>()
-            // Include self-crate enum variants and re-exports for intra-crate `use crate::...` resolution.
+            // Include self-crate enum variants, aliases, preludes, and re-exports.
+            let pre_imps: Vec<str> = []
+            let pre_vars: Vec<str> = []
+            if crate_prelude_imports.get_view(mpkg) is .Some(pi) {
+                for idx in 0..pi.len() {
+                    pre_imps.push(pi[idx].clone())
+                }
+            }
+            if crate_prelude_variants.get_view(mpkg) is .Some(pv) {
+                for idx in 0..pv.len() {
+                    pre_vars.push(pv[idx].clone())
+                }
+            }
+            if crate_aliases.get_view(mpkg) is .Some(self_alist) {
+                for ai in 0..self_alist.len() {
+                    ta_list.push(self_alist[ai].clone())
+                }
+            }
             if crate_enum_variants.get_view(mpkg) is .Some(self_evs) {
                 for ei in 0..self_evs.len() {
                     ev_list.push(self_evs[ei].clone())
@@ -1210,7 +1337,7 @@ pub fn run_workspace(
                 }
             }
             let mout = std.path.join(out_dir, mpkg)
-            let (mf, mt, mb) = run_single_crate_into(mabs, mout, mpkg.clone(), sibling_deps, rx_list, exp_list, ta_list, ev_list, opts, mut reports, mpkg)?
+            let (mf, mt, mb) = run_single_crate_into(mabs, mout, mpkg.clone(), sibling_deps, rx_list, exp_list, ta_list, ev_list, pre_imps, pre_vars, opts, mut reports, mpkg)?
             total_files += mf
             total_translated += mt
             total_blocked += mb
@@ -1240,8 +1367,10 @@ pub fn run_workspace(
     let empty_exp: Vec<str> = []
     let empty_ta: Vec<str> = []
     let empty_ev: Vec<str> = []
+    let empty_pi: Vec<str> = []
+    let empty_pv: Vec<str> = []
     let reports: Vec<WorkspaceFileReport> = []
-    let (total_files, total_translated, total_blocked) = run_single_crate_into(input_path, out_dir, opts.namespace_name.clone(), empty_deps, empty_rx, empty_exp, empty_ta, empty_ev, opts, mut reports, "")?
+    let (total_files, total_translated, total_blocked) = run_single_crate_into(input_path, out_dir, opts.namespace_name.clone(), empty_deps, empty_rx, empty_exp, empty_ta, empty_ev, empty_pi, empty_pv, opts, mut reports, "")?
 
     let check_ok: bool = true
     let check_output: str = ""

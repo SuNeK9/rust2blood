@@ -272,7 +272,13 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
         }
         .TupleStruct { path, elems } => {
             let praw = strip_generic_args(span_str(ast.src, path))
-            ctx.out.push_str(strip_generic_args(lower_pat_path(praw, ctx.current_self_ty)))
+            if praw == "ControlFlow::Continue" || praw == "core::ops::ControlFlow::Continue" || praw == "std::ops::ControlFlow::Continue" {
+                ctx.out.push_str(".Ok")
+            } else if praw == "ControlFlow::Break" || praw == "core::ops::ControlFlow::Break" || praw == "std::ops::ControlFlow::Break" {
+                ctx.out.push_str(".Err")
+            } else {
+                ctx.out.push_str(strip_generic_args(lower_pat_path(praw, ctx.current_self_ty)))
+            }
             ctx.out.push_byte('(')
             let emitted_elems: u64 = 0
             let explicit_count: u64 = 0
@@ -1510,6 +1516,22 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
         }
         "iter::empty" | "std::iter::empty" | "core::iter::empty" => {
             ctx.out.push_str("[]")
+            return
+        }
+        "ControlFlow::Continue" | "core::ops::ControlFlow::Continue" | "std::ops::ControlFlow::Continue" => {
+            ctx.out.push_str(".Ok(")
+            emit_arg_list(mut ctx, ast, sema, args, "")
+            ctx.out.push_byte(')')
+            return
+        }
+        "ControlFlow::Break" | "core::ops::ControlFlow::Break" | "std::ops::ControlFlow::Break" => {
+            ctx.out.push_str(".Err(")
+            emit_arg_list(mut ctx, ast, sema, args, "")
+            ctx.out.push_byte(')')
+            return
+        }
+        "Cow::Borrowed" | "Cow::Owned" | "std::borrow::Cow::Borrowed" | "std::borrow::Cow::Owned" | "alloc::borrow::Cow::Borrowed" | "alloc::borrow::Cow::Owned" => {
+            emit_arg_list(mut ctx, ast, sema, args, "")
             return
         }
         "String::new" | "std::string::String::new" => {

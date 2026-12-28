@@ -245,6 +245,7 @@ pub fn map_rust_prim(name: str) -> Option<str> {
         "NonZeroIsize" => .Some("i64")
         "Formatter" => .Some("std.text.Builder")
         "Chars" => .Some("std.text.Chars")
+        "Hasher" => .Some("std.hash.Hasher")
         _ => .None
     }
 }

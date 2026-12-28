@@ -10,10 +10,13 @@ pub struct TranspileOptions {
     pub dep_exports: Vec<str> = []
     pub dep_type_aliases: Vec<str> = []
     pub known_enum_variants: Vec<str> = []
+    pub prelude_imports: Vec<str> = []
+    pub prelude_variants: Vec<str> = []
 }
 
 priv struct GenericTypeAlias {
     pub params: Vec<str>
+    pub defaults: Vec<str>
     pub rhs: str
 }
 
@@ -66,6 +69,8 @@ pub struct EmitCtx {
     pub reexport_map: Map<str, str>
     pub dep_export_lists: Map<str, Vec<str>>
     pub enum_variants_map: Map<str, Vec<str>>
+    pub prelude_import_map: Map<str, str>
+    pub prelude_variant_map: Map<str, str>
     pub generic_aliases: Map<str, GenericTypeAlias>
     pub non_generic_aliases: Map<str, str>
     pub impl_assoc_types: Map<str, str>
@@ -140,6 +145,30 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         }
         ev_vec.push(entry.clone())
     }
+    let pre_imp_map = Map.new<str, str>()
+    let pre_imp_vec: Vec<str> = []
+    for i in 0..opts.prelude_imports.len() {
+        let entry = opts.prelude_imports[i]
+        let eq = entry.find("=") catch { NotFound => entry.len() }
+        if eq > 0 && eq + 1 < entry.len() {
+            let k_v: view str = entry[0..eq]
+            let v_v: view str = entry[(eq + 1)..entry.len()]
+            pre_imp_map.insert(k_v.to_owned(), v_v.to_owned())
+        }
+        pre_imp_vec.push(entry.clone())
+    }
+    let pre_var_map = Map.new<str, str>()
+    let pre_var_vec: Vec<str> = []
+    for i in 0..opts.prelude_variants.len() {
+        let entry = opts.prelude_variants[i]
+        let eq = entry.find("=") catch { NotFound => entry.len() }
+        if eq > 0 && eq + 1 < entry.len() {
+            let k_v: view str = entry[0..eq]
+            let v_v: view str = entry[(eq + 1)..entry.len()]
+            pre_var_map.insert(k_v.to_owned(), v_v.to_owned())
+        }
+        pre_var_vec.push(entry.clone())
+    }
     let g_aliases = Map.new<str, GenericTypeAlias>()
     let ng_aliases = Map.new<str, str>()
     let ta_vec: Vec<str> = []
@@ -155,10 +184,20 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
                 let rhs_v: view str = rest_v[(p2 + 1)..rest_v.len()]
                 let plist = params_v.to_owned().split(",")
                 let clean_p: Vec<str> = []
+                let clean_d: Vec<str> = []
                 for pi in 0..plist.len() {
                     let pt = plist[pi].trim()
                     if !pt.is_empty() {
-                        clean_p.push(pt)
+                        let eqp = pt.find("=") catch { NotFound => pt.len() }
+                        if eqp < pt.len() {
+                            let pn_v: view str = pt[0..eqp]
+                            let pd_v: view str = pt[(eqp + 1)..pt.len()]
+                            clean_p.push(pn_v.trim())
+                            clean_d.push(pd_v.trim())
+                        } else {
+                            clean_p.push(pt)
+                            clean_d.push("")
+                        }
                     }
                 }
                 let rhs_s = rhs_v.to_owned()
@@ -176,6 +215,7 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
                 } else {
                     g_aliases.insert(full_nm.clone(), GenericTypeAlias {
                         params: clean_p.clone()
+                        defaults: clean_d.clone()
                         rhs: rhs_s.clone()
                     })
                     let dpos = full_nm.find(".") catch { NotFound => full_nm.len() }
@@ -185,6 +225,7 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
                         if !g_aliases.contains_str(short_nm) {
                             g_aliases.insert(short_nm, GenericTypeAlias {
                                 params: move clean_p
+                                defaults: move clean_d
                                 rhs: rhs_s
                             })
                         }
@@ -222,6 +263,8 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         reexport_map: rx_map
         dep_export_lists: exp_lists
         enum_variants_map: ev_map
+        prelude_import_map: pre_imp_map
+        prelude_variant_map: pre_var_map
         generic_aliases: g_aliases
         non_generic_aliases: ng_aliases
         impl_assoc_types: Map.new<str, str>()
@@ -241,6 +284,8 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
             dep_exports: exp_vec
             dep_type_aliases: ta_vec
             known_enum_variants: ev_vec
+            prelude_imports: pre_imp_vec
+            prelude_variants: pre_var_vec
         }
     }
 }
@@ -721,7 +766,7 @@ priv fn strip_lifetime_bounds(bounds: str) -> str {
     let count: u64 = 0
     for p in parts {
         let t = p.trim()
-        if t.is_empty() || t.starts_with("'") || t == "Send" || t == "Sync" || t == "Sized" || t == "Unpin" || t == "Debug" || t == "RefUnwindSafe" || t == "UnwindSafe" {
+        if t.is_empty() || t.starts_with("'") || t == "Send" || t == "Sync" || t == "Sized" || t == "?Sized" || t == "Unpin" || t == "Debug" || t == "RefUnwindSafe" || t == "UnwindSafe" {
             continue
         }
         let cleaned = strip_lifetimes_in_bound(t)
@@ -2347,7 +2392,7 @@ priv fn collect_ctx_items(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, item_id:
                         }
                     }
                 }
-                if !ctx.dep_crates.is_empty() || !ctx.enum_variants_map.is_empty() {
+                if !ctx.dep_crates.is_empty() || !ctx.enum_variants_map.is_empty() || !ctx.prelude_import_map.is_empty() || !ctx.prelude_variant_map.is_empty() {
                     register_use_dep_imports(mut ctx, sema, ut)
                 }
             }
@@ -2406,6 +2451,16 @@ priv fn parse_use_tree_into(mut ctx: EmitCtx, sema: SemaResult, prefix: str, tre
             return
         }
         if is_self_ns {
+            for (k, v) in ctx.prelude_import_map.entries() {
+                if !is_local_symbol(sema, k) && !ctx.dep_imports.contains_str(k) {
+                    ctx.dep_imports.insert(k.clone(), v.clone())
+                }
+            }
+            for (k, v) in ctx.prelude_variant_map.entries() {
+                if !is_local_symbol(sema, k) && !ctx.wildcard_enum_variants.contains_str(k) {
+                    ctx.wildcard_enum_variants.insert(k.clone(), v.clone())
+                }
+            }
             if ctx.dep_export_lists.get_view(root_crate) is .Some(syms) {
                 for si in 0..syms.len() {
                     let sym = syms[si]
@@ -2570,6 +2625,17 @@ priv fn register_use_dep_imports(mut ctx: EmitCtx, sema: SemaResult, use_path: s
     }
     let sep = t.find("::") catch { NotFound => t.len() }
     if sep >= t.len() {
+        // Handle top-level crate alias: `use dep_crate as alias;`
+        let as_pos = t.find(" as ") catch { NotFound => t.len() }
+        if as_pos < t.len() {
+            let lhs_v: view str = t[0..as_pos]
+            let rhs_v: view str = t[(as_pos + 4)..t.len()]
+            let root_alias_src = lhs_v.trim().replace("-", "_")
+            let alias = rhs_v.trim()
+            if !alias.is_empty() && alias != "_" && ctx.dep_crates.contains(root_alias_src) {
+                ctx.dep_mod_aliases.insert(alias, root_alias_src)
+            }
+        }
         return
     }
     let root_v: view str = t[0..sep]
@@ -2623,10 +2689,35 @@ pub fn qualify_dep_ident(ctx: EmitCtx, raw: str) -> str {
                         continue
                     }
                 }
-                if ctx.non_generic_aliases.get_view(tok) is .Some(ng_rhs) {
-                    out.push_str(ng_rhs)
-                    i = j
-                    continue
+                let kk = j
+                while kk < n && (raw.byte(kk) == ' ' || raw.byte(kk) == '\t') {
+                    kk += 1
+                }
+                let next_lt = kk < n && raw.byte(kk) == '<'
+                if !next_lt {
+                    if ctx.non_generic_aliases.get_view(tok) is .Some(ng_rhs) {
+                        out.push_str(ng_rhs)
+                        i = j
+                        continue
+                    }
+                    if ctx.generic_aliases.get_view(tok) is .Some(ga) {
+                        let all_default = !ga.params.is_empty() && ga.defaults.len() == ga.params.len()
+                        for di in 0..ga.defaults.len() {
+                            if ga.defaults[di].is_empty() {
+                                all_default = false
+                                break
+                            }
+                        }
+                        if all_default {
+                            let exp = ga.rhs.clone()
+                            for di in 0..ga.params.len() {
+                                exp = subst_ident_word(exp, ga.params[di], ga.defaults[di])
+                            }
+                            out.push_str(exp)
+                            i = j
+                            continue
+                        }
+                    }
                 }
                 if ctx.dep_imports.get_view(tok) is .Some(qname) {
                     out.push_str(qname)
@@ -2785,6 +2876,10 @@ priv fn emit_type_alias_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ta_id
     if rhs.is_empty() || rhs == bname || rhs.contains("Self") || rhs == "_" {
         return
     }
+    let empty_defaults: Vec<str> = []
+    for _ in 0..tparams.len() {
+        empty_defaults.push("")
+    }
     if tparams.is_empty() {
         // Blood v0.0.25 has no bare type aliases (`type X = T` requires a `where` refinement);
         // `sema.type_aliases` already expands non-generic aliases transparently at use sites.
@@ -2792,6 +2887,7 @@ priv fn emit_type_alias_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ta_id
     } else {
         ctx.generic_aliases.insert(bname, GenericTypeAlias {
             params: move tparams
+            defaults: move empty_defaults
             rhs: rhs
         })
     }
@@ -2862,9 +2958,17 @@ priv fn expand_generic_type_aliases(ctx: EmitCtx, raw: str) -> str {
                             let args_v: view str = cur[(j + 1)..gt]
                             let args = split_top_level_commas(args_v.to_owned())
                             let expanded = alias.rhs.clone()
-                            let limit = if args.len() < alias.params.len() { args.len() } else { alias.params.len() }
-                            for ai in 0..limit {
-                                expanded = subst_ident_word(expanded, alias.params[ai], args[ai].trim())
+                            for ai in 0..alias.params.len() {
+                                let repl = if ai < args.len() && !args[ai].trim().is_empty() {
+                                    args[ai].trim()
+                                } else if ai < alias.defaults.len() && !alias.defaults[ai].is_empty() {
+                                    alias.defaults[ai].clone()
+                                } else {
+                                    ""
+                                }
+                                if !repl.is_empty() {
+                                    expanded = subst_ident_word(expanded, alias.params[ai], repl)
+                                }
                             }
                             out.push_str(expanded)
                             i = gt + 1
