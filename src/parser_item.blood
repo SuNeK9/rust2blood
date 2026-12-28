@@ -50,6 +50,13 @@ pub fn Parser.parse_item(mut p: Parser) -> u32 {
                     }
                 } else if txt == "auto" && p.peek_kind_at(1) is .KwTrait {
                     let _ = p.bump()
+                } else if txt == "final" {
+                    let n1 = p.peek_kind_at(1)
+                    if n1 is .KwFn || n1 is .KwUnsafe || n1 is .KwConst || n1 is .KwAsync {
+                        let _ = p.bump()
+                    } else {
+                        break
+                    }
                 } else {
                     break
                 }
@@ -367,6 +374,10 @@ pub fn Parser.parse_struct_decl(mut p: Parser, start: u32, vis: Visibility, deri
             let fname = p.parse_ident_span()
             p.expect(.Colon, "expected `:` in struct field")
             let fty = p.parse_type()
+            // Default field value: `pub endian: Endian = Endian::Little`
+            if p.eat(.Eq) {
+                let _ = p.parse_expr(0)
+            }
             let fid = p.ast.fields.len().to_u32()
             p.ast.fields.push(FieldDef { vis: fvis, name: fname, ty: fty, span: p.span_from(fs) })
             fids.push(fid)
@@ -454,6 +465,9 @@ pub fn Parser.parse_enum_decl(mut p: Parser, start: u32, vis: Visibility, derive
                     let fname = p.parse_ident_span()
                     p.expect(.Colon, "expected `:` in enum struct variant field")
                     let fty = p.parse_type()
+                    if p.eat(.Eq) {
+                        let _ = p.parse_expr(0)
+                    }
                     let fid = p.ast.fields.len().to_u32()
                     p.ast.fields.push(FieldDef { vis: fvis, name: fname, ty: fty, span: p.span_from(fs) })
                     fids.push(fid)
@@ -500,6 +514,35 @@ pub fn Parser.parse_trait_decl(mut p: Parser, start: u32, vis: Visibility, doc: 
         }
     }
     p.skip_where_clause()
+    // Trait alias: `pub trait Dss = DynSend + DynSync;`
+    if p.eat(.Eq) {
+        let angle: u64 = 0
+        let paren: u64 = 0
+        let bracket: u64 = 0
+        while !p.is_eof() {
+            let tk = p.peek_kind()
+            if angle == 0 && paren == 0 && bracket == 0 && tk is .Semi {
+                break
+            }
+            match tk {
+                .Lt => { angle += 1 }
+                .Shl => { angle += 2 }
+                .Gt => { if angle > 0 { angle -= 1 } }
+                .Shr => { if angle >= 2 { angle -= 2 } else { angle = 0 } }
+                .LParen => { paren += 1 }
+                .RParen => { if paren > 0 { paren -= 1 } }
+                .LBracket => { bracket += 1 }
+                .RBracket => { if bracket > 0 { bracket -= 1 } }
+                _ => {}
+            }
+            let _ = p.bump()
+        }
+        p.eat(.Semi)
+        let span = p.span_from(start)
+        let tid = p.ast.traits.len().to_u32()
+        p.ast.traits.push(TraitDecl { vis, name, generics, items: empty_range(), doc, span })
+        return p.ast.push_item(Item { kind: .Trait(tid), span })
+    }
     let items = Vec.new<u32>()
     if p.eat(.LBrace) {
         while !p.is_eof() && !(p.peek_kind() is .RBrace) {
@@ -710,6 +753,7 @@ pub fn Parser.parse_block(mut p: Parser, is_unsafe: bool) -> u32 {
         let is_local_item = (Parser.starts_item(k)
             || (k is .KwUnsafe && (p.peek_kind_at(1) is .KwExtern || p.peek_kind_at(1) is .KwImpl || p.peek_kind_at(1) is .KwTrait || p.peek_kind_at(1) is .KwFn))
             || (k is .Ident && p.tok_text_view(p.peek()) == "union" && p.peek_kind_at(1) is .Ident)
+            || (k is .Ident && p.tok_text_view(p.peek()) == "macro" && p.peek_kind_at(1) is .Ident)
             || (k is .Ident && p.tok_text_view(p.peek()) == "default" && (p.peek_kind_at(1) is .KwFn || p.peek_kind_at(1) is .KwConst || p.peek_kind_at(1) is .KwType || p.peek_kind_at(1) is .KwUnsafe || p.peek_kind_at(1) is .KwImpl)))
             && !(k is .KwConst && p.peek_kind_at(1) is .LBrace)
         if is_local_item {

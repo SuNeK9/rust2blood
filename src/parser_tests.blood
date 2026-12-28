@@ -253,3 +253,38 @@ pub fn use_all(x: ((i32, i32), i32)) -> i32 {
     let ast = parse_rust(src)
     assert ast.parse_errors.len() == 0
 }
+
+test "parse rustc compiler pass 5 edge cases" {
+    let src = """
+#!/usr/bin/env rustc
+pub trait Dss = DynSend + DynSync;
+pub struct Cfg {
+    pub a: i32 = 1,
+    pub b: bool = false,
+}
+pub enum Ev {
+    Kind { code: u32 = 0 },
+}
+pub trait Vis {
+    final fn visit_root(&self) {}
+}
+pub fn iter_where(n: i32) -> impl Iterator<Item = i32> where i32: Copy { 0..n }
+pub fn use_pass5(x: i32, w: &mut dyn Write) -> i32 {
+    macro local_m() { 1 }
+    let _c = Cfg { a: 2, .. };
+    let _cb = |out: &mut dyn Write| { let _ = out; };
+    let _g = gen { yield 42; };
+    let _ag = async gen move { yield 1; };
+    let ty::OutlivesClause::<_, _>(a, b) = p;
+    let _ = (a, b, w);
+    match x {
+        ..=4 => 1,
+        err_inval!(AlreadyReported(info)) => 3,
+        y if y == (Cfg { a: 2, .. }).a => 4,
+        _ => 0,
+    }
+}
+"""
+    let ast = parse_rust(src)
+    assert ast.parse_errors.len() == 0
+}

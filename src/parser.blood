@@ -793,7 +793,7 @@ pub fn Parser.parse_type(mut p: Parser) -> u32 {
         while !p.is_eof() {
             let tk = p.peek_kind()
             if angle == 0 && paren == 0 {
-                if tk is .Comma || tk is .RParen || tk is .RBracket || tk is .RBrace || tk is .LBrace || tk is .Semi || tk is .Gt || tk is .Shr || tk is .Eq {
+                if tk is .Comma || tk is .RParen || tk is .RBracket || tk is .RBrace || tk is .LBrace || tk is .Semi || tk is .Gt || tk is .Shr || tk is .Eq || tk is .Or || tk is .KwWhere {
                     break
                 }
             }
@@ -894,9 +894,19 @@ pub fn Parser.parse_pat(mut p: Parser) -> u32 {
 pub fn Parser.parse_single_pat(mut p: Parser) -> u32 {
     let start = p.peek().start
     let k = p.peek_kind()
-    // Rest pattern `..`
+    // Half-open range pattern `..=hi` / `..hi` or rest pattern `..`
+    if k is .DotDotEq {
+        let _ = p.bump()
+        let hi = p.parse_pat_lit_expr()
+        return p.ast.push_pat(Pat { kind: .Range { lo: NO_ID, hi, inclusive: true }, span: p.span_from(start) })
+    }
     if k is .DotDot {
         let _ = p.bump()
+        let nk = p.peek_kind()
+        if nk is .IntLit || nk is .CharLit || nk is .ByteLit || nk is .FloatLit || nk is .Minus || nk is .Ident || nk is .ColonColon {
+            let hi = p.parse_pat_lit_expr()
+            return p.ast.push_pat(Pat { kind: .Range { lo: NO_ID, hi, inclusive: false }, span: p.span_from(start) })
+        }
         return p.ast.push_pat(Pat { kind: .Rest, span: p.span_from(start) })
     }
     // Reference pattern `&p` / `&mut p` / `&&p` / `&&mut p`
@@ -965,6 +975,21 @@ pub fn Parser.parse_single_pat(mut p: Parser) -> u32 {
     }
     if k is .ColonColon || Parser.is_path_segment_tok(k) {
         let path = p.parse_path_span()
+        // Macro invocation in pattern position: `err_inval!(AlreadyReported(info))`
+        if p.eat(.Bang) {
+            match p.peek_kind() {
+                .LParen => p.skip_balanced(.LParen, .RParen)
+                .LBracket => p.skip_balanced(.LBracket, .RBracket)
+                .LBrace => p.skip_balanced(.LBrace, .RBrace)
+                _ => {}
+            }
+            return p.ast.push_pat(Pat { kind: .Path { path }, span: p.span_from(start) })
+        }
+        // Optional turbofish in pattern: `ty::OutlivesClause::<_, _>(a, b)`
+        if p.peek_kind() is .ColonColon && (p.peek_kind_at(1) is .Lt || p.peek_kind_at(1) is .Shl) {
+            let _ = p.bump()
+            let _ = p.parse_type_args()
+        }
         let text: view str = span_text(p.ast.src, path)
         if text == "_" {
             return p.ast.push_pat(Pat { kind: .Wild, span: p.span_from(start) })

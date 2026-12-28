@@ -351,6 +351,9 @@ pub fn Parser.parse_prefix_expr(mut p: Parser) -> u32 {
     }
     if k is .KwAsync {
         let _ = p.bump()
+        if p.peek_kind() is .Ident && p.tok_text_view(p.peek()) == "gen" {
+            let _ = p.bump()
+        }
         let _ = p.eat(.KwMove)
         if p.peek_kind() is .LBrace {
             let blk = p.parse_block(false)
@@ -359,6 +362,19 @@ pub fn Parser.parse_prefix_expr(mut p: Parser) -> u32 {
         if p.peek_kind() is .Or || p.peek_kind() is .OrOr {
             let cl = p.parse_closure_expr(start)
             return p.ast.push_expr(Expr { kind: .Unsupported { reason: p.ast.exprs[cl.to_u64()].span }, span: p.span_from(start) })
+        }
+        return p.ast.push_expr(Expr { kind: .Unsupported { reason: p.span_from(start) }, span: p.span_from(start) })
+    }
+    // Rust 2024 `gen { ... }` / `gen move { ... }` blocks and `yield [expr]`
+    if k is .Ident && p.tok_text_view(p.peek()) == "gen" && (p.peek_kind_at(1) is .LBrace || (p.peek_kind_at(1) is .KwMove && p.peek_kind_at(2) is .LBrace)) {
+        let _ = p.bump()
+        let _ = p.eat(.KwMove)
+        return p.parse_block(false)
+    }
+    if k is .Ident && p.tok_text_view(p.peek()) == "yield" {
+        let _ = p.bump()
+        if Parser.can_start_expr(p.peek_kind()) && !(p.peek_kind() is .Semi) && !(p.peek_kind() is .RBrace) && !(p.peek_kind() is .Comma) {
+            let _ = p.parse_expr(0)
         }
         return p.ast.push_expr(Expr { kind: .Unsupported { reason: p.span_from(start) }, span: p.span_from(start) })
     }
@@ -619,7 +635,9 @@ pub fn Parser.parse_struct_lit(mut p: Parser, start: u32, path: Span) -> u32 {
             continue
         }
         if p.eat(.DotDot) {
-            rest = p.parse_expr(0)
+            if !(p.peek_kind() is .RBrace) {
+                rest = p.parse_expr(0)
+            }
             p.eat(.Comma)
             break
         }
@@ -820,7 +838,15 @@ pub fn Parser.parse_match_expr(mut p: Parser, start: u32) -> u32 {
         }
         let a_start = p.peek().start
         let pat = p.parse_pat()
-        let guard = if p.eat(.KwIf) { p.parse_cond_expr() } else { NO_ID }
+        let guard = if p.eat(.KwIf) {
+            let saved_gns = p.no_struct_lit
+            p.no_struct_lit = false
+            let g = p.parse_cond_expr()
+            p.no_struct_lit = saved_gns
+            g
+        } else {
+            NO_ID
+        }
         p.expect(.FatArrow, "expected `=>` in match arm")
         let body = p.parse_expr_mode(0, true)
         let aid = p.ast.arms.len().to_u32()
