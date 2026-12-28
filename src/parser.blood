@@ -603,6 +603,10 @@ pub fn Parser.parse_type(mut p: Parser) -> u32 {
             let params = Vec.new<u32>()
             p.expect(.LParen, "expected `(` in fn pointer type")
             while !p.is_eof() && !(p.peek_kind() is .RParen) {
+                if (p.peek_kind() is .Ident || p.peek_kind() is .RawIdent || p.peek_kind() is .KwSelfVal) && p.peek_kind_at(1) is .Colon {
+                    let _ = p.bump()
+                    let _ = p.bump()
+                }
                 params.push(p.parse_type())
                 if !p.eat(.Comma) {
                     break
@@ -611,7 +615,7 @@ pub fn Parser.parse_type(mut p: Parser) -> u32 {
             p.expect(.RParen, "expected `)` in fn pointer type")
             let ret = if p.eat(.Arrow) { p.parse_type() } else { NO_ID }
             let range = p.ast.push_ids(params)
-            return p.ast.push_ty(Ty { kind: .FnPtr { params: range, ret }, span: p.span_from(start) })
+            return p.ast.push_ty(Ty { kind: .FnPtr { params: range, ret, is_fn_ptr: true }, span: p.span_from(start) })
         }
     }
     // impl Trait / dyn Trait (including `impl Fn(A) -> R` / `FnMut` / `FnOnce`)
@@ -658,7 +662,7 @@ pub fn Parser.parse_type(mut p: Parser) -> u32 {
                 }
             }
             let range = p.ast.push_ids(params)
-            return p.ast.push_ty(Ty { kind: .FnPtr { params: range, ret }, span: p.span_from(start) })
+            return p.ast.push_ty(Ty { kind: .FnPtr { params: range, ret, is_fn_ptr: false }, span: p.span_from(start) })
         }
         let b_start = p.peek().start
         let b_end = b_start

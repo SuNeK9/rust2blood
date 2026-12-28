@@ -362,9 +362,18 @@ pub fn emit_expr(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32) {
                 emit_expr(mut ctx, ast, sema, hi)
             }
         }
-        .Closure { is_move: _, params, ret_ty: _, body } => emit_closure(mut ctx, ast, sema, params, body)
+        .Closure { is_move: _, params, ret_ty: _, body } => {
+            let saved = ctx.return_as_break
+            ctx.return_as_break = false
+            emit_closure(mut ctx, ast, sema, params, body)
+            ctx.return_as_break = saved
+        }
         .Return { val } => {
-            ctx.out.push_str("return")
+            if ctx.return_as_break {
+                ctx.out.push_str("break")
+            } else {
+                ctx.out.push_str("return")
+            }
             if val != NO_ID {
                 ctx.out.push_byte(' ')
                 emit_expr(mut ctx, ast, sema, val)
@@ -633,9 +642,10 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
             }
             let tail_view: view str = raw[(sep_pos + 3)..raw.len()]
             let assoc = tail_view.trim()
-            let assoc_key = "${mapped_ty}.${assoc}"
+            let mapped_base = strip_generic_args(mapped_ty)
+            let assoc_key = "${mapped_base}.${assoc}"
             if ctx.assoc_consts.contains(assoc_key) {
-                ctx.out.push_str(mapped_ty)
+                ctx.out.push_str(mapped_base)
                 ctx.out.push_byte('_')
                 ctx.out.push_str(assoc)
             } else {
@@ -655,9 +665,10 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
             } else {
                 map_primitive_or_path(parts[0])
             }
-            let assoc_key = "${owner}.${parts[1]}"
+            let owner_base = strip_generic_args(owner)
+            let assoc_key = "${owner_base}.${parts[1]}"
             if ctx.assoc_consts.contains(assoc_key) {
-                ctx.out.push_str(owner)
+                ctx.out.push_str(owner_base)
                 ctx.out.push_byte('_')
                 ctx.out.push_str(parts[1])
                 return

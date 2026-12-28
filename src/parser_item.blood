@@ -608,8 +608,8 @@ pub fn Parser.parse_block(mut p: Parser, is_unsafe: bool) -> u32 {
             stmts.push(sid)
             continue
         }
-        // Local item statement
-        if Parser.starts_item(k) {
+        // Local item statement (skip inline `const { ... }` block expressions)
+        if Parser.starts_item(k) && !(k is .KwConst && p.peek_kind_at(1) is .LBrace) {
             let it = p.parse_item()
             if it != NO_ID {
                 let sid = p.ast.push_stmt(Stmt { kind: .Item { item: it }, span: p.ast.items[it.to_u64()].span })
@@ -619,7 +619,7 @@ pub fn Parser.parse_block(mut p: Parser, is_unsafe: bool) -> u32 {
         }
         // Expression statement or tail expression
         let es = p.peek().start
-        let expr = p.parse_expr(0)
+        let expr = p.parse_expr_mode(0, true)
         if p.eat(.Semi) {
             let sid = p.ast.push_stmt(Stmt {
                 kind: .Expr { expr, has_semi: true }

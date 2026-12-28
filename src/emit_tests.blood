@@ -643,3 +643,108 @@ test "e2e blood check issue 13 u128 i128 wide constants and literals" {
         check_emitted_pkg("issue13_wide_u128", src)?
     }
 }
+
+test "e2e blood check issue 14 generic impl const and method" {
+    let raw_src = """
+    pub struct Boxed<T> { pub v: T }
+    impl<T> Boxed<T> {
+        pub const MIN: f32 = -1.0;
+        pub fn get(&self) -> &T { &self.v }
+    }
+    """
+    let raw_out = transpile_source(raw_src, TranspileOptions {})
+    assert raw_out.parse_errors.is_empty()
+    assert raw_out.code.contains("pub const Boxed_MIN: f32 = -1.0")
+    assert raw_out.code.contains("pub fn Boxed.get<T>(val: Boxed<T>) -> T")
+    assert !raw_out.code.contains("Boxed<T>_MIN")
+    assert !raw_out.code.contains("Boxed<T>.get")
+
+    let check_src = """
+    pub struct Boxed<T> { pub v: T }
+    impl<T> Boxed<T> {
+        pub const MIN: f32 = -1.0;
+        pub fn min_val(&self) -> f32 { Self::MIN }
+    }
+    impl<T: Copy> Boxed<T> {
+        pub fn get(&self) -> &T { &self.v }
+    }
+    """
+    let out = transpile_source(check_src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("pub const Boxed_MIN: f32 = -1.0")
+    assert out.code.contains("pub fn Boxed.min_val<T>(val: Boxed<T>) -> f32")
+    assert out.code.contains("pub fn Boxed.get<T: Copy>(val: Boxed<T>) -> T")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue14_generic_impl", check_src)?
+    }
+}
+
+test "e2e blood check issue 15 iter closure return and stmt boundary" {
+    let src = """
+    pub fn has_even(xs: &[i32]) -> bool {
+        xs.iter().any(|x| {
+            if *x < 0 { return false; }
+            *x % 2 == 0
+        })
+    }
+
+    pub fn all_pos_even(xs: &[i32]) -> bool {
+        xs.iter().all(|x| {
+            if *x <= 0 { return false; }
+            *x % 2 == 0
+        })
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.translated_count == 2
+    assert out.blocked_count == 0
+    assert !out.code.contains("return false")
+    assert out.code.contains("break false")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue15_iter_return", src)?
+    }
+}
+
+test "e2e blood check issue 16 named fn pointer params" {
+    let src = """
+    pub struct Hooks {
+        pub on_run: fn(x: i32) -> i32,
+        pub on_pair: fn(a: i32, _: u64) -> bool,
+        pub on_anon: fn(i32) -> i32,
+    }
+
+    pub fn apply_cb(x: i32, f: impl Fn(i32) -> i32) -> i32 {
+        f(x)
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("pub on_run: fn(i32) -> i32")
+    assert out.code.contains("pub on_pair: fn(i32, u64) -> bool")
+    assert out.code.contains("pub on_anon: fn(i32) -> i32")
+    assert out.code.contains("f: (i32) -> i32")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue16_named_fn_ptr", src)?
+    }
+}
+
+test "e2e blood check issue 17 inline const block expr" {
+    let src = """
+    pub fn c() -> u32 {
+        const { 1 + 2 }
+    }
+
+    pub fn d() -> u32 {
+        let x = const { 10 + 20 };
+        x
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.translated_count == 2
+    assert out.blocked_count == 0
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue17_const_block", src)?
+    }
+}

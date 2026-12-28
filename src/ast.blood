@@ -98,6 +98,7 @@ pub enum TyKind {
     FnPtr {
         params: IdRange
         ret: u32
+        is_fn_ptr: bool
     }
     // *const T / *mut T
     RawPtr {

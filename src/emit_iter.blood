@@ -115,6 +115,183 @@ priv fn is_iter_terminal(m: str) -> bool {
     }
 }
 
+priv fn expr_has_return(ast: Ast, expr_id: u32) -> bool {
+    if expr_id == NO_ID || expr_id.to_u64() >= ast.exprs.len() {
+        return false
+    }
+    let e = ast.exprs[expr_id.to_u64()]
+    match e.kind {
+        .Return { val: _ } => true
+        .Closure { .. } => false
+        .Block { stmts, tail, is_unsafe: _ } => {
+            for i in 0..stmts.len {
+                let idx = stmts.start + i
+                if idx.to_u64() >= ast.id_pool.len() {
+                    continue
+                }
+                let sid = ast.id_pool[idx.to_u64()]
+                if sid.to_u64() >= ast.stmts.len() {
+                    continue
+                }
+                match ast.stmts[sid.to_u64()].kind {
+                    .Let { pat: _, ty: _, init, else_br } => {
+                        if expr_has_return(ast, init) || expr_has_return(ast, else_br) {
+                            return true
+                        }
+                    }
+                    .Expr { expr, has_semi: _ } => {
+                        if expr_has_return(ast, expr) {
+                            return true
+                        }
+                    }
+                    .Item { item: _ } => {}
+                }
+            }
+            expr_has_return(ast, tail)
+        }
+        .If { cond, then_br, else_br } => {
+            expr_has_return(ast, cond) || expr_has_return(ast, then_br) || expr_has_return(ast, else_br)
+        }
+        .IfLet { pat: _, scrutinee, then_br, else_br } => {
+            expr_has_return(ast, scrutinee) || expr_has_return(ast, then_br) || expr_has_return(ast, else_br)
+        }
+        .Match { scrutinee, arms } => {
+            if expr_has_return(ast, scrutinee) {
+                return true
+            }
+            for i in 0..arms.len {
+                let idx = arms.start + i
+                if idx.to_u64() < ast.id_pool.len() {
+                    let aid = ast.id_pool[idx.to_u64()]
+                    if aid.to_u64() < ast.arms.len() {
+                        let arm = ast.arms[aid.to_u64()]
+                        if expr_has_return(ast, arm.guard) || expr_has_return(ast, arm.body) {
+                            return true
+                        }
+                    }
+                }
+            }
+            false
+        }
+        .While { label: _, cond, body } => expr_has_return(ast, cond) || expr_has_return(ast, body)
+        .WhileLet { label: _, pat: _, scrutinee, body } => expr_has_return(ast, scrutinee) || expr_has_return(ast, body)
+        .Loop { label: _, body } => expr_has_return(ast, body)
+        .For { label: _, pat: _, iter, body } => expr_has_return(ast, iter) || expr_has_return(ast, body)
+        .Unary { op: _, operand } => expr_has_return(ast, operand)
+        .Binary { op: _, lhs, rhs } => expr_has_return(ast, lhs) || expr_has_return(ast, rhs)
+        .Paren { inner } => expr_has_return(ast, inner)
+        .Cast { expr, ty: _ } => expr_has_return(ast, expr)
+        .TryOp { expr } => expr_has_return(ast, expr)
+        .Call { callee, args } => {
+            if expr_has_return(ast, callee) {
+                return true
+            }
+            for i in 0..args.len {
+                let idx = args.start + i
+                if idx.to_u64() < ast.id_pool.len() && expr_has_return(ast, ast.id_pool[idx.to_u64()]) {
+                    return true
+                }
+            }
+            false
+        }
+        .MethodCall { receiver, method: _, turbofish: _, args } => {
+            if expr_has_return(ast, receiver) {
+                return true
+            }
+            for i in 0..args.len {
+                let idx = args.start + i
+                if idx.to_u64() < ast.id_pool.len() && expr_has_return(ast, ast.id_pool[idx.to_u64()]) {
+                    return true
+                }
+            }
+            false
+        }
+        .Break { label: _, val } => expr_has_return(ast, val)
+        _ => false
+    }
+}
+
+priv fn emit_closure_body_expr(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, body_id: u32, is_unit: bool) {
+    if !expr_has_return(ast, body_id) {
+        emit_expr(mut ctx, ast, sema, body_id)
+        return
+    }
+    let saved = ctx.return_as_break
+    ctx.return_as_break = true
+    ctx.out.push_str("loop {\n")
+    ctx.indent += 1
+    if body_id.to_u64() < ast.exprs.len() && ast.exprs[body_id.to_u64()].kind is .Block { stmts, tail, is_unsafe: _ } {
+        for i in 0..stmts.len {
+            let idx = stmts.start + i
+            if idx.to_u64() < ast.id_pool.len() {
+                emit_stmt(mut ctx, ast, sema, ast.id_pool[idx.to_u64()])
+            }
+        }
+        ctx.write_indent()
+        if is_unit {
+            if tail != NO_ID {
+                emit_expr(mut ctx, ast, sema, tail)
+                ctx.out.push_byte('\n')
+                ctx.write_indent()
+            }
+            ctx.out.push_str("break\n")
+        } else if tail != NO_ID {
+            ctx.out.push_str("break ")
+            emit_expr(mut ctx, ast, sema, tail)
+            ctx.out.push_byte('\n')
+        } else {
+            ctx.out.push_str("break\n")
+        }
+    } else {
+        ctx.write_indent()
+        if is_unit {
+            emit_expr(mut ctx, ast, sema, body_id)
+            ctx.out.push_byte('\n')
+            ctx.write_indent()
+            ctx.out.push_str("break\n")
+        } else {
+            ctx.out.push_str("break ")
+            emit_expr(mut ctx, ast, sema, body_id)
+            ctx.out.push_byte('\n')
+        }
+    }
+    ctx.indent -= 1
+    ctx.write_indent()
+    ctx.out.push_byte('}')
+    ctx.return_as_break = saved
+}
+
+priv fn emit_closure_pred_if(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, body_id: u32, negate: bool) {
+    if expr_has_return(ast, body_id) {
+        let pv = ctx.fresh_tmp("pred")
+        ctx.write_indent()
+        ctx.out.push_str("let ")
+        ctx.out.push_str(pv)
+        ctx.out.push_str(" = ")
+        emit_closure_body_expr(mut ctx, ast, sema, body_id, false)
+        ctx.out.push_byte('\n')
+        ctx.write_indent()
+        if negate {
+            ctx.out.push_str("if !(")
+            ctx.out.push_str(pv)
+            ctx.out.push_str(")")
+        } else {
+            ctx.out.push_str("if ")
+            ctx.out.push_str(pv)
+        }
+    } else {
+        ctx.write_indent()
+        if negate {
+            ctx.out.push_str("if !(")
+            emit_expr(mut ctx, ast, sema, body_id)
+            ctx.out.push_str(")")
+        } else {
+            ctx.out.push_str("if ")
+            emit_expr(mut ctx, ast, sema, body_id)
+        }
+    }
+}
+
 priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chain: IterChain) {
     let acc = ctx.fresh_tmp("acc")
     let elem = ctx.fresh_tmp("el")
@@ -276,9 +453,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                     if !param_name.is_empty() && param_name != "_" {
                         ctx.push_line("let ${param_name} = ${cur_elem}")
                     }
-                    ctx.write_indent()
-                    ctx.out.push_str("if ")
-                    emit_expr(mut ctx, ast, sema, body_id)
+                    emit_closure_pred_if(mut ctx, ast, sema, body_id, false)
                     ctx.out.push_str(" {\n")
                     ctx.indent += 1
                     open_ifs += 1
@@ -302,7 +477,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                     ctx.out.push_str("let ")
                     ctx.out.push_str(next_el)
                     ctx.out.push_str(" = ")
-                    emit_expr(mut ctx, ast, sema, body_id)
+                    emit_closure_body_expr(mut ctx, ast, sema, body_id, false)
                     ctx.out.push_byte('\n')
                     cur_elem = next_el
                 } else {
@@ -347,9 +522,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                     if !p.is_empty() && p != "_" {
                         ctx.push_line("let ${p} = ${cur_elem}")
                     }
-                    ctx.write_indent()
-                    ctx.out.push_str("if ")
-                    emit_expr(mut ctx, ast, sema, b)
+                    emit_closure_pred_if(mut ctx, ast, sema, b, false)
                     ctx.out.push_str(" { ")
                     ctx.out.push_str(acc)
                     ctx.out.push_str(" = true; break }\n")
@@ -371,10 +544,8 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                     if !p.is_empty() && p != "_" {
                         ctx.push_line("let ${p} = ${cur_elem}")
                     }
-                    ctx.write_indent()
-                    ctx.out.push_str("if !(")
-                    emit_expr(mut ctx, ast, sema, b)
-                    ctx.out.push_str(") { ")
+                    emit_closure_pred_if(mut ctx, ast, sema, b, true)
+                    ctx.out.push_str(" { ")
                     ctx.out.push_str(acc)
                     ctx.out.push_str(" = false; break }\n")
                 } else {
@@ -395,9 +566,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                     if !p.is_empty() && p != "_" {
                         ctx.push_line("let ${p} = ${cur_elem}")
                     }
-                    ctx.write_indent()
-                    ctx.out.push_str("if ")
-                    emit_expr(mut ctx, ast, sema, b)
+                    emit_closure_pred_if(mut ctx, ast, sema, b, false)
                     ctx.out.push_str(" { ")
                     ctx.out.push_str(acc)
                     ctx.out.push_str(" = .Some(")
@@ -423,9 +592,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                     if !p.is_empty() && p != "_" {
                         ctx.push_line("let ${p} = ${cur_elem}")
                     }
-                    ctx.write_indent()
-                    ctx.out.push_str("if ")
-                    emit_expr(mut ctx, ast, sema, b)
+                    emit_closure_pred_if(mut ctx, ast, sema, b, false)
                     ctx.out.push_str(" { ")
                     ctx.out.push_str(acc)
                     ctx.out.push_str(" = .Some(")
@@ -457,7 +624,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                     ctx.write_indent()
                     ctx.out.push_str(acc)
                     ctx.out.push_str(" = ")
-                    emit_expr(mut ctx, ast, sema, b)
+                    emit_closure_body_expr(mut ctx, ast, sema, b, false)
                     ctx.out.push_byte('\n')
                 } else {
                     ctx.write_indent()
@@ -477,7 +644,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                         ctx.push_line("let ${p} = ${cur_elem}")
                     }
                     ctx.write_indent()
-                    emit_expr(mut ctx, ast, sema, b)
+                    emit_closure_body_expr(mut ctx, ast, sema, b, true)
                     ctx.out.push_byte('\n')
                 } else {
                     ctx.write_indent()

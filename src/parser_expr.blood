@@ -44,8 +44,15 @@ pub fn Parser.parse_expr_no_struct(mut p: Parser) -> u32 {
 }
 
 pub fn Parser.parse_expr(mut p: Parser, min_bp: u32) -> u32 {
+    p.parse_expr_mode(min_bp, false)
+}
+
+pub fn Parser.parse_expr_mode(mut p: Parser, min_bp: u32, stop_after_block: bool) -> u32 {
     let start = p.peek().start
     let lhs = p.parse_prefix_expr()
+    if stop_after_block && p.expr_ends_with_block(lhs) {
+        return lhs
+    }
     lhs = p.parse_postfix(lhs, start)
     loop {
         let k = p.peek_kind()
@@ -93,7 +100,7 @@ priv fn Parser.can_start_expr(k: TokKind) -> bool {
         .IntLit | .FloatLit | .CharLit | .ByteLit | .StrLit | .RawStrLit | .ByteStrLit | .KwTrue | .KwFalse
         | .Ident | .RawIdent | .KwSelfVal | .KwSelfTy | .KwSuper | .KwCrate | .ColonColon
         | .LParen | .LBracket | .LBrace | .Bang | .Minus | .Star | .And | .Or | .OrOr
-        | .KwIf | .KwWhile | .KwLoop | .KwFor | .KwMatch | .KwMove | .KwUnsafe | .KwReturn | .KwBreak | .KwContinue
+        | .KwIf | .KwWhile | .KwLoop | .KwFor | .KwMatch | .KwMove | .KwUnsafe | .KwConst | .KwReturn | .KwBreak | .KwContinue
         | .DotDot | .DotDotEq | .Lifetime => true
         _ => false
     }
@@ -262,6 +269,10 @@ pub fn Parser.parse_prefix_expr(mut p: Parser) -> u32 {
     if k is .KwUnsafe && p.peek_kind_at(1) is .LBrace {
         let _ = p.bump()
         return p.parse_block(true)
+    }
+    if k is .KwConst && p.peek_kind_at(1) is .LBrace {
+        let _ = p.bump()
+        return p.parse_block(false)
     }
     // Control flow
     if k is .KwIf {

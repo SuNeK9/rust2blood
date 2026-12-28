@@ -42,6 +42,7 @@ pub struct EmitCtx {
     pub diagnostics: Vec<str>
     pub temp_counter: u64
     pub assoc_consts: Set<str>
+    pub return_as_break: bool
     pub opts: TranspileOptions
 }
 
@@ -60,6 +61,7 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         diagnostics: []
         temp_counter: 0
         assoc_consts: Set.new<str>()
+        return_as_break: false
         opts: TranspileOptions {
             namespace_name: opts.namespace_name.clone()
             emit_tests: opts.emit_tests
@@ -236,7 +238,7 @@ pub fn emit_generics(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, range: IdRang
         if gp.bounds.start < gp.bounds.end {
             let braw = span_str(ast.src, gp.bounds)
             let btrim = braw.trim()
-            if !btrim.is_empty() && btrim != "Copy" && btrim != "Clone" && btrim != "Send" && btrim != "Sync" && btrim != "'static" {
+            if !btrim.is_empty() && btrim != "Clone" && btrim != "Send" && btrim != "Sync" && btrim != "'static" {
                 let first_bound = strip_lifetime_bounds(btrim)
                 if !first_bound.is_empty() {
                     ctx.out.push_str(": ")
@@ -599,6 +601,16 @@ priv fn eval_const_wide_pair(ast: Ast, expr_id: u32, wide_kind: i32) -> Option<(
     .None
 }
 
+pub fn strip_generic_args(s: str) -> str {
+    let idx = s.find("<") catch { NotFound => s.len() }
+    if idx < s.len() {
+        let head: view str = s[0..idx]
+        head.trim()
+    } else {
+        s.clone()
+    }
+}
+
 pub fn emit_const_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, c_id: u32) {
     if c_id.to_u64() >= ast.consts.len() {
         return
@@ -607,7 +619,7 @@ pub fn emit_const_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, c_id: u32) 
     ctx.push_doc(ast, cd.doc)
     let raw_name = span_str(ast.src, cd.name)
     let cname = if !ctx.current_self_ty.is_empty() {
-        "${ctx.current_self_ty}_${raw_name}"
+        "${strip_generic_args(ctx.current_self_ty)}_${raw_name}"
     } else {
         escape_blood_ident(raw_name)
     }
@@ -950,16 +962,17 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     let (line, _) = line_col(ast.src, fn_d.span.start)
     let raw_name = span_str(ast.src, fn_d.name)
     let is_pub = fn_d.vis is .Pub || fn_d.vis is .PubCrate || !trait_name.is_empty()
+    let owner_base = if owner_ty.is_empty() { "" } else { strip_generic_args(owner_ty) }
     let blood_name = if owner_ty.is_empty() {
         escape_blood_ident(raw_name)
     } else if trait_name == "Display" && raw_name == "fmt" {
-        "${owner_ty}.to_str"
+        "${owner_base}.to_str"
     } else if trait_name == "Default" && raw_name == "default" {
-        "${owner_ty}.default"
+        "${owner_base}.default"
     } else if trait_name == "From" && raw_name == "from" {
-        "${owner_ty}.from_val"
+        "${owner_base}.from_val"
     } else {
-        "${owner_ty}.${escape_blood_ident(raw_name)}"
+        "${owner_base}.${escape_blood_ident(raw_name)}"
     }
 
     let is_abi_numeric = false
@@ -1192,7 +1205,7 @@ pub fn transpile_ast(ast: Ast, opts: TranspileOptions) -> TranspileOutput {
         if ast.items[item_id.to_u64()].kind is .Impl(iid) {
             if iid.to_u64() < ast.impls.len() {
                 let imp = ast.impls[iid.to_u64()]
-                let tty = if imp.target_ty != NO_ID { map_rust_type(ast, sema, imp.target_ty) } else { "" }
+                let tty = if imp.target_ty != NO_ID { strip_generic_args(map_rust_type(ast, sema, imp.target_ty)) } else { "" }
                 if !tty.is_empty() {
                     for i in 0..imp.items.len {
                         let idx = (imp.items.start + i).to_u64()
