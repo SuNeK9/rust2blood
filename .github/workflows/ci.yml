@@ -1,0 +1,134 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  invariants:
+    name: Pure-Blood & Docs Invariants
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Assert Pure-Blood source tree (zero .c/.h and zero std.Unsafe)
+        run: |
+          set -eu
+          bad=$(git ls-files 'src/*.c' 'src/*.h' 'src/*.py' 'src/*.js')
+          if [ -n "$bad" ]; then
+            echo "Forbidden non-Blood source files under src/:" >&2
+            echo "$bad" >&2
+            exit 1
+          fi
+          if grep -rn 'std\.Unsafe' src/; then
+            echo "Forbidden std.Unsafe usage found in src/." >&2
+            exit 1
+          fi
+          echo "OK: src/ is 100% Pure Blood with 0 std.Unsafe."
+
+      - name: Assert repo-root Markdown links resolve
+        run: |
+          set -eu
+          fail=0
+          while IFS= read -r f; do
+            [ -f "$f" ] || continue
+            tmp_links=$(mktemp)
+            grep -oE '\]\(/[^)#[:space:]]+' "$f" | sed 's/^](//' > "$tmp_links" || true
+            while IFS= read -r target; do
+              [ -n "$target" ] || continue
+              case "$target" in
+                //*) continue ;;
+              esac
+              rel="${target#/}"
+              if [ ! -e "$rel" ]; then
+                echo "Broken repo-root link in $f: $target (missing $rel)" >&2
+                fail=1
+              fi
+            done < "$tmp_links"
+            rm -f "$tmp_links"
+          done <<EOF
+          $(git ls-files '*.md')
+          EOF
+          if [ "$fail" -ne 0 ]; then
+            exit 1
+          fi
+          echo "OK: all repo-root Markdown links resolve."
+
+  build-and-test:
+    name: Build, Test & Verify (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld git curl xz-utils ca-certificates
+
+      - name: Install Rust 1.101.0 (SHA-256 verified)
+        run: |
+          set -eu
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL https://static.rust-lang.org/dist/2026-12-24/rustc-1.101.0-x86_64-unknown-linux-gnu.tar.xz -o "$tmp/rustc.tar.xz"
+          echo "e4b015cbd2cc8abd44ab79e97f813e9f6053069ef1cb3093829d2f25e1a6baed  $tmp/rustc.tar.xz" | sha256sum -c -
+          curl -fsSL https://static.rust-lang.org/dist/2026-12-24/rust-std-1.101.0-x86_64-unknown-linux-gnu.tar.xz -o "$tmp/rust-std.tar.xz"
+          echo "6114df92459b012144a6cdefd7779549344a115cb145d55541a51cba7719b3b4  $tmp/rust-std.tar.xz" | sha256sum -c -
+          mkdir -p "$tmp/extract" "$HOME/.local/rust-1.101"
+          tar -xJf "$tmp/rustc.tar.xz" -C "$tmp/extract"
+          tar -xJf "$tmp/rust-std.tar.xz" -C "$tmp/extract"
+          sh "$tmp/extract/rustc-1.101.0-x86_64-unknown-linux-gnu/install.sh" --prefix="$HOME/.local/rust-1.101" --disable-ldconfig >/dev/null
+          sh "$tmp/extract/rust-std-1.101.0-x86_64-unknown-linux-gnu/install.sh" --prefix="$HOME/.local/rust-1.101" --disable-ldconfig >/dev/null
+          echo "$HOME/.local/rust-1.101/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/rust-1.101/bin/rustc" --version
+
+      - name: Install Blood 0.0.25 (SHA-256 verified)
+        run: |
+          set -eu
+          ver="0.0.25"
+          archive="blood-${ver}-linux-x86_64.tar.gz"
+          expected_sha="0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84"
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${ver}/${archive}" -o "$tmp/$archive"
+          echo "${expected_sha}  $tmp/${archive}" | sha256sum -c -
+          install_dir="$HOME/.local/blood"
+          rm -rf "$install_dir"
+          mkdir -p "$install_dir"
+          tar -xzf "$tmp/$archive" -C "$install_dir"
+          test -x "$install_dir/blood"
+          test -s "$install_dir/std-store/sysroot.k2"
+          echo "$install_dir" >> "$GITHUB_PATH"
+          echo "BLOOD_STD_STORE=$install_dir/std-store" >> "$GITHUB_ENV"
+          echo "BLOOD_CC=clang" >> "$GITHUB_ENV"
+          "$install_dir/blood" --version
+
+      - name: Run blood check, blood test, and release build
+        run: |
+          set -eu
+          blood check
+          blood test
+          blood build --release --opt 3 -o target/rust2blood
+          ./target/rust2blood --version
+
+      - name: Smoke-test CLI translation and differential verification
+        run: |
+          set -eu
+          ./target/rust2blood translate benches/medium_module.rs /tmp/ci-med --package --check --json
+          ./target/rust2blood translate benches/small_numeric.rs /tmp/ci-verify --verify --count 32 --seed 42 --json
+          ./target/rust2blood bench benches/medium_module.rs --iters 50

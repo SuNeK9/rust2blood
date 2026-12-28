@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="rust2blood: Pure-Blood Rust-to-Blood transpiler, multi-host C-ABI bridge, and differential verifier.">
+  <defs>
+    <linearGradient id="accent-flow" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#e07a3f"/>
+      <stop offset="52%" stop-color="#e51e3b"/>
+      <stop offset="100%" stop-color="#b8142c"/>
+    </linearGradient>
+    <linearGradient id="drop-main" x1="25%" y1="8%" x2="78%" y2="94%">
+      <stop offset="0%" stop-color="#ff546b"/>
+      <stop offset="38%" stop-color="#e51e3b"/>
+      <stop offset="100%" stop-color="#7c0c1d"/>
+    </linearGradient>
+    <linearGradient id="gear-rust" x1="15%" y1="10%" x2="88%" y2="90%">
+      <stop offset="0%" stop-color="#f29b5e"/>
+      <stop offset="48%" stop-color="#d4622b"/>
+      <stop offset="100%" stop-color="#8a3312"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="320" rx="12" fill="#090909"/>
+  <rect x="0.5" y="0.5" width="1199" height="319" rx="11.5" fill="none" stroke="#1f1f1f"/>
+
+  <!-- Geometric Rust-hex -> Crimson Blood droplet emblem -->
+  <g transform="translate(154 78)">
+    <!-- Faceted Rust hexagon (source) -->
+    <polygon points="44,8 78,28 78,68 44,88 10,68 10,28" fill="url(#gear-rust)"/>
+    <polygon points="44,8 78,28 44,48 10,28" fill="#f7b27c" opacity="0.28"/>
+    <polygon points="44,48 78,28 78,68 44,88" fill="#5c1e07" opacity="0.32"/>
+    <polygon points="44,24 64,36 64,60 44,72 24,60 24,36" fill="#090909"/>
+    <polygon points="44,34 55,41 55,55 44,62 33,55 33,41" fill="#e07a3f"/>
+
+    <!-- Transition chevrons -->
+    <path d="M 96 34 L 112 48 L 96 62" fill="none" stroke="url(#accent-flow)" stroke-width="5.5" stroke-linecap="square" stroke-linejoin="miter"/>
+    <path d="M 114 34 L 130 48 L 114 62" fill="none" stroke="#e51e3b" stroke-width="5.5" stroke-linecap="square" stroke-linejoin="miter"/>
+
+    <!-- Faceted Crimson Blood crystal drop (target) -->
+    <polygon points="172,4 206,56 172,94 138,56" fill="url(#drop-main)"/>
+    <polygon points="172,4 172,56 138,56" fill="#ff6b81" opacity="0.48"/>
+    <polygon points="172,56 206,56 172,94" fill="#6b0918" opacity="0.55"/>
+    <path d="M 172 4 L 172 94" stroke="#ff8295" stroke-width="1.2" opacity="0.45"/>
+  </g>
+
+  <!-- Crisp wordmark -->
+  <text x="414" y="156" fill="#f4f4f5" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-weight="800" font-size="76" letter-spacing="-1.5">rust<tspan fill="#e51e3b">2</tspan><tspan fill="#e51e3b">blood</tspan></text>
+
+  <!-- Accent underline -->
+  <rect x="416" y="176" width="490" height="3" rx="1.5" fill="url(#accent-flow)"/>
+
+  <!-- Monospace tagline -->
+  <text x="600" y="252" text-anchor="middle" fill="#a3a3a3" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="18">Rust-to-Blood transpiler, C-ABI bridge, and differential verifier in Pure Blood</text>
+</svg>
