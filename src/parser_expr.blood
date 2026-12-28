@@ -100,7 +100,7 @@ priv fn Parser.can_start_expr(k: TokKind) -> bool {
         .IntLit | .FloatLit | .CharLit | .ByteLit | .StrLit | .RawStrLit | .ByteStrLit | .KwTrue | .KwFalse
         | .Ident | .RawIdent | .KwSelfVal | .KwSelfTy | .KwSuper | .KwCrate | .ColonColon
         | .LParen | .LBracket | .LBrace | .Bang | .Minus | .Star | .And | .AndAnd | .Or | .OrOr
-        | .KwIf | .KwWhile | .KwLoop | .KwFor | .KwMatch | .KwMove | .KwUnsafe | .KwConst | .KwReturn | .KwBreak | .KwContinue
+        | .KwIf | .KwWhile | .KwLoop | .KwFor | .KwMatch | .KwMove | .KwUnsafe | .KwConst | .KwAsync | .KwReturn | .KwBreak | .KwContinue
         | .DotDot | .DotDotEq | .Lifetime | .Pound => true
         _ => false
     }
@@ -169,22 +169,26 @@ pub fn Parser.parse_prefix_expr(mut p: Parser) -> u32 {
         let operand = p.parse_expr(25)
         return p.ast.push_expr(Expr { kind: .Unary { op, operand }, span: p.span_from(start) })
     }
-    // Closures: `|x, y| body`, `|| body`, `move |x| body`
-    if k is .Or || k is .OrOr || (k is .KwMove && (p.peek_kind_at(1) is .Or || p.peek_kind_at(1) is .OrOr)) {
+    // Closures: `|x, y| body`, `|| body`, `move |x| body`, `const |x| body`, `async move |x| body`
+    if k is .Or || k is .OrOr || (k is .KwMove && (p.peek_kind_at(1) is .Or || p.peek_kind_at(1) is .OrOr))
+        || (k is .KwConst && (p.peek_kind_at(1) is .Or || p.peek_kind_at(1) is .OrOr || p.peek_kind_at(1) is .KwMove)) {
+        if k is .KwConst {
+            let _ = p.bump()
+        }
         return p.parse_closure_expr(start)
     }
-    // Qualified trait path `<Type as Trait>::Item` or `<Type>::Item`
-    if k is .Lt {
-        let _ = p.bump()
+    // Qualified trait path `<Type as Trait>::Item` or `<<F as Float>::Int as DInt>::H`
+    if k is .Lt || k is .Shl {
+        let _ = p.eat_angle_lt()
         let _ = p.parse_type()
         if p.eat(.KwAs) {
             let _ = p.parse_type()
         }
-        p.expect(.Gt, "expected `>` in qualified path expression")
+        p.eat_angle_gt()
         p.expect(.ColonColon, "expected `::` after `>` in qualified path expression")
         let _ = p.parse_path_span()
         let full_span = p.span_from(start)
-        let turbofish = if p.peek_kind() is .ColonColon && p.peek_kind_at(1) is .Lt {
+        let turbofish = if p.peek_kind() is .ColonColon && (p.peek_kind_at(1) is .Lt || p.peek_kind_at(1) is .Shl) {
             let _ = p.bump()
             p.parse_type_args()
         } else {
@@ -347,25 +351,38 @@ pub fn Parser.parse_prefix_expr(mut p: Parser) -> u32 {
     }
     if k is .KwAsync {
         let _ = p.bump()
+        let _ = p.eat(.KwMove)
         if p.peek_kind() is .LBrace {
             let blk = p.parse_block(false)
             return p.ast.push_expr(Expr { kind: .Unsupported { reason: p.ast.exprs[blk.to_u64()].span }, span: p.span_from(start) })
         }
+        if p.peek_kind() is .Or || p.peek_kind() is .OrOr {
+            let cl = p.parse_closure_expr(start)
+            return p.ast.push_expr(Expr { kind: .Unsupported { reason: p.ast.exprs[cl.to_u64()].span }, span: p.span_from(start) })
+        }
         return p.ast.push_expr(Expr { kind: .Unsupported { reason: p.span_from(start) }, span: p.span_from(start) })
     }
-    // Path / turbofish / macro call / struct literal
+    // Path / mid-path turbofish / macro call / struct literal
     if k is .ColonColon || Parser.is_path_segment_tok(k) {
         let path = p.parse_path_span()
         // Macro call `foo!(...)` / `vec![...]` / `foo!{...}`
         if p.eat(.Bang) {
             return p.parse_macro_call(start, path)
         }
-        // Turbofish `foo::<T, U>`
-        let turbofish = if p.peek_kind() is .ColonColon && p.peek_kind_at(1) is .Lt {
+        // Turbofish `foo::<T, U>` and mid-path `Type::<T>::method`
+        let turbofish = empty_range()
+        while p.peek_kind() is .ColonColon && (p.peek_kind_at(1) is .Lt || p.peek_kind_at(1) is .Shl) {
             let _ = p.bump()
-            p.parse_type_args()
-        } else {
-            empty_range()
+            turbofish = p.parse_type_args()
+            if p.eat(.ColonColon) {
+                let _ = p.parse_path_span()
+                path = p.span_from(start)
+                if p.eat(.Bang) {
+                    return p.parse_macro_call(start, path)
+                }
+            } else {
+                break
+            }
         }
         // Struct literal `Foo { a, b: 1, ..rest }` (suppressed inside if/while/for/match headers)
         if !p.no_struct_lit && p.peek_kind() is .LBrace {
@@ -466,6 +483,20 @@ pub fn Parser.parse_postfix(mut p: Parser, init: u32, start: u32) -> u32 {
             }
             if p.peek_kind() is .IntLit {
                 let ft = p.bump()
+                lhs = p.ast.push_expr(Expr { kind: .Field { target: lhs, field: tok_span(ft) }, span: p.span_from(start) })
+                continue
+            }
+            if p.peek_kind() is .FloatLit {
+                let ft = p.bump()
+                let ftxt = span_str(p.ast.src, tok_span(ft))
+                let dot_pos = ftxt.find(".") catch { NotFound => ftxt.len() }
+                if dot_pos > 0 && dot_pos + 1 < ftxt.len() {
+                    let s1 = Span { start: ft.start, end: ft.start + dot_pos.to_u32() }
+                    let s2 = Span { start: ft.start + dot_pos.to_u32() + 1, end: ft.end }
+                    lhs = p.ast.push_expr(Expr { kind: .Field { target: lhs, field: s1 }, span: p.span_from(start) })
+                    lhs = p.ast.push_expr(Expr { kind: .Field { target: lhs, field: s2 }, span: p.span_from(start) })
+                    continue
+                }
                 lhs = p.ast.push_expr(Expr { kind: .Field { target: lhs, field: tok_span(ft) }, span: p.span_from(start) })
                 continue
             }

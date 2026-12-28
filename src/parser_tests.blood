@@ -201,3 +201,29 @@ pub fn f(xs: &[&i32], cond: bool) -> bool {
     let ast = parse_rust(src)
     assert ast.parse_errors.len() == 0
 }
+
+test "parse rust 1.101 pass 3 edge cases" {
+    let src = """
+crate::thread_local! { pub static FOO: u32 = 0; }
+pub type CVarFn = unsafe extern "C" fn(fmt: *const u8, ...) -> i32;
+pub type HrtbFn = for<'a> fn(&'a str) -> &'a str;
+pub type NestedQ = Option<<I as Iterator>::Item>;
+impl<T> Foo for T {
+    default fn bar() {}
+}
+pub fn use_all(x: ((i32, i32), i32)) -> i32 {
+    #![allow(deprecated)]
+    unsafe trait LocalTr {}
+    unsafe impl LocalTr for i32 {}
+    union LocalU { a: i32, b: u32 }
+    let _p = NonNull::<u8>::dangling();
+    let _c = const || 1;
+    let _a = async move { 2 };
+    let _ac = async move || 3;
+    let _h = <<F as Float>::Int as DInt>::H;
+    x.0.0
+}
+"""
+    let ast = parse_rust(src)
+    assert ast.parse_errors.len() == 0
+}

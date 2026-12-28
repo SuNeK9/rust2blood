@@ -464,6 +464,19 @@ pub fn Parser.parse_generics(mut p: Parser) -> IdRange {
     p.ast.push_ids(ids)
 }
 
+pub fn Parser.eat_angle_lt(mut p: Parser) -> bool {
+    if p.eat(.Lt) {
+        return true
+    }
+    // Split `<<` token into two `<` tokens in place for nested qualified paths like Option<<I as Iterator>::Item>
+    if p.peek_kind() is .Shl && p.pos < p.toks.len() {
+        let t = p.toks[p.pos]
+        p.toks[p.pos] = Token { kind: .Lt, start: t.start + 1, end: t.end }
+        return true
+    }
+    false
+}
+
 pub fn Parser.eat_angle_gt(mut p: Parser) {
     if p.eat(.Gt) {
         return
@@ -504,7 +517,7 @@ pub fn Parser.skip_where_clause(mut p: Parser) {
 }
 
 pub fn Parser.parse_type_args(mut p: Parser) -> IdRange {
-    if !p.eat(.Lt) {
+    if !p.eat_angle_lt() {
         return empty_range()
     }
     let ids = Vec.new<u32>()
@@ -671,6 +684,13 @@ pub fn Parser.parse_type(mut p: Parser) -> u32 {
             let params = Vec.new<u32>()
             p.expect(.LParen, "expected `(` in fn pointer type")
             while !p.is_eof() && !(p.peek_kind() is .RParen) {
+                // C variadic `...` in fn pointer type
+                if p.peek_kind() is .DotDot && p.peek_kind_at(1) is .Dot {
+                    let _ = p.bump()
+                    let _ = p.bump()
+                    p.eat(.Comma)
+                    break
+                }
                 if (p.peek_kind() is .Ident || p.peek_kind() is .RawIdent || p.peek_kind() is .KwSelfVal) && p.peek_kind_at(1) is .Colon {
                     let _ = p.bump()
                     let _ = p.bump()
@@ -761,17 +781,23 @@ pub fn Parser.parse_type(mut p: Parser) -> u32 {
             span: p.span_from(start)
         })
     }
-    // Qualified trait path type `<T as Trait>::Item`
-    if k is .Lt {
+    // Higher-ranked `for<'a> fn(...)` / `for<'a> Trait`
+    if k is .KwFor && (p.peek_kind_at(1) is .Lt || p.peek_kind_at(1) is .Shl) {
         let _ = p.bump()
+        let _ = p.parse_generics()
+        return p.parse_type()
+    }
+    // Qualified trait path type `<T as Trait>::Item` or `<<T as A>::B as C>::D`
+    if k is .Lt || k is .Shl {
+        let _ = p.eat_angle_lt()
         let _ = p.parse_type()
         if p.eat(.KwAs) {
             let _ = p.parse_type()
         }
-        p.expect(.Gt, "expected `>` in qualified path type")
+        p.eat_angle_gt()
         p.expect(.ColonColon, "expected `::` after `>` in qualified path type")
         let tail = p.parse_path_span()
-        let args = if p.peek_kind() is .Lt {
+        let args = if p.peek_kind() is .Lt || p.peek_kind() is .Shl {
             p.parse_type_args()
         } else {
             empty_range()
@@ -790,9 +816,9 @@ pub fn Parser.parse_type(mut p: Parser) -> u32 {
             }
             return p.ast.push_ty(Ty { kind: .Infer, span: p.span_from(start) })
         }
-        let args = if p.peek_kind() is .Lt {
+        let args = if p.peek_kind() is .Lt || p.peek_kind() is .Shl {
             p.parse_type_args()
-        } else if p.peek_kind() is .ColonColon && p.peek_kind_at(1) is .Lt {
+        } else if p.peek_kind() is .ColonColon && (p.peek_kind_at(1) is .Lt || p.peek_kind_at(1) is .Shl) {
             let _ = p.bump()
             p.parse_type_args()
         } else {

@@ -38,6 +38,19 @@ pub fn Parser.parse_item(mut p: Parser) -> u32 {
                     let _ = p.bump()
                 }
             }
+            .Ident => {
+                // Contextual `default` specialization modifier before fn/const/type/unsafe/impl
+                if p.tok_text_view(p.peek()) == "default" {
+                    let n1 = p.peek_kind_at(1)
+                    if n1 is .KwFn || n1 is .KwConst || n1 is .KwType || n1 is .KwUnsafe || n1 is .KwImpl {
+                        let _ = p.bump()
+                    } else {
+                        break
+                    }
+                } else {
+                    break
+                }
+            }
             _ => {
                 break
             }
@@ -76,6 +89,23 @@ pub fn Parser.parse_item(mut p: Parser) -> u32 {
                     span: p.span_from(start)
                 })
                 return p.ast.push_item(Item { kind: .Use(uid), span: p.span_from(start) })
+            }
+            // Path-based macro item: `crate::thread_local! { ... }`
+            let path = p.parse_path_span()
+            if p.eat(.Bang) {
+                if p.peek_kind() is .Ident {
+                    let _ = p.bump()
+                }
+                match p.peek_kind() {
+                    .LParen => { p.skip_balanced(.LParen, .RParen); p.eat(.Semi) }
+                    .LBracket => { p.skip_balanced(.LBracket, .RBracket); p.eat(.Semi) }
+                    .LBrace => { p.skip_balanced(.LBrace, .RBrace) }
+                    _ => {}
+                }
+                return p.ast.push_item(Item {
+                    kind: .Unsupported(path)
+                    span: p.span_from(start)
+                })
             }
             p.error_here("unexpected `crate` at item position")
             p.skip_to_item_sync()
@@ -605,7 +635,7 @@ pub fn Parser.parse_block(mut p: Parser, is_unsafe: bool) -> u32 {
         if p.eat(.Semi) {
             continue
         }
-        if p.peek_kind() is .Pound && p.peek_kind_at(1) is .LBracket {
+        if p.peek_kind() is .Pound && (p.peek_kind_at(1) is .LBracket || p.peek_kind_at(1) is .Bang) {
             let _ = p.parse_attrs_and_docs()
             continue
         }
@@ -638,7 +668,12 @@ pub fn Parser.parse_block(mut p: Parser, is_unsafe: bool) -> u32 {
             continue
         }
         // Local item statement (skip inline `const { ... }` block expressions)
-        if (Parser.starts_item(k) || (k is .KwUnsafe && p.peek_kind_at(1) is .KwExtern)) && !(k is .KwConst && p.peek_kind_at(1) is .LBrace) {
+        let is_local_item = (Parser.starts_item(k)
+            || (k is .KwUnsafe && (p.peek_kind_at(1) is .KwExtern || p.peek_kind_at(1) is .KwImpl || p.peek_kind_at(1) is .KwTrait || p.peek_kind_at(1) is .KwFn))
+            || (k is .Ident && p.tok_text_view(p.peek()) == "union" && p.peek_kind_at(1) is .Ident)
+            || (k is .Ident && p.tok_text_view(p.peek()) == "default" && (p.peek_kind_at(1) is .KwFn || p.peek_kind_at(1) is .KwConst || p.peek_kind_at(1) is .KwType || p.peek_kind_at(1) is .KwUnsafe || p.peek_kind_at(1) is .KwImpl)))
+            && !(k is .KwConst && p.peek_kind_at(1) is .LBrace)
+        if is_local_item {
             let it = p.parse_item()
             if it != NO_ID {
                 let sid = p.ast.push_stmt(Stmt { kind: .Item { item: it }, span: p.ast.items[it.to_u64()].span })
