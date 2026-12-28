@@ -170,21 +170,40 @@ priv fn me_join_tokens(toks: Vec<str>) -> str {
 
 pub fn parse_macro_rules_def(src: str, span: Span, defining_crate: str, default_exported: bool) -> Option<MacroRuleDef> {
     let raw = span_str(src, span)
-    if !raw.contains("macro_rules") {
+    if !raw.contains("macro_rules") && !raw.contains("macro ") {
         return .None
     }
     let toks = me_lex_strs(raw)
     let n = toks.len()
     let is_exported = default_exported
+    let is_decl_macro = false
     let i: u64 = 0
     let name = ""
+    let has_pub = false
+    let has_pub_restricted = false
     while i < n {
         if toks[i] == "macro_export" {
             is_exported = true
         }
+        if toks[i] == "pub" {
+            has_pub = true
+            if i + 1 < n && toks[i + 1] == "(" {
+                has_pub_restricted = true
+            }
+        }
         if toks[i] == "macro_rules" && i + 3 < n && toks[i + 1] == "!" {
             name = toks[i + 2].clone()
             i += 3
+            break
+        }
+        // Rust Declarative Macros 2.0 (RFC 1584): `[pub[(vis)]] macro <name> { ... }` or `macro <name>(...) { ... }`
+        if toks[i] == "macro" && i + 2 < n && me_is_ident_tok(toks[i + 1]) {
+            name = toks[i + 1].clone()
+            if has_pub && !has_pub_restricted {
+                is_exported = true
+            }
+            is_decl_macro = true
+            i += 2
             break
         }
         i += 1
@@ -192,39 +211,55 @@ pub fn parse_macro_rules_def(src: str, span: Span, defining_crate: str, default_
     if name.is_empty() || i >= n || !me_is_open_delim(toks[i]) {
         return .None
     }
-    let body_end = me_find_balanced_end(toks, i, n)
-    if body_end <= i || body_end >= n {
-        return .None
-    }
     let arms: Vec<MacroArm> = []
-    let p = i + 1
-    while p < body_end {
-        if !me_is_open_delim(toks[p]) {
-            p += 1
-            continue
+    if is_decl_macro && (toks[i] == "(" || toks[i] == "[") {
+        // Single-arm shorthand: `pub macro foo($x:expr) { $x + 1 }`
+        let m_end = me_find_balanced_end(toks, i, n)
+        if m_end >= n || m_end + 1 >= n || !me_is_open_delim(toks[m_end + 1]) {
+            return .None
         }
-        let m_end = me_find_balanced_end(toks, p, body_end)
-        if m_end >= body_end {
-            break
+        let matcher = me_tok_slice(toks, i + 1, m_end)
+        let t_start = m_end + 1
+        let t_end = me_find_balanced_end(toks, t_start, n)
+        if t_end >= n {
+            return .None
         }
-        let matcher = me_tok_slice(toks, p + 1, m_end)
-        p = m_end + 1
-        if p >= body_end || toks[p] != "=>" {
-            break
-        }
-        p += 1
-        if p >= body_end || !me_is_open_delim(toks[p]) {
-            break
-        }
-        let t_end = me_find_balanced_end(toks, p, body_end)
-        if t_end >= body_end {
-            break
-        }
-        let template = me_tok_slice(toks, p + 1, t_end)
+        let template = me_tok_slice(toks, t_start + 1, t_end)
         arms.push(MacroArm { matcher, template })
-        p = t_end + 1
-        if p < body_end && toks[p] == ";" {
+    } else {
+        let body_end = me_find_balanced_end(toks, i, n)
+        if body_end <= i || body_end >= n {
+            return .None
+        }
+        let p = i + 1
+        while p < body_end {
+            if !me_is_open_delim(toks[p]) {
+                p += 1
+                continue
+            }
+            let m_end = me_find_balanced_end(toks, p, body_end)
+            if m_end >= body_end {
+                break
+            }
+            let matcher = me_tok_slice(toks, p + 1, m_end)
+            p = m_end + 1
+            if p >= body_end || toks[p] != "=>" {
+                break
+            }
             p += 1
+            if p >= body_end || !me_is_open_delim(toks[p]) {
+                break
+            }
+            let t_end = me_find_balanced_end(toks, p, body_end)
+            if t_end >= body_end {
+                break
+            }
+            let template = me_tok_slice(toks, p + 1, t_end)
+            arms.push(MacroArm { matcher, template })
+            p = t_end + 1
+            if p < body_end && (toks[p] == ";" || toks[p] == ",") {
+                p += 1
+            }
         }
     }
     if arms.is_empty() {

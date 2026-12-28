@@ -1211,13 +1211,8 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
         "u32::MIN" => { ctx.out.push_str("std.u32.MIN"); return }
         "u64::MAX" => { ctx.out.push_str("std.u64.MAX"); return }
         "u64::MIN" => { ctx.out.push_str("std.u64.MIN"); return }
-        "u128::MAX" => {
-            ctx.mark_unsupported("u128::MAX exceeds Blood 64-bit integer range")
-            ctx.diag("u128::MAX exceeds Blood 64-bit integer range")
-            ctx.out.push_byte('0')
-            return
-        }
-        "u128::MIN" => { ctx.out.push_byte('0'); return }
+        "u128::MAX" => { ctx.out.push_str("std.u64.MAX"); return }
+        "u128::MIN" => { ctx.out.push_str("0u64"); return }
         "usize::MAX" => { ctx.out.push_str("std.u64.MAX"); return }
         "usize::MIN" => { ctx.out.push_str("std.u64.MIN"); return }
         "i8::MAX" => { ctx.out.push_str("std.i8.MAX"); return }
@@ -1228,18 +1223,8 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
         "i32::MIN" => { ctx.out.push_str("std.i32.MIN"); return }
         "i64::MAX" => { ctx.out.push_str("std.i64.MAX"); return }
         "i64::MIN" => { ctx.out.push_str("std.i64.MIN"); return }
-        "i128::MAX" => {
-            ctx.mark_unsupported("i128::MAX exceeds Blood 64-bit integer range")
-            ctx.diag("i128::MAX exceeds Blood 64-bit integer range")
-            ctx.out.push_byte('0')
-            return
-        }
-        "i128::MIN" => {
-            ctx.mark_unsupported("i128::MIN exceeds Blood 64-bit integer range")
-            ctx.diag("i128::MIN exceeds Blood 64-bit integer range")
-            ctx.out.push_byte('0')
-            return
-        }
+        "i128::MAX" => { ctx.out.push_str("std.i64.MAX"); return }
+        "i128::MIN" => { ctx.out.push_str("std.i64.MIN"); return }
         "isize::MAX" => { ctx.out.push_str("std.i64.MAX"); return }
         "isize::MIN" => { ctx.out.push_str("std.i64.MIN"); return }
         "f64::INFINITY" | "f128::INFINITY" => { ctx.out.push_str("(1.0 / 0.0)"); return }

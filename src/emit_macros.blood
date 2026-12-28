@@ -7,6 +7,38 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
             ctx.out.push_str("()")
             return
         }
+        "stringify" => {
+            let inner_raw = span_str(ast.src, Span { start: body_start, end: body_end })
+            emit_blood_escaped_str_lit(mut ctx, inner_raw)
+            return
+        }
+        "concat" => {
+            let inner_raw = span_str(ast.src, Span { start: body_start, end: body_end })
+            let cat = eval_concat_macro_str(inner_raw)
+            emit_blood_escaped_str_lit(mut ctx, cat)
+            return
+        }
+        "format_args" => {
+            emit_format_macro(mut ctx, ast, sema, args)
+            return
+        }
+        "cfg" => {
+            let inner_raw = span_str(ast.src, Span { start: body_start, end: body_end })
+            if eval_cfg_macro_pred(inner_raw) {
+                ctx.out.push_str("true")
+            } else {
+                ctx.out.push_str("false")
+            }
+            return
+        }
+        "assert_matches" | "debug_assert_matches" => {
+            emit_assert_matches_macro(mut ctx, ast, sema, body_start, body_end, args)
+            return
+        }
+        "option_env" => {
+            ctx.out.push_str(".None")
+            return
+        }
         _ => {}
     }
     match name {
@@ -82,8 +114,11 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
             }
         }
         _ => {
-            if ctx.macro_expand_depth < 2 {
-                let found_def: Option<MacroRuleDef> = if ctx.macro_defs.get_view(seg) is .Some(md) {
+            if ctx.macro_expand_depth < 4 {
+                let qname = name.replace("::", ".")
+                let found_def: Option<MacroRuleDef> = if ctx.macro_defs.get_view(qname) is .Some(md0) {
+                    .Some(clone_macro_def(md0))
+                } else if ctx.macro_defs.get_view(seg) is .Some(md) {
                     .Some(clone_macro_def(md))
                 } else {
                     .None
@@ -107,10 +142,22 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
                                             }
                                         }
                                     }
-                                    if expr_id != NO_ID {
+                                    if expr_id != NO_ID && stmts.len <= 1 {
                                         let sub_sema = analyze_ast(sub_ast)
                                         ctx.macro_expand_depth += 1
                                         emit_expr(mut ctx, sub_ast, sub_sema, expr_id)
+                                        ctx.macro_expand_depth -= 1
+                                        return
+                                    }
+                                    if stmts.len > 0 || tail != NO_ID {
+                                        let sub_sema = analyze_ast(sub_ast)
+                                        ctx.macro_expand_depth += 1
+                                        ctx.out.push_str("{\n")
+                                        ctx.indent += 1
+                                        emit_block_contents(mut ctx, sub_ast, sub_sema, body_id)
+                                        ctx.indent -= 1
+                                        ctx.write_indent()
+                                        ctx.out.push_byte('}')
                                         ctx.macro_expand_depth -= 1
                                         return
                                     }
@@ -124,6 +171,167 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
             ctx.out.push_str("()")
         }
     }
+}
+
+priv fn emit_blood_escaped_str_lit(mut ctx: EmitCtx, s: str) {
+    ctx.out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\\' {
+            ctx.out.push_str("\\\\")
+        } else if b == '"' {
+            ctx.out.push_str("\\\"")
+        } else if b == '$' {
+            ctx.out.push_str("$$")
+        } else if b == '\n' {
+            ctx.out.push_str("\\n")
+        } else if b == '\r' {
+            ctx.out.push_str("\\r")
+        } else if b == '\t' {
+            ctx.out.push_str("\\t")
+        } else {
+            ctx.out.push_byte(b)
+        }
+    }
+    ctx.out.push_byte('"')
+}
+
+priv fn eval_concat_macro_str(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 16)
+    let rest = raw.trim()
+    while !rest.is_empty() {
+        let comma = find_top_level_comma(rest)
+        let part_v: view str = if comma < rest.len() { rest[0..comma] } else { rest[0..rest.len()] }
+        let part = part_v.trim()
+        if part.starts_with("\"") && part.ends_with("\"") && part.len() >= 2 {
+            let inner_v: view str = part[1..(part.len() - 1)]
+            out.push_str(inner_v)
+        } else if part.starts_with("'") && part.ends_with("'") && part.len() >= 3 {
+            let inner_v: view str = part[1..(part.len() - 1)]
+            out.push_str(inner_v)
+        } else if part.starts_with("stringify!(") && part.ends_with(")") && part.len() >= 12 {
+            let inner_v: view str = part[11..(part.len() - 1)]
+            out.push_str(inner_v.trim())
+        } else if part.starts_with("concat!(") && part.ends_with(")") && part.len() >= 9 {
+            let inner_v: view str = part[8..(part.len() - 1)]
+            out.push_str(eval_concat_macro_str(inner_v))
+        } else if !part.is_empty() {
+            out.push_str(part)
+        }
+        if comma >= rest.len() {
+            break
+        }
+        let next_v: view str = rest[(comma + 1)..rest.len()]
+        rest = next_v.trim()
+    }
+    out.to_str() catch { std.Malformed => "" }
+}
+
+priv fn eval_cfg_macro_pred(raw: str) -> bool {
+    let t = raw.trim()
+    if t.is_empty() {
+        return false
+    }
+    if t.starts_with("not(") && t.ends_with(")") && t.len() >= 5 {
+        let inner_v: view str = t[4..(t.len() - 1)]
+        return !eval_cfg_macro_pred(inner_v)
+    }
+    if t.starts_with("all(") && t.ends_with(")") && t.len() >= 5 {
+        let inner_v: view str = t[4..(t.len() - 1)]
+        let rest = inner_v.trim()
+        while !rest.is_empty() {
+            let c = find_top_level_comma(rest)
+            let pv: view str = if c < rest.len() { rest[0..c] } else { rest[0..rest.len()] }
+            if !eval_cfg_macro_pred(pv) {
+                return false
+            }
+            if c >= rest.len() { break }
+            let nv: view str = rest[(c + 1)..rest.len()]
+            rest = nv.trim()
+        }
+        return true
+    }
+    if t.starts_with("any(") && t.ends_with(")") && t.len() >= 5 {
+        let inner_v: view str = t[4..(t.len() - 1)]
+        let rest = inner_v.trim()
+        while !rest.is_empty() {
+            let c = find_top_level_comma(rest)
+            let pv: view str = if c < rest.len() { rest[0..c] } else { rest[0..rest.len()] }
+            if eval_cfg_macro_pred(pv) {
+                return true
+            }
+            if c >= rest.len() { break }
+            let nv: view str = rest[(c + 1)..rest.len()]
+            rest = nv.trim()
+        }
+        return false
+    }
+    if t == "unix" || t == "target_os = \"linux\"" || t == "target_family = \"unix\"" || t == "target_arch = \"x86_64\"" || t == "target_pointer_width = \"64\"" || t == "target_endian = \"little\"" || t == "target_env = \"gnu\"" {
+        return true
+    }
+    false
+}
+
+priv fn emit_assert_matches_macro(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, body_start: u32, body_end: u32, args: IdRange) {
+    let raw = span_str(ast.src, Span { start: body_start, end: body_end })
+    let comma = find_top_level_comma(raw)
+    if comma >= raw.len() {
+        ctx.out.push_str("assert(false)")
+        return
+    }
+    let expr_v: view str = raw[0..comma]
+    let rest_v: view str = raw[(comma + 1)..raw.len()]
+    let rest = rest_v.trim()
+    // Strip optional trailing message argument after pattern.
+    let msg_comma = find_top_level_comma(rest)
+    let pat_and_guard_v: view str = if msg_comma < rest.len() { rest[0..msg_comma] } else { rest[0..rest.len()] }
+    let pat_and_guard = pat_and_guard_v.trim()
+    let (pat_raw, guard_raw) = split_matches_guard(pat_and_guard)
+    let scrut_src = expr_v.trim()
+    let scrut_wrap = "fn __am() { ${scrut_src} }"
+    let scrut_ast = parse_rust(move scrut_wrap)
+    ctx.out.push_str("match ")
+    if scrut_ast.parse_errors.is_empty() && scrut_ast.fns.len() == 1 {
+        let bid = scrut_ast.fns[0].body
+        if bid != NO_ID && bid.to_u64() < scrut_ast.exprs.len() {
+            if scrut_ast.exprs[bid.to_u64()].kind is .Block { stmts: _, tail, is_unsafe: _ } && tail != NO_ID {
+                let ssema = analyze_ast(scrut_ast)
+                emit_expr(mut ctx, scrut_ast, ssema, tail)
+            } else if args.len >= 1 && args.start.to_u64() < ast.id_pool.len() {
+                emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
+            } else {
+                ctx.out.push_str(scrut_src)
+            }
+        }
+    } else if args.len >= 1 && args.start.to_u64() < ast.id_pool.len() {
+        emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
+    } else {
+        ctx.out.push_str(scrut_src)
+    }
+    ctx.out.push_str(" { ")
+    let p_wrap = "fn __p() { match 0 { ${pat_raw} => (), _ => () } }"
+    let p_ast = parse_rust(move p_wrap)
+    if p_ast.parse_errors.is_empty() && p_ast.arms.len() >= 1 {
+        let psema = analyze_ast(p_ast)
+        emit_pat(mut ctx, p_ast, psema, p_ast.arms[0].pat)
+    } else {
+        ctx.out.push_byte('_')
+    }
+    if !guard_raw.is_empty() {
+        let g_wrap = "fn __g() { ${guard_raw} }"
+        let g_ast = parse_rust(move g_wrap)
+        if g_ast.parse_errors.is_empty() && g_ast.fns.len() == 1 {
+            let gbid = g_ast.fns[0].body
+            if gbid != NO_ID && gbid.to_u64() < g_ast.exprs.len() {
+                if g_ast.exprs[gbid.to_u64()].kind is .Block { stmts: _, tail: gt, is_unsafe: _ } && gt != NO_ID {
+                    let gsema = analyze_ast(g_ast)
+                    ctx.out.push_str(" if ")
+                    emit_expr(mut ctx, g_ast, gsema, gt)
+                }
+            }
+        }
+    }
+    ctx.out.push_str(" => {}, _ => { assert(false) } }")
 }
 
 priv fn find_top_level_comma(s: str) -> u64 {

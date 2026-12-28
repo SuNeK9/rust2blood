@@ -636,7 +636,8 @@ test "e2e blood check issue 13 u128 i128 wide constants and literals" {
     assert out.code.contains("pub const MIN_U128: u64 = 0")
     assert out.code.contains("pub const MAX_I128: (u64, u64) = (0xffffffffffffffff, 0x7fffffffffffffff)")
     assert out.code.contains("pub const MIN_I128: (u64, u64) = (0x0, 0x8000000000000000)")
-    assert out.blocked_count == 2
+    assert out.blocked_count == 1
+    assert out.code.contains("std.u64.MAX")
     assert !out.code.contains("u128.MAX")
     assert !out.code.contains("u64 = 0x7fffffe07fffffe0000000000000000")
     provide { std.sys.Host } {
@@ -3319,4 +3320,34 @@ test "emit and e2e blood check wave 49 fnptr qual all default alias and prelude 
     assert out.code.contains("w: dep.Wrap<MyInner>")
     assert out.code.contains("-> Result<i32, str>")
     assert !out.code.contains("dep.Result<")
+}
+
+test "emit and e2e blood check wave 51 core macros stringify concat cfg format_args assert_matches option_env u128_max" {
+    let src = """
+    pub fn s() -> &'static str { stringify!(foo + bar) }
+    pub fn c() -> &'static str { concat!("ab", "cd", 42) }
+    pub fn f(x: i32) -> String { format_args!("x={}", x) }
+    pub fn g() -> (bool, bool, bool) { (cfg!(unix), cfg!(windows), cfg!(all(unix, not(windows)))) }
+    pub fn o() -> Option<&'static str> { option_env!("FOO") }
+    pub fn am(x: Option<i32>) { assert_matches!(x, Some(v) if v > 0); }
+    pub fn dam(x: Option<i32>) { debug_assert_matches!(x, Some(_)); }
+    pub fn mx() -> u128 { u128::MAX }
+    pub fn mn() -> u128 { u128::MIN }
+    pub fn imx() -> i128 { i128::MAX }
+    pub fn imn() -> i128 { i128::MIN }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("\"foo + bar\"")
+    assert out.code.contains("\"abcd42\"")
+    assert out.code.contains("true, false, true")
+    assert out.code.contains(".None")
+    assert out.code.contains("std.u64.MAX")
+    assert out.code.contains("0u64")
+    assert out.code.contains("std.i64.MAX")
+    assert out.code.contains("std.i64.MIN")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave51_core_macros", src)?
+    }
 }

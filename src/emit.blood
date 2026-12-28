@@ -3634,24 +3634,14 @@ priv fn emit_item(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, item_id: u32, mu
                 emit_extern_block_stubs(mut ctx, full_raw)
                 return
             }
-            if ctx.macro_expand_depth < 3 {
+            if ctx.macro_expand_depth < 4 {
                 if extract_macro_call_parts(ast.src, it.span) is .Some((mname, args_src)) {
-                    let found_def: Option<MacroRuleDef> = if ctx.macro_defs.get_view(mname) is .Some(md) {
-                        let arms_copy: Vec<MacroArm> = []
-                        for ai in 0..md.arms.len() {
-                            let ma = md.arms[ai]
-                            let m_copy: Vec<str> = []
-                            let t_copy: Vec<str> = []
-                            for mi in 0..ma.matcher.len() { m_copy.push(ma.matcher[mi].clone()) }
-                            for ti in 0..ma.template.len() { t_copy.push(ma.template[ti].clone()) }
-                            arms_copy.push(MacroArm { matcher: m_copy, template: t_copy })
-                        }
-                        .Some(MacroRuleDef {
-                            name: md.name.clone(),
-                            defining_crate: md.defining_crate.clone(),
-                            is_exported: md.is_exported,
-                            arms: arms_copy,
-                        })
+                    let qmname = mname.replace("::", ".")
+                    let mleaf = strip_self_prefix(mname)
+                    let found_def: Option<MacroRuleDef> = if ctx.macro_defs.get_view(qmname) is .Some(md0) {
+                        .Some(clone_macro_def(md0))
+                    } else if ctx.macro_defs.get_view(mleaf) is .Some(md) {
+                        .Some(clone_macro_def(md))
                     } else {
                         .None
                     }

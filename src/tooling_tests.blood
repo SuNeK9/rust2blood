@@ -1344,3 +1344,35 @@ test "e2e wave 50 large crate split across workers bit identical" {
         }
     }
 }
+
+test "e2e wave 51 macros 2 0 pub macro multi arm shorthand qualified and stmt macro" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave51_macros2_test"
+        let in_dir = "${base}/in"
+        let out_dir = "${base}/out"
+        let a_src = "${in_dir}/crate_a/src"
+        let b_src = "${in_dir}/crate_b/src"
+        let c_src = "${in_dir}/crate_c/src"
+        std.sys.Fs.make_dir_all(a_src) catch { _ => {} }
+        std.sys.Fs.make_dir_all(b_src) catch { _ => {} }
+        std.sys.Fs.make_dir_all(c_src) catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[workspace]\nmembers = [\"crate_a\", \"crate_b\", \"crate_c\"]\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_a/Cargo.toml", "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\n") catch { _ => {} }
+        std.sys.write_text("${a_src}/lib.rs", "pub fn bug_impl(s: str) -> i32 { s.len() as i32 }\npub macro my_bug { () => (my_bug!(\"default\")), ($$($$arg:tt)+) => (crate_a::bug_impl(std::format_args!($$($$arg)+))), }\npub macro my_add_one($$x:expr) { $$x + 1 }\n#[macro_export]\nmacro_rules! walk_all { ($$v:expr, $$l:expr) => { for x in $$l { $$v.push(x); } }; }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_b/Cargo.toml", "[package]\nname = \"crate_b\"\nversion = \"0.1.0\"\n[dependencies]\ncrate_a = { path = \"../crate_a\" }\n") catch { _ => {} }
+        std.sys.write_text("${b_src}/lib.rs", "pub fn passthrough(x: i32) -> i32 { x }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_c/Cargo.toml", "[package]\nname = \"crate_c\"\nversion = \"0.1.0\"\n[dependencies]\ncrate_b = { path = \"../crate_b\" }\n") catch { _ => {} }
+        std.sys.write_text("${c_src}/lib.rs", "pub fn run_all(items: Vec<i32>) -> i32 {\n    let n: i32 = 1;\n    let a = my_bug!();\n    let b = crate_a::my_bug!(\"x={}\", n);\n    let c = my_add_one!(41);\n    let mut out: Vec<i32> = Vec::new();\n    walk_all!(out, items);\n    a + b + c + (out.len() as i32)\n}\n") catch { _ => {} }
+
+        let rep = run_workspace(in_dir, out_dir, WorkspaceOptions {
+            namespace_name: "ws_root",
+            check: true,
+        }) catch { _ => { assert false; return } }
+        let code_c = std.sys.Fs.read_text("${out_dir}/crate_c/src/lib.blood") catch { _ => "" }
+        assert code_c.contains("crate_a.bug_impl(")
+        assert code_c.contains("41 + 1")
+        assert code_c.contains("for x in items")
+        assert rep.total_blocked == 0
+        assert rep.check_ok
+    }
+}
