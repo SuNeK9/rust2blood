@@ -524,6 +524,52 @@ pub fn Parser.parse_type_args(mut p: Parser) -> IdRange {
             }
             continue
         }
+        // Const-generic arguments: `4`, `-1`, `true`, `false`, `'a'`, `{ 1 + 2 }`
+        let pk = p.peek_kind()
+        if pk is .IntLit || pk is .KwTrue || pk is .KwFalse || pk is .CharLit {
+            let sp = tok_span(p.bump())
+            ids.push(p.ast.push_ty(Ty { kind: .Path { path: sp, args: empty_range() }, span: sp }))
+            if !p.eat(.Comma) {
+                break
+            }
+            continue
+        }
+        if pk is .Minus && p.peek_kind_at(1) is .IntLit {
+            let st = p.bump().start
+            let en = p.bump().end
+            let sp = Span { start: st, end: en }
+            ids.push(p.ast.push_ty(Ty { kind: .Path { path: sp, args: empty_range() }, span: sp }))
+            if !p.eat(.Comma) {
+                break
+            }
+            continue
+        }
+        if pk is .LBrace {
+            let st = p.peek().start
+            let en = st
+            let depth: u64 = 0
+            while !p.is_eof() {
+                let bk = p.peek_kind()
+                if bk is .LBrace {
+                    depth += 1
+                    en = p.bump().end
+                } else if bk is .RBrace {
+                    depth -= 1
+                    en = p.bump().end
+                    if depth == 0 {
+                        break
+                    }
+                } else {
+                    en = p.bump().end
+                }
+            }
+            let sp = Span { start: st, end: en }
+            ids.push(p.ast.push_ty(Ty { kind: .Path { path: sp, args: empty_range() }, span: sp }))
+            if !p.eat(.Comma) {
+                break
+            }
+            continue
+        }
         let t = p.parse_type()
         ids.push(t)
         if !p.eat(.Comma) {

@@ -851,6 +851,9 @@ priv fn scan_expr(ast: Ast, expr_id: u32, mut facts: BodyFacts) {
             scan_expr(ast, then_br, mut facts)
             scan_expr(ast, else_br, mut facts)
         }
+        .IsPat { pat: _, scrutinee } => {
+            scan_expr(ast, scrutinee, mut facts)
+        }
         .While { label: _, cond, body } => {
             scan_expr(ast, cond, mut facts)
             scan_expr(ast, body, mut facts)

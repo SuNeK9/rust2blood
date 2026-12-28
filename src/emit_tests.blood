@@ -849,3 +849,72 @@ test "e2e blood check issue 18 outer attrs on stmts blocks arms fields" {
         check_emitted_pkg("issue18_outer_attrs", src)?
     }
 }
+
+test "e2e blood check issue 19 const generic turbofish" {
+    let src = """
+    pub fn take_n<const N: usize>(x: usize) -> usize { x + N }
+    pub fn use_n(x: usize) -> usize { take_n::<4>(x) }
+    pub fn use_expr(x: usize) -> usize { take_n::<{ 1 + 2 }>(x) }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.translated_count == 3
+    assert out.blocked_count == 0
+    assert out.code.contains("pub fn take_n(N: u64, x: u64) -> u64")
+    assert out.code.contains("take_n(4, x)")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue19_const_generic", src)?
+    }
+}
+
+test "e2e blood check issue 20 if while let chains" {
+    let src = """
+    pub fn both(a: Option<i32>, b: Option<i32>) -> i32 {
+        if let Some(x) = a && let Some(y) = b { x + y } else { 0 }
+    }
+
+    pub fn both_cond(a: Option<i32>, b: Option<i32>, ok: bool) -> i32 {
+        if ok && let Some(x) = a && x > 0 && let Some(y) = b { x + y } else { 0 }
+    }
+
+    pub fn drain_pair(a: Option<i32>, b: Option<i32>) -> i32 {
+        let mut sum = 0;
+        while let Some(x) = a && let Some(y) = b {
+            sum += x + y;
+            break;
+        }
+        sum
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.translated_count == 3
+    assert out.blocked_count == 0
+    assert out.code.contains("is .Some(x) && b is .Some(y)")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue20_let_chains", src)?
+    }
+}
+
+test "e2e blood check issue 21 underscore type placeholder" {
+    let src = """
+    pub fn make(xs: &[i32]) -> Vec<i32> {
+        let out: Vec<_> = xs.iter().map(|&x| x + 1).collect();
+        out
+    }
+
+    pub fn wrap_opt(x: i32) -> Option<i32> {
+        let v: Option<_> = Some(x);
+        v
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.translated_count == 2
+    assert out.blocked_count == 0
+    assert !out.code.contains("Vec<_>")
+    assert !out.code.contains("Option<_>")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue21_infer_type", src)?
+    }
+}

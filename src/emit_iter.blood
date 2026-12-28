@@ -155,6 +155,7 @@ priv fn expr_has_return(ast: Ast, expr_id: u32) -> bool {
         .IfLet { pat: _, scrutinee, then_br, else_br } => {
             expr_has_return(ast, scrutinee) || expr_has_return(ast, then_br) || expr_has_return(ast, else_br)
         }
+        .IsPat { pat: _, scrutinee } => expr_has_return(ast, scrutinee)
         .Match { scrutinee, arms } => {
             if expr_has_return(ast, scrutinee) {
                 return true

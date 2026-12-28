@@ -28,6 +28,58 @@ pub fn emit_block_contents(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id
     }
 }
 
+priv fn type_has_infer(ast: Ast, ty_id: u32) -> bool {
+    if ty_id == NO_ID || ty_id.to_u64() >= ast.tys.len() {
+        return false
+    }
+    match ast.tys[ty_id.to_u64()].kind {
+        .Infer => true
+        .Path { path: _, args } => {
+            for i in 0..args.len {
+                let idx = (args.start + i).to_u64()
+                if idx < ast.id_pool.len() && type_has_infer(ast, ast.id_pool[idx]) {
+                    return true
+                }
+            }
+            false
+        }
+        .Ref { is_mut: _, inner } => type_has_infer(ast, inner)
+        .Slice { elem } => type_has_infer(ast, elem)
+        .Array { elem, len_expr: _ } => type_has_infer(ast, elem)
+        .Tuple { elems } => {
+            for i in 0..elems.len {
+                let idx = (elems.start + i).to_u64()
+                if idx < ast.id_pool.len() && type_has_infer(ast, ast.id_pool[idx]) {
+                    return true
+                }
+            }
+            false
+        }
+        .FnPtr { params, ret, is_fn_ptr: _ } => {
+            for i in 0..params.len {
+                let idx = (params.start + i).to_u64()
+                if idx < ast.id_pool.len() && type_has_infer(ast, ast.id_pool[idx]) {
+                    return true
+                }
+            }
+            type_has_infer(ast, ret)
+        }
+        .RawPtr { is_mut: _, inner } => type_has_infer(ast, inner)
+        _ => false
+    }
+}
+
+priv fn is_const_generic_arg_text(raw: str) -> bool {
+    if raw.is_empty() {
+        return false
+    }
+    if raw == "true" || raw == "false" {
+        return true
+    }
+    let b0 = raw.byte(0)
+    (b0 >= '0' && b0 <= '9') || b0 == '-' || b0 == '{' || b0 == '\''
+}
+
 pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
     if stmt_id == NO_ID || stmt_id.to_u64() >= ast.stmts.len() {
         return
@@ -38,7 +90,7 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
             ctx.write_indent()
             ctx.out.push_str("let ")
             emit_pat(mut ctx, ast, sema, pat)
-            if ty != NO_ID {
+            if ty != NO_ID && !type_has_infer(ast, ty) {
                 ctx.out.push_str(": ")
                 ctx.emit_type(ast, sema, ty)
             }
@@ -342,6 +394,11 @@ pub fn emit_expr(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32) {
         }
         .If { cond, then_br, else_br } => emit_if(mut ctx, ast, sema, cond, then_br, else_br)
         .IfLet { pat, scrutinee, then_br, else_br } => emit_if_let(mut ctx, ast, sema, pat, scrutinee, then_br, else_br)
+        .IsPat { pat, scrutinee } => {
+            emit_expr(mut ctx, ast, sema, scrutinee)
+            ctx.out.push_str(" is ")
+            emit_pat(mut ctx, ast, sema, pat)
+        }
         .While { label: _, cond, body } => emit_while(mut ctx, ast, sema, cond, body)
         .WhileLet { label: _, pat, scrutinee, body } => emit_while_let(mut ctx, ast, sema, pat, scrutinee, body)
         .Loop { label: _, body } => emit_loop(mut ctx, ast, sema, body)
@@ -969,6 +1026,32 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
     }
     emit_expr(mut ctx, ast, sema, callee)
     ctx.out.push_byte('(')
+    let prepended: u64 = 0
+    if callee.to_u64() < ast.exprs.len() && ast.exprs[callee.to_u64()].kind is .Path { path: _, turbofish } {
+        for ti in 0..turbofish.len {
+            let tidx = (turbofish.start + ti).to_u64()
+            if tidx >= ast.id_pool.len() {
+                continue
+            }
+            let tid = ast.id_pool[tidx]
+            if tid.to_u64() >= ast.tys.len() {
+                continue
+            }
+            if ast.tys[tid.to_u64()].kind is .Path { path: tp, args: _ } {
+                let raw_t = span_str(ast.src, tp)
+                if is_const_generic_arg_text(raw_t) {
+                    if prepended > 0 {
+                        ctx.out.push_str(", ")
+                    }
+                    ctx.out.push_str(raw_t)
+                    prepended += 1
+                }
+            }
+        }
+    }
+    if prepended > 0 && args.len > 0 {
+        ctx.out.push_str(", ")
+    }
     emit_arg_list(mut ctx, ast, sema, args, raw_callee)
     ctx.out.push_byte(')')
 }

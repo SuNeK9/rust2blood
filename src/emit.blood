@@ -217,6 +217,20 @@ pub fn emit_generics(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, range: IdRang
     if range.len == 0 {
         return
     }
+    let has_type_param = false
+    for i in 0..range.len {
+        let idx = range.start + i
+        if idx.to_u64() < ast.id_pool.len() {
+            let gid = ast.id_pool[idx.to_u64()]
+            if gid.to_u64() < ast.generic_params.len() && !ast.generic_params[gid.to_u64()].is_const {
+                has_type_param = true
+                break
+            }
+        }
+    }
+    if !has_type_param {
+        return
+    }
     ctx.out.push_byte('<')
     let emitted: u32 = 0
     for i in 0..range.len {
@@ -1077,6 +1091,35 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
             emit_generics(mut ctx, ast, sema, owner_generics)
         }
         ctx.out.push_byte('(')
+        let const_emitted: u64 = 0
+        for gi in 0..fn_d.generics.len {
+            let gidx = (fn_d.generics.start + gi).to_u64()
+            if gidx >= ast.id_pool.len() {
+                continue
+            }
+            let gid = ast.id_pool[gidx]
+            if gid.to_u64() >= ast.generic_params.len() {
+                continue
+            }
+            let gp = ast.generic_params[gid.to_u64()]
+            if !gp.is_const {
+                continue
+            }
+            if const_emitted > 0 {
+                ctx.out.push_str(", ")
+            }
+            ctx.out.push_str(escape_blood_ident(span_str(ast.src, gp.name)))
+            ctx.out.push_str(": ")
+            if gp.const_ty != NO_ID {
+                ctx.emit_type(ast, sema, gp.const_ty)
+            } else {
+                ctx.out.push_str("u64")
+            }
+            const_emitted += 1
+        }
+        if const_emitted > 0 && fn_d.params.len > 0 {
+            ctx.out.push_str(", ")
+        }
         emit_param_list(mut ctx, ast, sema, fn_d.params, owner_ty)
         ctx.out.push_byte(')')
         if fn_d.ret_ty != NO_ID {

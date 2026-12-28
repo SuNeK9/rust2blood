@@ -345,6 +345,10 @@ pub enum ExprKind {
         then_br: u32
         else_br: u32
     }
+    IsPat {
+        pat: u32
+        scrutinee: u32
+    }
     While {
         label: Span
         cond: u32
