@@ -354,3 +354,36 @@ test "e2e blood check macros and generics" {
         check_emitted_pkg("macros_generics", src)?
     }
 }
+
+test "e2e blood check byte literals and or range patterns" {
+    let src = """
+    pub fn classify_byte(b: u8) -> u8 {
+        match b {
+            b'0'..=b'9' => 1,
+            b'a'..=b'z' | b'A'..=b'Z' => 2,
+            b' ' | b'\\t' | b'\\n' => 3,
+            _ => 0,
+        }
+    }
+    """
+    provide { std.sys.Host } {
+        check_emitted_pkg("byte_lit_match", src)?
+    }
+}
+
+test "e2e blood check wrapping ops and position iter" {
+    let src = """
+    pub fn wrap_math(a: u64, b: u64) -> u64 {
+        let s = a.wrapping_add(b);
+        let d = s.wrapping_sub(1);
+        d.wrapping_mul(3)
+    }
+
+    pub fn find_pos(xs: Vec<i64>, target: i64) -> Option<u64> {
+        xs.iter().position(|x| x == target)
+    }
+    """
+    provide { std.sys.Host } {
+        check_emitted_pkg("wrap_and_pos", src)?
+    }
+}

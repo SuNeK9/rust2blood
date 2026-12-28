@@ -9,7 +9,6 @@ priv enum IterStageKind {
     Skip { count: u32 }
     Rev
     StepBy { step: u32 }
-    Zip { other: u32 }
 }
 
 priv struct IterChain {
@@ -55,26 +54,28 @@ pub fn try_emit_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id
                     source_is_chars = true
                     found_source = true
                     break
-                } else if m == "filter" && margs.len == 1 {
+                } else if m == "filter" && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
                     stages_rev.push(IterStageKind.Filter { closure: ast.id_pool[margs.start.to_u64()] })
-                } else if m == "map" && margs.len == 1 {
+                } else if m == "map" && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
                     stages_rev.push(IterStageKind.Map { closure: ast.id_pool[margs.start.to_u64()] })
                 } else if m == "enumerate" {
                     stages_rev.push(IterStageKind.Enumerate)
-                } else if m == "take" && margs.len == 1 {
+                } else if m == "take" && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
                     stages_rev.push(IterStageKind.Take { count: ast.id_pool[margs.start.to_u64()] })
-                } else if m == "skip" && margs.len == 1 {
+                } else if m == "skip" && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
                     stages_rev.push(IterStageKind.Skip { count: ast.id_pool[margs.start.to_u64()] })
                 } else if m == "rev" {
                     stages_rev.push(IterStageKind.Rev)
-                } else if m == "step_by" && margs.len == 1 {
+                } else if m == "step_by" && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
                     stages_rev.push(IterStageKind.StepBy { step: ast.id_pool[margs.start.to_u64()] })
-                } else if m == "zip" && margs.len == 1 {
-                    stages_rev.push(IterStageKind.Zip { other: ast.id_pool[margs.start.to_u64()] })
                 } else {
                     break
                 }
                 cur = next_recv
+            }
+            .Paren { inner } => {
+                cur = inner
+                continue
             }
             .Range { lo: _, hi: _, inclusive: _ } => {
                 source_expr = cur
@@ -109,7 +110,7 @@ pub fn try_emit_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id
 
 priv fn is_iter_terminal(m: str) -> bool {
     match m {
-        "sum" | "product" | "count" | "fold" | "any" | "all" | "find" | "position" | "collect" | "for_each" | "min" | "max" => true
+        "sum" | "product" | "count" | "fold" | "any" | "all" | "find" | "position" | "collect" | "for_each" => true
         _ => false
     }
 }
@@ -157,13 +158,14 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         "collect" => ctx.push_line("let ${acc} = []")
         "any" => ctx.push_line("let ${acc} = false")
         "all" => ctx.push_line("let ${acc} = true")
-        "find" | "position" => ctx.push_line("let ${acc} = .None")
+        "find" => ctx.push_line("let ${acc} = Option.None")
+        "position" => ctx.push_line("let ${acc}: Option<u64> = .None")
         "fold" => {
             ctx.write_indent()
             ctx.out.push_str("let ")
             ctx.out.push_str(acc)
             ctx.out.push_str(" = ")
-            if chain.term_args.len >= 1 {
+            if chain.term_args.len >= 1 && chain.term_args.start.to_u64() < ast.id_pool.len() {
                 emit_expr(mut ctx, ast, sema, ast.id_pool[chain.term_args.start.to_u64()])
             } else {
                 ctx.out.push_byte('0')
@@ -173,7 +175,8 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         _ => {}
     }
 
-    if has_enum || has_skip || has_step {
+    let needs_idx = has_enum || has_skip || has_step || chain.terminal == "position"
+    if needs_idx {
         ctx.push_line("let ${idx_var}: u64 = 0")
     }
     if has_take {
@@ -181,6 +184,9 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
     }
 
     let src_var = ctx.fresh_tmp("src")
+    let range_mode = false
+    let range_hi_var = ""
+    let range_inc = false
     if has_rev {
         ctx.write_indent()
         ctx.out.push_str("let ")
@@ -193,6 +199,41 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         ctx.indent += 1
         ctx.push_line("_ri -= 1")
         ctx.push_line("let ${elem} = ${src_var}[_ri]")
+    } else if chain.source.to_u64() < ast.exprs.len() && ast.exprs[chain.source.to_u64()].kind is .Range { lo, hi, inclusive } {
+        range_mode = true
+        range_inc = inclusive
+        range_hi_var = ctx.fresh_tmp("end")
+        ctx.write_indent()
+        ctx.out.push_str("let ")
+        ctx.out.push_str(elem)
+        ctx.out.push_str(" = ")
+        if lo != NO_ID {
+            emit_expr(mut ctx, ast, sema, lo)
+        } else {
+            ctx.out.push_byte('0')
+        }
+        ctx.out.push_byte('\n')
+        ctx.write_indent()
+        ctx.out.push_str("let ")
+        ctx.out.push_str(range_hi_var)
+        ctx.out.push_str(" = ")
+        if hi != NO_ID {
+            emit_expr(mut ctx, ast, sema, hi)
+        } else {
+            ctx.out.push_byte('0')
+        }
+        ctx.out.push_byte('\n')
+        ctx.write_indent()
+        ctx.out.push_str("while ")
+        ctx.out.push_str(elem)
+        if inclusive {
+            ctx.out.push_str(" <= ")
+        } else {
+            ctx.out.push_str(" < ")
+        }
+        ctx.out.push_str(range_hi_var)
+        ctx.out.push_str(" {\n")
+        ctx.indent += 1
     } else {
         ctx.write_indent()
         ctx.out.push_str("for ")
@@ -286,7 +327,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         "count" => ctx.push_line("${acc} += 1")
         "collect" => ctx.push_line("${acc}.push(${cur_elem})")
         "any" => {
-            if chain.term_args.len == 1 {
+            if chain.term_args.len == 1 && chain.term_args.start.to_u64() < ast.id_pool.len() {
                 let (p, b) = unpack_closure1(ast, ast.id_pool[chain.term_args.start.to_u64()])
                 if b != NO_ID {
                     if !p.is_empty() {
@@ -302,7 +343,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             }
         }
         "all" => {
-            if chain.term_args.len == 1 {
+            if chain.term_args.len == 1 && chain.term_args.start.to_u64() < ast.id_pool.len() {
                 let (p, b) = unpack_closure1(ast, ast.id_pool[chain.term_args.start.to_u64()])
                 if b != NO_ID {
                     if !p.is_empty() {
@@ -318,7 +359,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             }
         }
         "find" => {
-            if chain.term_args.len == 1 {
+            if chain.term_args.len == 1 && chain.term_args.start.to_u64() < ast.id_pool.len() {
                 let (p, b) = unpack_closure1(ast, ast.id_pool[chain.term_args.start.to_u64()])
                 if b != NO_ID {
                     if !p.is_empty() {
@@ -336,7 +377,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             }
         }
         "position" => {
-            if chain.term_args.len == 1 {
+            if chain.term_args.len == 1 && chain.term_args.start.to_u64() < ast.id_pool.len() {
                 let (p, b) = unpack_closure1(ast, ast.id_pool[chain.term_args.start.to_u64()])
                 if b != NO_ID {
                     if !p.is_empty() {
@@ -354,7 +395,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             }
         }
         "fold" => {
-            if chain.term_args.len >= 2 {
+            if chain.term_args.len >= 2 && (chain.term_args.start + 1).to_u64() < ast.id_pool.len() {
                 let (p1, p2, b) = unpack_closure2(ast, ast.id_pool[(chain.term_args.start + 1).to_u64()])
                 if b != NO_ID {
                     if !p1.is_empty() {
@@ -372,7 +413,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             }
         }
         "for_each" => {
-            if chain.term_args.len == 1 {
+            if chain.term_args.len == 1 && chain.term_args.start.to_u64() < ast.id_pool.len() {
                 let (p, b) = unpack_closure1(ast, ast.id_pool[chain.term_args.start.to_u64()])
                 if b != NO_ID {
                     if !p.is_empty() {
@@ -392,8 +433,11 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         ctx.push_line("}")
     }
 
-    if has_enum || has_skip || has_step {
+    if needs_idx {
         ctx.push_line("${idx_var} += 1")
+    }
+    if range_mode {
+        ctx.push_line("${elem} += 1")
     }
 
     ctx.indent -= 1

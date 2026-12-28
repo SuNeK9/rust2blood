@@ -904,6 +904,17 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
             }
             ctx.out.push_str(" }")
         }
+        if rendered_body.contains("std.sys.Stdio.write_out(") {
+            let has_io = false
+            for ft in sig_fails {
+                if ft == "std.sys.IoError" {
+                    has_io = true
+                }
+            }
+            if !has_io {
+                sig_fails.push("std.sys.IoError")
+            }
+        }
         if !sig_fails.is_empty() {
             ctx.out.push_str(" fails { ")
             for i in 0..sig_fails.len() {
@@ -1052,9 +1063,13 @@ pub fn transpile_ast(ast: Ast, opts: TranspileOptions) -> TranspileOutput {
                 }
             }
             .Unsupported(sp) => {
-                ctx.out.push_str("// TODO(rust2blood): unsupported item: ")
-                ctx.out.push_str(span_text(ast.src, sp))
-                ctx.out.push_byte('\n')
+                let raw = span_str(ast.src, sp)
+                let lines = raw.lines()
+                for line in lines {
+                    ctx.out.push_str("// TODO(rust2blood): unsupported item: ")
+                    ctx.out.push_str(line)
+                    ctx.out.push_byte('\n')
+                }
             }
         }
     }
