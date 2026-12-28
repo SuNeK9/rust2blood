@@ -3662,6 +3662,23 @@ priv fn emit_item(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, item_id: u32, mu
                             let sub_ast = parse_rust(move expanded)
                             if sub_ast.parse_errors.len() == 0 && sub_ast.root_items.len() > 0 {
                                 let sub_sema = analyze_ast(sub_ast)
+                                // Register macro definitions emitted by macro-defining macros.
+                                for si in 0..sub_ast.root_items.len() {
+                                    let sid = sub_ast.root_items[si]
+                                    if sid.to_u64() < sub_ast.items.len() {
+                                        let sp_sub = sub_ast.items[sid.to_u64()].span
+                                        let sraw = span_str(sub_ast.src, sp_sub)
+                                        if sraw.contains("macro_rules!") || sraw.contains("macro ") {
+                                            if parse_macro_rules_def(sub_ast.src, sp_sub, ctx.opts.namespace_name, false) is .Some(nmd) {
+                                                if !ctx.opts.namespace_name.is_empty() {
+                                                    ctx.macro_defs.insert("${ctx.opts.namespace_name}.${nmd.name}", clone_macro_def(nmd))
+                                                }
+                                                ctx.macro_defs.insert(nmd.name.clone(), nmd)
+                                                ctx.dirty_macro_defs = true
+                                            }
+                                        }
+                                    }
+                                }
                                 ctx.macro_expand_depth += 1
                                 for si in 0..sub_ast.root_items.len() {
                                     collect_ctx_items(mut ctx, sub_ast, sub_sema, sub_ast.root_items[si])

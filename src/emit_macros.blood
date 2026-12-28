@@ -40,10 +40,13 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
             ctx.out.push_str(".None")
             return
         }
+        "vec" | "smallvec" | "thin_vec" => {
+            emit_vec_macro(mut ctx, ast, sema, body_start, body_end, args)
+            return
+        }
         _ => {}
     }
     match name {
-        "vec" => emit_vec_macro(mut ctx, ast, sema, body_start, body_end, args)
         "format" => emit_format_macro(mut ctx, ast, sema, args)
         "println" => {
             ctx.current_fn_uses_stdio = true

@@ -1433,3 +1433,33 @@ test "e2e wave 53 aliased enum glob reexport and newtype const cross crate" {
         assert rep.check_ok
     }
 }
+
+test "e2e wave 55 macro defining macro cross crate and same crate cross file macro" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave55_ws_test"
+        let in_dir = "${base}/in"
+        let out_dir = "${base}/out"
+        let a_src = "${in_dir}/crate_a/src"
+        let b_src = "${in_dir}/crate_b/src"
+        std.sys.Fs.make_dir_all(a_src) catch { _ => {} }
+        std.sys.Fs.make_dir_all(b_src) catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[workspace]\nmembers = [\"crate_a\", \"crate_b\"]\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_a/Cargo.toml", "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\n") catch { _ => {} }
+        std.sys.write_text("${a_src}/defs.rs", "macro_rules! gen_kind {\n    ($$N:ident) => {\n        pub struct $$N { pub v: i32 }\n    };\n}\n") catch { _ => {} }
+        std.sys.write_text("${a_src}/use_gen.rs", "crate::defs::gen_kind!(MyKind);\npub fn get_v(k: MyKind) -> i32 { k.v }\n") catch { _ => {} }
+        std.sys.write_text("${a_src}/lib.rs", "pub mod defs;\npub mod use_gen;\nmacro_rules! define_helper {\n    ($$($$(#[$$a:meta])* fn $$name:ident($$h:ident);)+) => {\n        $$(\n            pub struct $$h { pub active: bool }\n            pub macro $$name($$e:expr) {\n                { let _g = $$$$crate::$$h { active: true }; $$e }\n            }\n        )+\n    };\n}\ndefine_helper!(\n    /// generated guard macro\n    fn with_guard(MyGuard);\n);\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_b/Cargo.toml", "[package]\nname = \"crate_b\"\nversion = \"0.1.0\"\n[dependencies]\ncrate_a = { path = \"../crate_a\" }\n") catch { _ => {} }
+        std.sys.write_text("${b_src}/lib.rs", "pub fn run_guarded() -> i32 {\n    crate_a::with_guard!(42)\n}\n") catch { _ => {} }
+
+        let rep = run_workspace(in_dir, out_dir, WorkspaceOptions {
+            namespace_name: "ws_root",
+            check: true,
+        }) catch { _ => { assert false; return } }
+        let use_gen_out = std.sys.Fs.read_text("${out_dir}/crate_a/src/use_gen.blood") catch { _ => "" }
+        let b_out = std.sys.Fs.read_text("${out_dir}/crate_b/src/lib.blood") catch { _ => "" }
+        assert use_gen_out.contains("pub struct MyKind")
+        assert b_out.contains("MyGuard")
+        assert rep.total_blocked == 0
+        assert rep.check_ok
+    }
+}

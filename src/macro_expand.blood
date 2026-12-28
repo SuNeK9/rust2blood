@@ -422,7 +422,15 @@ priv fn me_match_frag(frag: str, input: Vec<str>, i_pos: u64, i_end: u64, next_l
             if me_is_ident_tok(input[i_pos]) { .Some(i_pos + 1) } else { .None }
         }
         "lifetime" => {
-            if input[i_pos].starts_with("'") { .Some(i_pos + 1) } else { .None }
+            if input[i_pos].starts_with("'") {
+                if input[i_pos].len() == 1 && i_pos + 1 < i_end && (me_is_ident_tok(input[i_pos + 1]) || input[i_pos + 1] == "_") {
+                    .Some(i_pos + 2)
+                } else {
+                    .Some(i_pos + 1)
+                }
+            } else {
+                .None
+            }
         }
         "literal" => {
             if input[i_pos] == "-" && i_pos + 1 < i_end && me_is_literal_tok(input[i_pos + 1]) {
@@ -503,7 +511,7 @@ priv fn me_match_frag(frag: str, input: Vec<str>, i_pos: u64, i_end: u64, next_l
             }
             .Some(p)
         }
-        "ty" | "expr" | "pat" | "stmt" => {
+        "ty" | "expr" | "pat" | "pat_param" | "stmt" => {
             let p = i_pos
             let paren: u64 = 0
             let bracket: u64 = 0
@@ -516,6 +524,9 @@ priv fn me_match_frag(frag: str, input: Vec<str>, i_pos: u64, i_end: u64, next_l
                         break
                     }
                     if t == "," || t == ";" || t == "=>" || t == ")" || t == "]" || t == "}" {
+                        break
+                    }
+                    if frag == "pat_param" && t == "|" && p > i_pos {
                         break
                     }
                     if frag == "ty" && (t == "=" || t == "{" || t == "where") && p > i_pos {
@@ -748,11 +759,43 @@ priv fn me_match_seq(
     me_match_seq(matcher, m_pos + 1, m_end, input, i_pos + 1, i_end, move singles, move reps, move nested_reps, mut fuel)
 }
 
+priv fn me_extract_ignore_var(template: Vec<str>, brace_pos: u64, hi: u64) -> Option<(str, u64)> {
+    // Expects template[brace_pos] == "{" and template[brace_pos + 1] == "ignore"
+    let brace_end = me_find_balanced_end(template, brace_pos, hi)
+    if brace_end >= hi || brace_pos + 2 >= brace_end || template[brace_pos + 1] != "ignore" {
+        return .None
+    }
+    if template[brace_pos + 2] == "(" {
+        let paren_end = me_find_balanced_end(template, brace_pos + 2, brace_end)
+        if paren_end < brace_end {
+            let inner = brace_pos + 3
+            if inner < paren_end && template[inner] == "$" && inner + 1 < paren_end {
+                return .Some((template[inner + 1].clone(), brace_end))
+            }
+            if inner < paren_end {
+                return .Some((template[inner].clone(), brace_end))
+            }
+        }
+    }
+    .Some(("", brace_end))
+}
+
 priv fn me_find_rep_len(template: Vec<str>, lo: u64, hi: u64, reps: Map<str, Vec<str>>, nested_reps: Map<str, Vec<Vec<str>>>) -> u64 {
     let i = lo
     while i < hi {
         if template[i] == "$" && i + 1 < hi {
             let nxt = template[i + 1]
+            if nxt == "{" {
+                if me_extract_ignore_var(template, i + 1, hi) is .Some((ivar, bend)) {
+                    if !ivar.is_empty() {
+                        if reps.get_view(ivar) is .Some(vs) {
+                            return vs.len()
+                        }
+                    }
+                    i = bend + 1
+                    continue
+                }
+            }
             if nxt == "(" {
                 let sub_end = me_find_balanced_end(template, i + 1, hi)
                 if sub_end < hi {
@@ -778,6 +821,17 @@ priv fn me_find_rep_len_nested_only(template: Vec<str>, lo: u64, hi: u64, nested
     while i < hi {
         if template[i] == "$" && i + 1 < hi {
             let name = template[i + 1]
+            if name == "{" {
+                if me_extract_ignore_var(template, i + 1, hi) is .Some((ivar, bend)) {
+                    if !ivar.is_empty() {
+                        if nested_reps.get_view(ivar) is .Some(nvs) {
+                            return nvs.len()
+                        }
+                    }
+                    i = bend + 1
+                    continue
+                }
+            }
             if nested_reps.get_view(name) is .Some(nvs) {
                 return nvs.len()
             }
@@ -852,6 +906,18 @@ priv fn me_transcribe_seq(
                         continue
                     }
                 }
+            } else if nxt == "$" {
+                // RFC 3086 `$$` metavariable escape emits a single literal `$` token.
+                out_toks.push("$")
+                if byte_budget >= 1 { byte_budget -= 1 } else { byte_budget = 0 }
+                i += 2
+                continue
+            } else if nxt == "{" {
+                if me_extract_ignore_var(template, i + 1, hi) is .Some((_, bend)) {
+                    // RFC 3086 `${ignore(...)}` emits zero tokens.
+                    i = bend + 1
+                    continue
+                }
             } else if nxt == "crate" {
                 let cname = if defining_crate.is_empty() { "crate" } else { defining_crate.clone() }
                 out_toks.push(cname.clone())
@@ -895,11 +961,11 @@ pub fn expand_macro_call(def: MacroRuleDef, args_src: str) -> Option<str> {
         let singles = Map.new<str, str>()
         let reps = Map.new<str, Vec<str>>()
         let nested = Map.new<str, Vec<Vec<str>>>()
-        let fuel: u32 = 32768
+        let fuel: u32 = 65536
         let res = me_match_seq(arm.matcher, 0, arm.matcher.len(), input, 0, input.len(), move singles, move reps, move nested, mut fuel)
         if res.ok && res.i_pos == input.len() {
             let out_toks: Vec<str> = []
-            let budget: u64 = 262144
+            let budget: u64 = 524288
             me_transcribe_seq(arm.template, 0, arm.template.len(), res.singles, res.reps, res.nested_reps, def.defining_crate, mut out_toks, mut budget)
             if budget == 0 {
                 return .None

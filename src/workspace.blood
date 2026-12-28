@@ -2328,6 +2328,7 @@ pub fn run_workspace(
                 for ei in 0..ev.len() { ev_list.push(ev[ei].clone()) }
             }
             let changed = false
+            let new_macros: Vec<MacroRuleDef> = []
             for fi in 0..parsed_by_idx[i].files.len() {
                 let ast = parsed_by_idx[i].files[fi].ast
                 if !ast.src.contains("!") {
@@ -2337,15 +2338,34 @@ pub fn run_workspace(
                     let iid = ast.root_items[ii]
                     if iid.to_u64() < ast.items.len() && ast.items[iid.to_u64()].kind is .Unsupported(_) {
                         if extract_macro_call_parts(ast.src, ast.items[iid.to_u64()].span) is .Some((mname, args_src)) {
-                            if avail_macros.get_view(mname) is .Some(mdef) {
-                                if expand_macro_call(ws_clone_macro_def(mdef), args_src) is .Some(expanded) {
+                            let mleaf = strip_self_prefix(mname)
+                            let found_mdef: Option<MacroRuleDef> = if avail_macros.get_view(mname) is .Some(md0) {
+                                .Some(ws_clone_macro_def(md0))
+                            } else if avail_macros.get_view(mleaf) is .Some(md1) {
+                                .Some(ws_clone_macro_def(md1))
+                            } else {
+                                .None
+                            }
+                            if found_mdef is .Some(mdef) {
+                                if expand_macro_call(mdef, args_src) is .Some(expanded) {
                                     let sub_ast = parse_rust(move expanded)
                                     if sub_ast.parse_errors.len() == 0 && sub_ast.root_items.len() > 0 {
                                         let tmp_ev = Map.new<str, Vec<str>>()
                                         let tmp_rx = Map.new<str, str>()
                                         let tmp_gl: Vec<str> = []
                                         for si in 0..sub_ast.root_items.len() {
-                                            ws_collect_index_item(sub_ast, sub_ast.root_items[si], member_set, mpkg, mut defs, mut def_list, mut tmp_ev, mut tmp_rx, mut tmp_gl)
+                                            let sid = sub_ast.root_items[si]
+                                            ws_collect_index_item(sub_ast, sid, member_set, mpkg, mut defs, mut def_list, mut tmp_ev, mut tmp_rx, mut tmp_gl)
+                                            if sid.to_u64() < sub_ast.items.len() {
+                                                let sp_sub = sub_ast.items[sid.to_u64()].span
+                                                let sraw = span_str(sub_ast.src, sp_sub)
+                                                if sraw.contains("macro_rules!") || sraw.contains("macro ") {
+                                                    if parse_macro_rules_def(sub_ast.src, sp_sub, mpkg, false) is .Some(nmd) {
+                                                        avail_macros.insert(nmd.name.clone(), ws_clone_macro_def(nmd))
+                                                        new_macros.push(nmd)
+                                                    }
+                                                }
+                                            }
                                         }
                                         for (ek, ev) in tmp_ev.entries() {
                                             let vbuf = std.bytes.Bytes.with_capacity(32)
@@ -2362,6 +2382,18 @@ pub fn run_workspace(
                         }
                     }
                 }
+            }
+            if !new_macros.is_empty() {
+                let merged_ms: Vec<MacroRuleDef> = []
+                if crate_macros.get_view(mpkg) is .Some(prev_ms) {
+                    for mi in 0..prev_ms.len() {
+                        merged_ms.push(ws_clone_macro_def(prev_ms[mi]))
+                    }
+                }
+                for mi in 0..new_macros.len() {
+                    merged_ms.push(ws_clone_macro_def(new_macros[mi]))
+                }
+                crate_macros.insert(mpkg.clone(), merged_ms)
             }
             if changed {
                 crate_defs.insert(mpkg.clone(), defs)
