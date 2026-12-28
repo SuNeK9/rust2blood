@@ -1,0 +1,895 @@
+namespace rust2blood
+
+pub struct Parser {
+    pub toks: Vec<Token>
+    pub pos: u64
+    pub ast: Ast
+    pub no_struct_lit: bool
+}
+
+pub fn parse_rust(move src: str) -> Ast {
+    let toks = lex(src)
+    let p = Parser {
+        toks
+        pos: 0
+        ast: Ast.new(move src)
+        no_struct_lit: false
+    }
+    while !p.is_eof() {
+        let before = p.pos
+        let it = p.parse_item()
+        if it != NO_ID {
+            p.ast.root_items.push(it)
+        } else if p.pos == before && !p.is_eof() {
+            // Guarantee forward progress on unexpected tokens
+            p.error_here("unexpected token at item position")
+            p.skip_to_item_sync()
+        }
+    }
+    p.ast
+}
+
+pub fn Parser.is_eof(p: Parser) -> bool {
+    p.peek_kind() is .Eof
+}
+
+pub fn Parser.peek(p: Parser) -> Token {
+    if p.pos < p.toks.len() {
+        p.toks[p.pos]
+    } else if p.toks.len() > 0 {
+        p.toks[p.toks.len() - 1]
+    } else {
+        Token { kind: .Eof, start: 0, end: 0 }
+    }
+}
+
+pub fn Parser.peek_at(p: Parser, offset: u64) -> Token {
+    let idx = p.pos + offset
+    if idx < p.toks.len() {
+        p.toks[idx]
+    } else if p.toks.len() > 0 {
+        p.toks[p.toks.len() - 1]
+    } else {
+        Token { kind: .Eof, start: 0, end: 0 }
+    }
+}
+
+pub fn Parser.peek_kind(p: Parser) -> TokKind {
+    p.peek().kind
+}
+
+pub fn Parser.peek_kind_at(p: Parser, offset: u64) -> TokKind {
+    p.peek_at(offset).kind
+}
+
+pub fn Parser.prev_end(p: Parser) -> u32 {
+    if p.pos > 0 && p.pos - 1 < p.toks.len() {
+        p.toks[p.pos - 1].end
+    } else {
+        0
+    }
+}
+
+pub fn Parser.cur_span(p: Parser) -> Span {
+    let t = p.peek()
+    Span { start: t.start, end: t.end }
+}
+
+pub fn Parser.span_from(p: Parser, start: u32) -> Span {
+    let end = p.prev_end()
+    let e = if end < start { start } else { end }
+    Span { start, end: e }
+}
+
+pub fn Parser.bump(mut p: Parser) -> Token {
+    let t = p.peek()
+    if !(t.kind is .Eof) && p.pos < p.toks.len() {
+        p.pos += 1
+    }
+    t
+}
+
+pub fn Parser.eat(mut p: Parser, kind: TokKind) -> bool {
+    if p.peek_kind() == kind {
+        let _ = p.bump()
+        return true
+    }
+    false
+}
+
+pub fn Parser.expect(mut p: Parser, kind: TokKind, msg: str) -> Token {
+    if p.peek_kind() == kind {
+        return p.bump()
+    }
+    p.error_here(msg)
+    p.peek()
+}
+
+pub fn Parser.tok_text_view(p: Parser, t: Token) -> view str {
+    let v: view str = span_text(p.ast.src, Span { start: t.start, end: t.end })
+    v
+}
+
+pub fn Parser.error_here(mut p: Parser, msg: str) {
+    let t = p.peek()
+    let (line, col) = line_col(p.ast.src, t.start)
+    let got: view str = span_text(p.ast.src, Span { start: t.start, end: t.end })
+    let out = "$line:$col: $msg (near `$got`)"
+    p.ast.parse_errors.push(out)
+}
+
+pub fn Parser.skip_balanced(mut p: Parser, open: TokKind, close: TokKind) {
+    if p.peek_kind() != open {
+        return
+    }
+    let _ = p.bump()
+    let depth: u64 = 1
+    while !p.is_eof() && depth > 0 {
+        let k = p.peek_kind()
+        if k == open {
+            depth += 1
+        } else if k == close {
+            depth -= 1
+        }
+        let _ = p.bump()
+    }
+}
+
+pub fn Parser.skip_to_item_sync(mut p: Parser) {
+    while !p.is_eof() {
+        match p.peek_kind() {
+            .Semi => {
+                let _ = p.bump()
+                return
+            }
+            .RBrace => {
+                let _ = p.bump()
+                return
+            }
+            .KwPub | .KwFn | .KwStruct | .KwEnum | .KwTrait | .KwImpl | .KwConst | .KwStatic | .KwType | .KwUse | .KwMod | .Pound | .DocComment => {
+                return
+            }
+            .LBrace => {
+                p.skip_balanced(.LBrace, .RBrace)
+                return
+            }
+            _ => {
+                let _ = p.bump()
+            }
+        }
+    }
+}
+
+pub fn Parser.skip_to_stmt_sync(mut p: Parser) {
+    while !p.is_eof() {
+        match p.peek_kind() {
+            .Semi => {
+                let _ = p.bump()
+                return
+            }
+            .RBrace => {
+                return
+            }
+            .LBrace => {
+                p.skip_balanced(.LBrace, .RBrace)
+                return
+            }
+            _ => {
+                let _ = p.bump()
+            }
+        }
+    }
+}
+
+pub fn Parser.parse_attrs_and_docs(mut p: Parser) -> (DeriveFlags, Span) {
+    let flags = empty_derives()
+    let doc_start: u32 = NO_ID
+    let doc_end: u32 = 0
+    while !p.is_eof() {
+        if p.peek_kind() is .DocComment {
+            let t = p.bump()
+            if doc_start == NO_ID {
+                doc_start = t.start
+            }
+            doc_end = t.end
+            continue
+        }
+        if p.peek_kind() is .Pound {
+            let _ = p.bump()
+            // Inner attribute #![...]
+            p.eat(.Bang)
+            if p.peek_kind() is .LBracket {
+                p.parse_attr_body(mut flags)
+            }
+            continue
+        }
+        break
+    }
+    let doc = if doc_start == NO_ID {
+        Span { start: 0, end: 0 }
+    } else {
+        Span { start: doc_start, end: doc_end }
+    }
+    (flags, doc)
+}
+
+pub fn Parser.parse_attr_body(mut p: Parser, mut flags: DeriveFlags) {
+    if !p.eat(.LBracket) {
+        return
+    }
+    let depth: u64 = 1
+    while !p.is_eof() && depth > 0 {
+        let k = p.peek_kind()
+        if k is .LBracket {
+            depth += 1
+            let _ = p.bump()
+            continue
+        }
+        if k is .RBracket {
+            depth -= 1
+            let _ = p.bump()
+            continue
+        }
+        if depth == 1 && k is .Ident {
+            let t = p.bump()
+            let name: view str = span_text(p.ast.src, Span { start: t.start, end: t.end })
+            if name == "derive" && p.eat(.LParen) {
+                let pdepth: u64 = 1
+                while !p.is_eof() && pdepth > 0 {
+                    let pk = p.peek_kind()
+                    if pk is .LParen {
+                        pdepth += 1
+                        let _ = p.bump()
+                    } else if pk is .RParen {
+                        pdepth -= 1
+                        let _ = p.bump()
+                    } else if pk is .Ident {
+                        let dt = p.bump()
+                        let dname: view str = span_text(p.ast.src, Span { start: dt.start, end: dt.end })
+                        match dname {
+                            "Copy" => { flags.copy = true }
+                            "Clone" => { flags.clone = true }
+                            "Eq" => { flags.eq = true }
+                            "PartialEq" => { flags.partial_eq = true }
+                            "Ord" => { flags.ord = true }
+                            "PartialOrd" => { flags.partial_ord = true }
+                            "Hash" => { flags.hash = true }
+                            "Debug" => { flags.debug = true }
+                            "Default" => { flags.default_impl = true }
+                            _ => {}
+                        }
+                    } else {
+                        let _ = p.bump()
+                    }
+                }
+                continue
+            }
+            if name == "test" {
+                flags.is_test = true
+                continue
+            }
+            if name == "cfg" && p.eat(.LParen) {
+                let pdepth: u64 = 1
+                let saw_test = false
+                let saw_other = false
+                while !p.is_eof() && pdepth > 0 {
+                    let pk = p.peek_kind()
+                    if pk is .LParen {
+                        pdepth += 1
+                        saw_other = true
+                        let _ = p.bump()
+                    } else if pk is .RParen {
+                        pdepth -= 1
+                        let _ = p.bump()
+                    } else if pk is .Ident {
+                        let ct = p.bump()
+                        let cname: view str = span_text(p.ast.src, Span { start: ct.start, end: ct.end })
+                        if cname == "test" && pdepth == 1 {
+                            saw_test = true
+                        } else {
+                            saw_other = true
+                        }
+                    } else {
+                        let _ = p.bump()
+                    }
+                }
+                if saw_test && !saw_other {
+                    flags.is_cfg_test = true
+                }
+                continue
+            }
+            continue
+        }
+        let _ = p.bump()
+    }
+}
+
+pub fn Parser.parse_visibility(mut p: Parser) -> Visibility {
+    if !p.eat(.KwPub) {
+        return .Private
+    }
+    if p.peek_kind() is .LParen {
+        let _ = p.bump()
+        let vis: Visibility = .Pub
+        match p.peek_kind() {
+            .KwCrate => {
+                vis = .PubCrate
+                let _ = p.bump()
+            }
+            .KwSuper => {
+                vis = .PubSuper
+                let _ = p.bump()
+            }
+            .KwSelfVal => {
+                vis = .Private
+                let _ = p.bump()
+            }
+            .KwIn => {
+                vis = .PubCrate
+                let _ = p.bump()
+                while !p.is_eof() && !(p.peek_kind() is .RParen) {
+                    let _ = p.bump()
+                }
+            }
+            _ => {
+                while !p.is_eof() && !(p.peek_kind() is .RParen) {
+                    let _ = p.bump()
+                }
+            }
+        }
+        p.eat(.RParen)
+        return vis
+    }
+    .Pub
+}
+
+pub fn Parser.is_path_segment_tok(k: TokKind) -> bool {
+    match k {
+        .Ident | .RawIdent | .KwSelfVal | .KwSelfTy | .KwSuper | .KwCrate => true
+        _ => false
+    }
+}
+
+pub fn Parser.parse_path_span(mut p: Parser) -> Span {
+    let start = p.peek().start
+    let end = start
+    if p.eat(.ColonColon) {
+        end = p.prev_end()
+    }
+    if Parser.is_path_segment_tok(p.peek_kind()) {
+        let t = p.bump()
+        end = t.end
+    } else {
+        return Span { start, end: start }
+    }
+    while p.peek_kind() is .ColonColon && Parser.is_path_segment_tok(p.peek_kind_at(1)) {
+        let _ = p.bump()
+        let t = p.bump()
+        end = t.end
+    }
+    Span { start, end }
+}
+
+pub fn Parser.parse_ident_span(mut p: Parser) -> Span {
+    let k = p.peek_kind()
+    if k is .Ident || k is .RawIdent || k is .KwSelfVal || k is .KwSelfTy || k is .KwSuper || k is .KwCrate {
+        let t = p.bump()
+        return Span { start: t.start, end: t.end }
+    }
+    p.error_here("expected identifier")
+    let t = p.peek()
+    Span { start: t.start, end: t.start }
+}
+
+pub fn Parser.parse_generics(mut p: Parser) -> IdRange {
+    if !p.eat(.Lt) {
+        return empty_range()
+    }
+    let ids = Vec.new<u32>()
+    while !p.is_eof() && !(p.peek_kind() is .Gt) && !(p.peek_kind() is .Shr) {
+        if p.peek_kind() is .Lifetime {
+            let _ = p.bump()
+            // Skip lifetime bounds like 'a: 'b + 'c
+            if p.eat(.Colon) {
+                while !p.is_eof() && !(p.peek_kind() is .Comma) && !(p.peek_kind() is .Gt) && !(p.peek_kind() is .Shr) {
+                    let _ = p.bump()
+                }
+            }
+            p.eat(.Comma)
+            continue
+        }
+        let is_const = p.eat(.KwConst)
+        let name = p.parse_ident_span()
+        let const_ty = NO_ID
+        let b_start = p.peek().start
+        let b_end = b_start
+        if is_const && p.eat(.Colon) {
+            const_ty = p.parse_type()
+        } else if p.eat(.Colon) {
+            b_start = p.peek().start
+            let angle: u64 = 0
+            let paren: u64 = 0
+            while !p.is_eof() {
+                let k = p.peek_kind()
+                if angle == 0 && paren == 0 && (k is .Comma || k is .Gt || k is .Shr || k is .Eq) {
+                    break
+                }
+                match k {
+                    .Lt => { angle += 1 }
+                    .Gt => { if angle > 0 { angle -= 1 } }
+                    .Shr => { if angle >= 2 { angle -= 2 } else { angle = 0 } }
+                    .LParen => { paren += 1 }
+                    .RParen => { if paren > 0 { paren -= 1 } }
+                    _ => {}
+                }
+                b_end = p.bump().end
+            }
+        }
+        // Skip default type argument `= T`
+        if p.eat(.Eq) {
+            let angle: u64 = 0
+            let paren: u64 = 0
+            while !p.is_eof() {
+                let k = p.peek_kind()
+                if angle == 0 && paren == 0 && (k is .Comma || k is .Gt || k is .Shr) {
+                    break
+                }
+                match k {
+                    .Lt => { angle += 1 }
+                    .Gt => { if angle > 0 { angle -= 1 } }
+                    .Shr => { if angle >= 2 { angle -= 2 } else { angle = 0 } }
+                    .LParen => { paren += 1 }
+                    .RParen => { if paren > 0 { paren -= 1 } }
+                    _ => {}
+                }
+                let _ = p.bump()
+            }
+        }
+        let gid = p.ast.generic_params.len().to_u32()
+        p.ast.generic_params.push(GenericParam {
+            name
+            is_const
+            const_ty
+            bounds: Span { start: b_start, end: b_end }
+        })
+        ids.push(gid)
+        if !p.eat(.Comma) {
+            break
+        }
+    }
+    p.eat_angle_gt()
+    p.ast.push_ids(ids)
+}
+
+pub fn Parser.eat_angle_gt(mut p: Parser) {
+    if p.eat(.Gt) {
+        return
+    }
+    // Split `>>` token into two `>` tokens in place for nested generics like Vec<Vec<T>>
+    if p.peek_kind() is .Shr && p.pos < p.toks.len() {
+        let t = p.toks[p.pos]
+        p.toks[p.pos] = Token { kind: .Gt, start: t.start + 1, end: t.end }
+        return
+    }
+    p.error_here("expected `>`")
+}
+
+pub fn Parser.skip_where_clause(mut p: Parser) {
+    if !p.eat(.KwWhere) {
+        return
+    }
+    let angle: u64 = 0
+    let paren: u64 = 0
+    let bracket: u64 = 0
+    while !p.is_eof() {
+        let k = p.peek_kind()
+        if angle == 0 && paren == 0 && bracket == 0 && (k is .LBrace || k is .Semi) {
+            break
+        }
+        match k {
+            .Lt => { angle += 1 }
+            .Gt => { if angle > 0 { angle -= 1 } }
+            .Shr => { if angle >= 2 { angle -= 2 } else { angle = 0 } }
+            .LParen => { paren += 1 }
+            .RParen => { if paren > 0 { paren -= 1 } }
+            .LBracket => { bracket += 1 }
+            .RBracket => { if bracket > 0 { bracket -= 1 } }
+            _ => {}
+        }
+        let _ = p.bump()
+    }
+}
+
+pub fn Parser.parse_type_args(mut p: Parser) -> IdRange {
+    if !p.eat(.Lt) {
+        return empty_range()
+    }
+    let ids = Vec.new<u32>()
+    while !p.is_eof() && !(p.peek_kind() is .Gt) && !(p.peek_kind() is .Shr) {
+        if p.peek_kind() is .Lifetime {
+            let _ = p.bump()
+            if !p.eat(.Comma) {
+                break
+            }
+            continue
+        }
+        // Associated type binding `Item = u64`
+        if p.peek_kind() is .Ident && p.peek_kind_at(1) is .Eq {
+            let _ = p.bump()
+            let _ = p.bump()
+            let t = p.parse_type()
+            ids.push(t)
+            if !p.eat(.Comma) {
+                break
+            }
+            continue
+        }
+        let t = p.parse_type()
+        ids.push(t)
+        if !p.eat(.Comma) {
+            break
+        }
+    }
+    p.eat_angle_gt()
+    p.ast.push_ids(ids)
+}
+
+pub fn Parser.parse_type(mut p: Parser) -> u32 {
+    let start = p.peek().start
+    let k = p.peek_kind()
+    // Reference &T / &mut T / &'a T / &'a mut T
+    if k is .And {
+        let _ = p.bump()
+        if p.peek_kind() is .Lifetime {
+            let _ = p.bump()
+        }
+        let is_mut = p.eat(.KwMut)
+        let inner = p.parse_type()
+        return p.ast.push_ty(Ty { kind: .Ref { is_mut, inner }, span: p.span_from(start) })
+    }
+    // Raw pointer *const T / *mut T
+    if k is .Star {
+        let _ = p.bump()
+        let is_mut = if p.eat(.KwMut) { true } else { p.eat(.KwConst); false }
+        let inner = p.parse_type()
+        return p.ast.push_ty(Ty { kind: .RawPtr { is_mut, inner }, span: p.span_from(start) })
+    }
+    // Slice [T] or Array [T; N]
+    if k is .LBracket {
+        let _ = p.bump()
+        let elem = p.parse_type()
+        if p.eat(.Semi) {
+            let len_expr = p.parse_expr(0)
+            p.expect(.RBracket, "expected `]` after array type length")
+            return p.ast.push_ty(Ty { kind: .Array { elem, len_expr }, span: p.span_from(start) })
+        }
+        p.expect(.RBracket, "expected `]` after slice element type")
+        return p.ast.push_ty(Ty { kind: .Slice { elem }, span: p.span_from(start) })
+    }
+    // Tuple (A, B) or Unit ()
+    if k is .LParen {
+        let _ = p.bump()
+        let elems = Vec.new<u32>()
+        while !p.is_eof() && !(p.peek_kind() is .RParen) {
+            elems.push(p.parse_type())
+            if !p.eat(.Comma) {
+                break
+            }
+        }
+        p.expect(.RParen, "expected `)` in tuple type")
+        let range = p.ast.push_ids(elems)
+        return p.ast.push_ty(Ty { kind: .Tuple { elems: range }, span: p.span_from(start) })
+    }
+    // Never type `!`
+    if k is .Bang {
+        let _ = p.bump()
+        return p.ast.push_ty(Ty { kind: .Never, span: p.span_from(start) })
+    }
+    // Infer type `_`
+    if k is .Ident {
+        let txt = p.tok_text_view(p.peek())
+        if txt == "_" {
+            let _ = p.bump()
+            return p.ast.push_ty(Ty { kind: .Infer, span: p.span_from(start) })
+        }
+    }
+    // Function pointer fn(A, B) -> R
+    if k is .KwFn || (k is .KwUnsafe && p.peek_kind_at(1) is .KwFn) || (k is .KwExtern && p.peek_kind_at(1) is .StrLit) {
+        if k is .KwUnsafe { let _ = p.bump() }
+        if p.eat(.KwExtern) {
+            if p.peek_kind() is .StrLit { let _ = p.bump() }
+        }
+        if p.eat(.KwFn) {
+            let params = Vec.new<u32>()
+            p.expect(.LParen, "expected `(` in fn pointer type")
+            while !p.is_eof() && !(p.peek_kind() is .RParen) {
+                params.push(p.parse_type())
+                if !p.eat(.Comma) {
+                    break
+                }
+            }
+            p.expect(.RParen, "expected `)` in fn pointer type")
+            let ret = if p.eat(.Arrow) { p.parse_type() } else { NO_ID }
+            let range = p.ast.push_ids(params)
+            return p.ast.push_ty(Ty { kind: .FnPtr { params: range, ret }, span: p.span_from(start) })
+        }
+    }
+    // impl Trait / dyn Trait
+    if k is .KwImpl || k is .KwDyn {
+        let is_dyn = k is .KwDyn
+        let _ = p.bump()
+        let b_start = p.peek().start
+        let b_end = b_start
+        let angle: u64 = 0
+        let paren: u64 = 0
+        while !p.is_eof() {
+            let tk = p.peek_kind()
+            if angle == 0 && paren == 0 {
+                if tk is .Comma || tk is .RParen || tk is .RBracket || tk is .RBrace || tk is .LBrace || tk is .Semi || tk is .Gt || tk is .Shr || tk is .Eq {
+                    break
+                }
+            }
+            match tk {
+                .Lt => { angle += 1 }
+                .Gt => { if angle > 0 { angle -= 1 } }
+                .Shr => { if angle >= 2 { angle -= 2 } else { angle = 0 } }
+                .LParen => { paren += 1 }
+                .RParen => { if paren > 0 { paren -= 1 } }
+                _ => {}
+            }
+            b_end = p.bump().end
+        }
+        return p.ast.push_ty(Ty {
+            kind: .TraitObj { is_dyn, bound: Span { start: b_start, end: b_end } }
+            span: p.span_from(start)
+        })
+    }
+    // Path type with optional generic args (or Fn(A) -> R bound syntax)
+    if k is .ColonColon || Parser.is_path_segment_tok(k) {
+        let path = p.parse_path_span()
+        let args = if p.peek_kind() is .Lt {
+            p.parse_type_args()
+        } else if p.peek_kind() is .ColonColon && p.peek_kind_at(1) is .Lt {
+            let _ = p.bump()
+            p.parse_type_args()
+        } else {
+            empty_range()
+        }
+        return p.ast.push_ty(Ty { kind: .Path { path, args }, span: p.span_from(start) })
+    }
+    p.error_here("expected type")
+    p.ast.push_ty(Ty { kind: .Infer, span: Span { start, end: start } })
+}
+
+pub fn Parser.parse_pat(mut p: Parser) -> u32 {
+    let start = p.peek().start
+    // Optional leading `|` in or-patterns
+    p.eat(.Or)
+    let first = p.parse_single_pat()
+    if !(p.peek_kind() is .Or) {
+        return first
+    }
+    let alts = Vec.new<u32>()
+    alts.push(first)
+    while p.eat(.Or) {
+        alts.push(p.parse_single_pat())
+    }
+    let range = p.ast.push_ids(alts)
+    p.ast.push_pat(Pat { kind: .Or { alts: range }, span: p.span_from(start) })
+}
+
+pub fn Parser.parse_single_pat(mut p: Parser) -> u32 {
+    let start = p.peek().start
+    let k = p.peek_kind()
+    // Rest pattern `..`
+    if k is .DotDot {
+        let _ = p.bump()
+        return p.ast.push_pat(Pat { kind: .Rest, span: p.span_from(start) })
+    }
+    // Reference pattern `&p` / `&mut p`
+    if k is .And {
+        let _ = p.bump()
+        let is_mut = p.eat(.KwMut)
+        let inner = p.parse_single_pat()
+        return p.ast.push_pat(Pat { kind: .Ref { is_mut, inner }, span: p.span_from(start) })
+    }
+    // Tuple pattern `(a, b)`
+    if k is .LParen {
+        let _ = p.bump()
+        let elems = Vec.new<u32>()
+        while !p.is_eof() && !(p.peek_kind() is .RParen) {
+            elems.push(p.parse_pat())
+            if !p.eat(.Comma) {
+                break
+            }
+        }
+        p.expect(.RParen, "expected `)` in tuple pattern")
+        let range = p.ast.push_ids(elems)
+        return p.ast.push_pat(Pat { kind: .Tuple { elems: range }, span: p.span_from(start) })
+    }
+    // Slice pattern `[a, b, ..]`
+    if k is .LBracket {
+        let _ = p.bump()
+        let elems = Vec.new<u32>()
+        while !p.is_eof() && !(p.peek_kind() is .RBracket) {
+            elems.push(p.parse_pat())
+            if !p.eat(.Comma) {
+                break
+            }
+        }
+        p.expect(.RBracket, "expected `]` in slice pattern")
+        let range = p.ast.push_ids(elems)
+        return p.ast.push_pat(Pat { kind: .Slice { elems: range }, span: p.span_from(start) })
+    }
+    // Literal or range pattern (including negative numeric literals)
+    if k is .IntLit || k is .FloatLit || k is .CharLit || k is .ByteLit || k is .StrLit || k is .RawStrLit || k is .ByteStrLit || k is .KwTrue || k is .KwFalse || k is .Minus {
+        let lit_expr = p.parse_pat_lit_expr()
+        if p.peek_kind() is .DotDotEq || p.peek_kind() is .DotDot {
+            let inclusive = p.peek_kind() is .DotDotEq
+            let _ = p.bump()
+            let hi = p.parse_pat_lit_expr()
+            return p.ast.push_pat(Pat { kind: .Range { lo: lit_expr, hi, inclusive }, span: p.span_from(start) })
+        }
+        return p.ast.push_pat(Pat { kind: .Lit { expr: lit_expr }, span: p.span_from(start) })
+    }
+    // ref / mut / ident / wildcard / path / struct / tuple struct pattern
+    if k is .KwRef || k is .KwMut {
+        let is_ref = p.eat(.KwRef)
+        let is_mut = p.eat(.KwMut)
+        let name = p.parse_ident_span()
+        let subpat = if p.eat(.At) { p.parse_single_pat() } else { NO_ID }
+        return p.ast.push_pat(Pat {
+            kind: .Ident { is_mut, is_ref, name, subpat }
+            span: p.span_from(start)
+        })
+    }
+    if k is .ColonColon || Parser.is_path_segment_tok(k) {
+        let path = p.parse_path_span()
+        let text: view str = span_text(p.ast.src, path)
+        if text == "_" {
+            return p.ast.push_pat(Pat { kind: .Wild, span: p.span_from(start) })
+        }
+        // Range pattern starting with a const path: `MIN..=MAX`
+        if p.peek_kind() is .DotDotEq || p.peek_kind() is .DotDot {
+            let inclusive = p.peek_kind() is .DotDotEq
+            let _ = p.bump()
+            let lo_e = p.ast.push_expr(Expr { kind: .Path { path, turbofish: empty_range() }, span: path })
+            let hi_e = p.parse_pat_lit_expr()
+            return p.ast.push_pat(Pat { kind: .Range { lo: lo_e, hi: hi_e, inclusive }, span: p.span_from(start) })
+        }
+        // Tuple struct / enum variant pattern `Foo(a, b)`
+        if p.peek_kind() is .LParen {
+            let _ = p.bump()
+            let elems = Vec.new<u32>()
+            while !p.is_eof() && !(p.peek_kind() is .RParen) {
+                elems.push(p.parse_pat())
+                if !p.eat(.Comma) {
+                    break
+                }
+            }
+            p.expect(.RParen, "expected `)` in tuple struct pattern")
+            let range = p.ast.push_ids(elems)
+            return p.ast.push_pat(Pat { kind: .TupleStruct { path, elems: range }, span: p.span_from(start) })
+        }
+        // Struct pattern `Foo { a, b: c, .. }`
+        if p.peek_kind() is .LBrace {
+            let _ = p.bump()
+            let fids = Vec.new<u32>()
+            let has_rest = false
+            while !p.is_eof() && !(p.peek_kind() is .RBrace) {
+                if p.eat(.DotDot) {
+                    has_rest = true
+                    p.eat(.Comma)
+                    break
+                }
+                let fs = p.peek().start
+                let is_ref = p.eat(.KwRef)
+                let is_mut = p.eat(.KwMut)
+                let fname = p.parse_ident_span()
+                let fpat = NO_ID
+                let shorthand = false
+                if p.eat(.Colon) {
+                    fpat = p.parse_pat()
+                } else {
+                    shorthand = true
+                    fpat = p.ast.push_pat(Pat {
+                        kind: .Ident { is_mut, is_ref, name: fname, subpat: NO_ID }
+                        span: fname
+                    })
+                }
+                let fid = p.ast.field_inits.len().to_u32()
+                p.ast.field_inits.push(FieldInit {
+                    name: fname
+                    value: fpat
+                    shorthand
+                    span: p.span_from(fs)
+                })
+                fids.push(fid)
+                if !p.eat(.Comma) {
+                    break
+                }
+            }
+            p.expect(.RBrace, "expected `}` in struct pattern")
+            let range = p.ast.push_ids(fids)
+            return p.ast.push_pat(Pat { kind: .Struct { path, fields: range, has_rest }, span: p.span_from(start) })
+        }
+        // Subpattern `x @ pat`
+        if p.eat(.At) {
+            let subpat = p.parse_single_pat()
+            return p.ast.push_pat(Pat {
+                kind: .Ident { is_mut: false, is_ref: false, name: path, subpat }
+                span: p.span_from(start)
+            })
+        }
+        // Distinguish qualified path (`Foo::Bar`, `None`) vs simple ident binding
+        let has_colons = span_text(p.ast.src, path).contains("::")
+        if has_colons {
+            return p.ast.push_pat(Pat { kind: .Path { path }, span: path })
+        }
+        return p.ast.push_pat(Pat {
+            kind: .Ident { is_mut: false, is_ref: false, name: path, subpat: NO_ID }
+            span: path
+        })
+    }
+    p.error_here("expected pattern")
+    let _ = p.bump()
+    p.ast.push_pat(Pat { kind: .Wild, span: p.span_from(start) })
+}
+
+pub fn Parser.parse_pat_lit_expr(mut p: Parser) -> u32 {
+    let start = p.peek().start
+    if p.eat(.Minus) {
+        let inner = p.parse_pat_lit_expr()
+        return p.ast.push_expr(Expr { kind: .Unary { op: .Neg, operand: inner }, span: p.span_from(start) })
+    }
+    let k = p.peek_kind()
+    match k {
+        .IntLit => {
+            let t = p.bump()
+            let sp = tok_span(t)
+            p.ast.push_expr(Expr { kind: .IntLit { span: sp }, span: sp })
+        }
+        .FloatLit => {
+            let t = p.bump()
+            let sp = tok_span(t)
+            p.ast.push_expr(Expr { kind: .FloatLit { span: sp }, span: sp })
+        }
+        .CharLit => {
+            let t = p.bump()
+            let sp = tok_span(t)
+            p.ast.push_expr(Expr { kind: .CharLit { span: sp }, span: sp })
+        }
+        .ByteLit => {
+            let t = p.bump()
+            let sp = tok_span(t)
+            p.ast.push_expr(Expr { kind: .ByteLit { span: sp }, span: sp })
+        }
+        .StrLit => {
+            let t = p.bump()
+            let sp = tok_span(t)
+            p.ast.push_expr(Expr { kind: .StrLit { span: sp, is_raw: false }, span: sp })
+        }
+        .RawStrLit => {
+            let t = p.bump()
+            let sp = tok_span(t)
+            p.ast.push_expr(Expr { kind: .StrLit { span: sp, is_raw: true }, span: sp })
+        }
+        .ByteStrLit => {
+            let t = p.bump()
+            let sp = tok_span(t)
+            p.ast.push_expr(Expr { kind: .ByteStrLit { span: sp }, span: sp })
+        }
+        .KwTrue => {
+            let t = p.bump()
+            p.ast.push_expr(Expr { kind: .BoolLit { val: true }, span: tok_span(t) })
+        }
+        .KwFalse => {
+            let t = p.bump()
+            p.ast.push_expr(Expr { kind: .BoolLit { val: false }, span: tok_span(t) })
+        }
+        _ => {
+            let path = p.parse_path_span()
+            p.ast.push_expr(Expr { kind: .Path { path, turbofish: empty_range() }, span: path })
+        }
+    }
+}

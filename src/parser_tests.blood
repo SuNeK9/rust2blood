@@ -1,0 +1,133 @@
+namespace rust2blood
+
+test "parse functions structs enums impls traits" {
+    let src = """
+/// A 2D point
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Point {
+    pub x: i64,
+    pub y: i64,
+}
+
+pub enum Shape {
+    Unit,
+    Circle(f64),
+    Rect { w: i64, h: i64 },
+}
+
+pub enum Code {
+    Ok = 0,
+    Err = 1,
+}
+
+pub trait Area {
+    fn area(&self) -> f64;
+}
+
+impl Point {
+    pub fn new(x: i64, y: i64) -> Self {
+        Point { x, y }
+    }
+    pub fn move_by(&mut self, dx: i64, dy: i64) {
+        self.x += dx;
+        self.y += dy;
+    }
+}
+
+impl Area for Point {
+    fn area(&self) -> f64 {
+        0.0
+    }
+}
+
+pub const ORIGIN_X: i64 = 0;
+pub type Coord = i64;
+use std::collections::HashMap;
+mod helper {
+    pub fn id(x: u64) -> u64 { x }
+}
+mod external_mod;
+"""
+    let ast = parse_rust(src)
+    assert ast.parse_errors.len() == 0
+    assert ast.structs.len() == 1
+    assert ast.structs[0].derives.copy
+    assert ast.structs[0].derives.clone
+    assert ast.structs[0].derives.debug
+    assert ast.structs[0].derives.partial_eq
+    assert ast.structs[0].derives.eq
+    assert ast.enums.len() == 2
+    assert ast.traits.len() == 1
+    assert ast.impls.len() == 2
+    assert ast.consts.len() == 1
+    assert ast.type_aliases.len() == 1
+    assert ast.uses.len() == 1
+    assert ast.mods.len() == 2
+    assert ast.mods[1].is_external
+}
+
+test "parse expressions control flow match closures macros" {
+    let src = """
+#[test]
+fn test_all() {
+    let mut acc = 0i64;
+    let v = vec![1, 2, 3];
+    let p = Point { x: 1, y: 2, ..base };
+    let f = |x: i64, y: i64| -> i64 { x + y };
+    let g = move || 42;
+    let a = v.iter().filter(|x| *x > 0).map(|x| x * 2).sum::<i64>();
+    if let Some(val) = opt {
+        acc += val;
+    } else if a >= 10 {
+        acc = (a as u64) as i64;
+    }
+    'outer: for i in 0..=10 {
+        while let Some(next) = iter.next() {
+            if next == 0 {
+                continue 'outer;
+            }
+            break 'outer;
+        }
+    }
+    match x {
+        0 => 1,
+        1..=5 | 7..=9 => 2,
+        Some(n) if n > 0 => n,
+        _ => 0,
+    }
+    let Some(z) = opt else { return; };
+    assert_eq!(acc, z);
+}
+"""
+    let ast = parse_rust(src)
+    assert ast.parse_errors.len() == 0
+    assert ast.fns.len() == 1
+    assert ast.fns[0].derives.is_test
+}
+
+test "parse error recovery keeps valid items" {
+    let src = """
+pub fn broken( { @@@ }
+pub fn ok(x: u64) -> u64 { x + 1 }
+"""
+    let ast = parse_rust(src)
+    assert ast.parse_errors.len() > 0
+    assert ast.fns.len() >= 1
+}
+
+test "parse generics turbofish tuple struct" {
+    let src = """
+pub struct Wrapper<T>(pub T);
+pub fn map_pair<T: Clone, const N: usize>(xs: Vec<Vec<T>>) -> usize {
+    let y = foo::<i64, u64>(1, 2)?;
+    let arr = [0u8; 16];
+    let slice = &arr[1..4];
+    xs.len() + y as usize + slice.len()
+}
+"""
+    let ast = parse_rust(src)
+    assert ast.parse_errors.len() == 0
+    assert ast.structs.len() == 1
+    assert ast.structs[0].is_tuple
+    assert ast.fns.len() == 1
+}
