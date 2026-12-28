@@ -2,6 +2,26 @@
 
 All notable changes to `rust2blood` are documented in this file.
 
+## [v0.1.9] - 2026-12-28
+
+### Added & Hardened
+- **Issue `#31`: Trait impl call sites on `str`, `[u8]` slices, and `std::ffi::CStr`:**
+  - `collect_ctx_items` now computes `impl` target types via `ctx.emit_type` (matching `emit_impl_decl` 1-to-1 so `std_ffi_CStr_*` is registered in `ctx.builtin_impl_members`).
+  - `emit_path` checks `ctx.builtin_impl_members` for `parts.len() >= 2` paths so `str::method`, `<[u8]>::method`, `CStr::method`, and `std::ffi::CStr::method` all emit exact mangled top-level functions (`str_method`, `slice_u8_method`, `std_ffi_CStr_method`).
+- **Compound `where`-clause trait bounds on `impl`-level generic params (Waves 62–62b):**
+  - Added `first_clean_trait_bound` with HRTB `for<...>` / `for ` stripping, single-colon associated-type bound rejection (`IntoIterator<Item: AsRef<...>>`), and full Rust std-trait filtering (`Write`, `Read`, `AsRef`, `IntoIterator`, `Fn*`, etc.).
+  - Wired into `extract_where_bounds`, `emit_fn_decl` pre-body `fn_param_bounds`, and `emit_merged_generics` so `impl<Ty> S<Ty> { fn f<C>(&self, cx: C) where Ty: Tr<C> + Copy { Ty::m(self.inner, cx) } }` emits `<Ty: Tr<C>, C>` and rewrites `Ty::m(...)` → `Tr.m<Ty>(...)`.
+- **Closure IIFEs, nested struct literals & std helpers (Wave 62):**
+  - Immediately-invoked zero-arg closures `(|| body)()` emit `{ body }` directly in `emit_call`.
+  - `emit_struct_lit` strips all leading local module segments (`a_mod::b_mod::Inner { ... }` → `Inner { ... }`).
+  - `core::ptr::from_ref` / `from_mut` → `std.ffi.Ptr.null()` / `std.ffi.MutPtr.null()`, and `core::slice::from_raw_parts` / `from_raw_parts_mut` → `[]`.
+- **Core & ecosystem macros (Wave 62):**
+  - `env!("VAR")` → `""`, `core::mem::offset_of!(T, f)` → `0`, `itertools::izip!(a, b, ...)` → `(a).zip(b)...`, and RFC 3695 `cfg_select!` (`eval_cfg_select_body` reusing `eval_cfg_macro_pred`).
+- **Verified 79-crate `rust-lang/rust/compiler/` benchmark (`2,285` `.rs` files, `~43 MB`, Linux `x86_64`, zero `rustc`-specific code in `src/`):**
+  - **`--no-tests` (`rust2blood workspace compiler out --no-tests`, `1,651` files):** **`0.911 s` best / `0.974 s` median** (`-j 1`: `2.723 s`, `100%` bit-identical, **`24.6×` faster** than `22.4 s`), **`28,033 / 28,254` (`99.22%`)** translated, only **`221` blocked** (`−89.1%`), **`0` structural errors** (`syntax_error`, `duplicate_definition`, `unsupported_type`, `unsupported_pattern`, `region_escape_loop_control`, `priv`-qualified), **`7,201` `unbound_name` (`−71.15%` from `24,963`)**, `56` `type_argument`, `40` `not_built_yet`, **`6 / 79` zero-error crates** (`rustc_driver`, `rustc_error_codes`, `rustc_graphviz`, `rustc_llvm`, `rustc_main`, `rustc_ty_walk`).
+  - **Full mode with all 82 test files (`rust2blood workspace compiler out`, `1,733` files):** **`0.923 s` best / `0.936 s` median** (`-j 1`: `2.734 s`, `100%` bit-identical), **`28,842 / 29,078` (`99.19%`)** translated, `236` blocked, **`0` structural errors**, `7,739` `unbound_name`, `56` `type_argument`, `40` `not_built_yet`, **`5 / 79` zero-error crates**.
+  - **Test suite:** **`187 / 187`** passing (`blood check --all-errors`: `ok: check`).
+
 ## [v0.1.8] - 2026-12-28
 
 ### Added & Hardened

@@ -7,7 +7,7 @@
   <a href="/src/main.blood"><img src="https://img.shields.io/badge/Blood%20LOC-14%2C533-b8142c?style=flat-square" alt="14,533 lines of Pure Blood"></a>
   <a href="/system.conf"><img src="https://img.shields.io/badge/Rust-1.101.0%20(Ed.%202024)-d4622b?style=flat-square" alt="Rust 1.101.0 Edition 2024"></a>
   <a href="/LICENSE"><img src="https://img.shields.io/badge/License-MIT-3a7ca5?style=flat-square" alt="License: MIT"></a>
-  <a href="/.github/workflows/ci.yml"><img src="https://img.shields.io/badge/Tests-184%2F184-2f855a?style=flat-square" alt="184/184 Tests"></a>
+  <a href="/.github/workflows/ci.yml"><img src="https://img.shields.io/badge/Tests-187%2F187-2f855a?style=flat-square" alt="187/187 Tests"></a>
   <a href="https://github.com/cinderflaer/rust2blood/releases"><img src="https://img.shields.io/badge/Platform-Linux%20x86__64-4a5568?style=flat-square" alt="Platform: Linux x86_64"></a>
 </p>
 
@@ -25,7 +25,7 @@
 
 **rust2blood** is a native **Rust 1.101.0 (Edition 2024) → Blood (`v0.0.25`)** transpiler, multi-file workspace migrator, multi-host C-ABI bridge generator, and differential verifier written in **100% Pure Blood (`v0.0.25`)**. It compiles to a single `1.41 MiB` native binary with **zero Python**, **zero Tree-sitter C bindings**, and **zero pinned nightly `rustc_private`** dependencies. The compiler tree under [`/src`](/src) holds `14,533` lines across `22` `.blood` files (`17` source files, `5` test suites, `0` `.c`/`.h` files, `0` `std.Unsafe`).
 
-> **Status:** `v0.1.8` ships `184/184` passing native tests (including sub-second parallel Pass 1b macro caching, Cargo workspace globs & `--vendor <dir>`, RFC 3086 `${ignore($var)}` / `$$`, RFC 2298 nested `$(...)?`, macro-defining macros, `smallvec!`/`thin_vec!`, `thread_local!`, RFC 2532 defaulted trait associated types, parameterized-bound `Trait.method<T>`, `impl` assoc generic lifting, `test` dedup across files & inline mods, turbofish `!` lowering, `.Variant` `for`-binder desugaring, `std::ptr`/`mem::drop`/`Ordering`/`CStr`/`LazyLock`/`CString`, and differential verification against `rustc 1.101.0 -C overflow-checks=yes`). On `rust-lang/rust/compiler/` (`79` crates, `2,285` `.rs` files, `~43 MB`, Linux `x86_64`, zero `rustc`-specific code), `rust2blood workspace compiler out --no-tests` transpiles **`1,651` `.blood` files (`28,022 / 28,254` functions = `99.18%`, `232` blocked, `−88.6%` vs `v0.1.6`)** in **`0.936 s` best / `0.990 s` median** (`23.9×` faster than `22.4 s`, `-j 1`: `2.718 s`, `100%` bit-identical) with **`0` structural errors** (`syntax_error`, `duplicate_definition`, `unsupported_type`, `unsupported_pattern`, `region_escape_loop_control`, `priv`-qualified), **`7,488` `unbound_name` (`−70.00%` from `24,963`)**, `60` `type_argument`, `42` `not_built_yet`, and **`5/79` zero-error crates**; full mode with all 82 test files (`1,733` `.blood` files, **`28,831 / 29,078` = `99.15%`**) runs in **`0.927 s` best / `0.938 s` median** (`3.3×` over `-j 1` `3.085 s`, `100%` bit-identical) with **`0` structural errors**, `8,027` `unbound_name`, and `4/79` zero-error crates. Reproducible zero-Nix [`vsection`](https://github.com/cinderflaer/Vsection) builds live in [`/system.conf`](/system.conf).
+> **Status:** `v0.1.9` ships `187/187` passing native tests (including Issue `#31` mangled trait-impl call-site resolution on `str`/`[u8]`/`std::ffi::CStr`, compound `where`-clause trait bounds with HRTB stripping and Rust std-trait filtering, zero-arg closure IIFE unwrapping, multi-segment local-mod struct-literal stripping, `ptr::from_ref`/`from_mut` and `slice::from_raw_parts`, `env!`/`offset_of!`/`cfg_select!`/`izip!`, sub-second parallel Pass 1b macro caching, Cargo workspace globs & `--vendor <dir>`, and differential verification against `rustc 1.101.0 -C overflow-checks=yes`). On `rust-lang/rust/compiler/` (`79` crates, `2,285` `.rs` files, `~43 MB`, Linux `x86_64`, zero `rustc`-specific code), `rust2blood workspace compiler out --no-tests` transpiles **`1,651` `.blood` files (`28,033 / 28,254` functions = `99.22%`, `221` blocked, `−89.1%`)** in **`0.911 s` best / `0.974 s` median** (`24.6×` faster than `22.4 s`, `-j 1`: `2.723 s`, `100%` bit-identical) with **`0` structural errors** (`syntax_error`, `duplicate_definition`, `unsupported_type`, `unsupported_pattern`, `region_escape_loop_control`, `priv`-qualified), **`7,201` `unbound_name` (`−71.15%` from `24,963`)**, `56` `type_argument`, `40` `not_built_yet`, and **`6/79` zero-error crates** (`rustc_driver`, `rustc_error_codes`, `rustc_graphviz`, `rustc_llvm`, `rustc_main`, `rustc_ty_walk`); full mode with all 82 test files (`1,733` `.blood` files, **`28,842 / 29,078` = `99.19%`**) runs in **`0.923 s` best / `0.936 s` median** (`-j 1`: `2.734 s`, `100%` bit-identical) with **`0` structural errors**, `7,739` `unbound_name`, and **`5/79` zero-error crates**. Reproducible zero-Nix [`vsection`](https://github.com/cinderflaer/Vsection) builds live in [`/system.conf`](/system.conf).
 
 <table width="100%">
   <tr>
@@ -74,12 +74,12 @@ large_numeric (2,201 LOC)    █                        8.11 ms          (ba.py:
 
 ## Quick Start
 
-### Install Prebuilt Release (`v0.1.8`)
+### Install Prebuilt Release (`v0.1.9`)
 
 Download the SHA-256-verified Linux `x86_64` tarball from [GitHub Releases](https://github.com/cinderflaer/rust2blood/releases):
 
 ```sh
-ver=v0.1.8
+ver=v0.1.9
 base="https://github.com/cinderflaer/rust2blood/releases/download/${ver}"
 curl -fsSLO "${base}/rust2blood-${ver}-linux-x86_64.tar.gz"
 curl -fsSLO "${base}/SHA256SUMS.txt"
