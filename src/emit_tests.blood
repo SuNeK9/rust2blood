@@ -3451,3 +3451,55 @@ test "emit and e2e blood check wave 53 plain str dollar map underscore do yeet a
         check_emitted_pkg("wave53_str_dollar_map_yeet_newtype_const", src)?
     }
 }
+
+test "emit and e2e blood check wave 54 arc rc oncelock nonnull expr constructors" {
+    let src = """
+    use std::sync::{Arc, OnceLock};
+    use std::rc::Rc;
+    use std::mem::ManuallyDrop;
+    use std::ptr::NonNull;
+
+    pub fn arc_ops(a: Arc<u32>, b: Arc<u32>) -> (u32, bool, u64) {
+        let c = Arc::clone(&a);
+        let d = Arc::new(7u32);
+        let eq = Arc::ptr_eq(&a, &b);
+        let cnt = Arc::strong_count(&a) + Arc::weak_count(&b);
+        (c + d, eq, cnt)
+    }
+
+    pub fn rc_and_md(x: Rc<i32>) -> i32 {
+        let y = Rc::clone(&x);
+        let z = ManuallyDrop::new(y);
+        ManuallyDrop::into_inner(z)
+    }
+
+    pub fn nonnull_ops(p: u64) -> (Option<u64>, u64, u64) {
+        let a = NonNull::new(p);
+        let b = NonNull::new_unchecked(p);
+        let c = NonNull::dangling();
+        (a, b, c)
+    }
+
+    pub fn once_new() -> Option<u32> {
+        OnceLock::new()
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("(a).clone()")
+    assert out.code.contains("(a == b)")
+    assert out.code.contains("1u64 + 1u64")
+    assert out.code.contains(".Some(p)")
+    assert out.code.contains("0u64")
+    assert out.code.contains(".None")
+    assert !out.code.contains("Arc.clone")
+    assert !out.code.contains("Arc.ptr_eq")
+    assert !out.code.contains("Rc.clone")
+    assert !out.code.contains("ManuallyDrop.new")
+    assert !out.code.contains("NonNull.new")
+    assert !out.code.contains("OnceLock.new")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave54_std_wrapper_expr_ctors", src)?
+    }
+}
