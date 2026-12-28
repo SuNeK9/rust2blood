@@ -1534,8 +1534,8 @@ test "emit wave 11 impl iter lifetimes macro fallback hrtb fn turbofish fails st
     let out = transpile_source(src, TranspileOptions {})
     assert out.parse_errors.is_empty()
     assert out.code.contains("-> Vec<(i32, u32)>")
-    assert out.code.contains("bounds: Vec<hir.GenericBound>")
-    assert out.code.contains("-> Vec<ty.Binder<I, ty.ClauseKind<I>>>")
+    assert out.code.contains("bounds: Vec<GenericBound>")
+    assert out.code.contains("-> Vec<Binder<I, ClauseKind<I>>>")
     assert !out.code.contains("ClauseKind<I>>>>")
     assert out.code.contains("(1, (), 2)")
     assert out.code.contains("pub fn hrtb_fn<T>(f: (TyCtxt) -> T) -> T")
@@ -3255,5 +3255,38 @@ test "emit and e2e blood check wave 46 lift generic param assoc types" {
     assert out.code.contains("-> Option<(Output, Error)>")
     provide { std.sys.Host } {
         check_emitted_pkg("wave46_lift_param_assoc", src)?
+    }
+}
+
+test "emit and e2e blood check wave 46b iter item real parse and const generic args" {
+    let src = """
+    pub trait Graph {
+        type Node;
+        fn iter_nodes(&self) -> impl Iterator<Item = Self::Node>;
+    }
+
+    pub fn iter_mut_pairs<K, V>(xs: Vec<(K, V)>) -> impl Iterator<Item = (&K, &mut V)> {
+        xs
+    }
+
+    pub fn iter_names(xs: Vec<(String, u128)>) -> impl Iterator<Item = (String, u128)> {
+        xs
+    }
+
+    pub struct Reject<I, const A: bool, const B: bool>(pub I);
+    pub fn make_reject<I: Copy>(x: I) -> Reject<I, false, false> {
+        Reject(x)
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("Vec<(K, V)>")
+    assert !out.code.contains("mut V")
+    assert out.code.contains("Vec<(str, u64)>")
+    assert !out.code.contains("String")
+    assert out.code.contains("-> Reject<I>")
+    assert !out.code.contains("Reject<I, false")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave46b_iter_item_const_generics", src)?
     }
 }

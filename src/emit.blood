@@ -522,6 +522,27 @@ pub fn replace_self_ty(s: str, self_ty: str) -> str {
     out.to_str() catch { std.Malformed => s.clone() }
 }
 
+priv fn is_const_generic_ast_ty(ast: Ast, ty_id: u32) -> bool {
+    if ty_id == NO_ID || ty_id.to_u64() >= ast.tys.len() {
+        return false
+    }
+    if ast.tys[ty_id.to_u64()].kind is .Path { path, args } {
+        if args.len == 0 {
+            let s = span_str(ast.src, path).trim()
+            if s == "true" || s == "false" || s.starts_with("{") {
+                return true
+            }
+            if !s.is_empty() {
+                let b = s.byte(0)
+                if (b >= '0' && b <= '9') || b == '-' {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
 priv fn is_any_trait_bound(raw: str) -> bool {
     let parts = raw.split("+")
     for p in parts {
@@ -644,8 +665,17 @@ priv fn EmitCtx.emit_type_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty
             if bstr.contains("Iterator") && bstr.contains("Item") && bstr.contains("=") {
                 let item_raw = extract_assoc_item_type(bstr)
                 if !item_raw.is_empty() {
-                    let norm_item = strip_lifetimes_in_bound(item_raw.replace("::", ".").replace("&mut ", "").replace("&", ""))
-                    let flat_item = flatten_bound_paths(ctx, norm_item)
+                    let sub_src = "type __IterItem = ${item_raw};"
+                    let sub_ast = parse_rust(move sub_src)
+                    if sub_ast.parse_errors.is_empty() && sub_ast.type_aliases.len() == 1 && sub_ast.type_aliases[0].ty != NO_ID {
+                        let sub_sema = analyze_ast(sub_ast)
+                        ctx.out.push_str("Vec<")
+                        ctx.emit_type(sub_ast, sub_sema, sub_ast.type_aliases[0].ty)
+                        ctx.out.push_byte('>')
+                        return
+                    }
+                    let norm_item = strip_lifetimes_in_bound(item_raw.replace("&mut ", "").replace("&", "").replace("::", "."))
+                    let flat_item = flatten_bound_paths(ctx, norm_item).replace("String", "str").replace("u128", "u64").replace("i128", "i64")
                     let qual_item = qualify_dep_ident(ctx, flat_item)
                     ctx.out.push_str("Vec<")
                     ctx.out.push_str(qual_item)
@@ -766,7 +796,7 @@ priv fn EmitCtx.emit_type_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty
                             let aidx = (args.start + ai).to_u64()
                             if aidx < ast.id_pool.len() {
                                 let aid = ast.id_pool[aidx]
-                                if aid != NO_ID && aid.to_u64() < ast.tys.len() {
+                                if aid != NO_ID && aid.to_u64() < ast.tys.len() && !is_const_generic_ast_ty(ast, aid) {
                                     if emitted_a > 0 { ctx.out.push_str(", ") }
                                     ctx.emit_type(ast, sema, aid)
                                     emitted_a += 1
@@ -807,7 +837,7 @@ priv fn EmitCtx.emit_type_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty
                         let aidx = (args.start + ai).to_u64()
                         if aidx < ast.id_pool.len() {
                             let aid = ast.id_pool[aidx]
-                            if aid != NO_ID && aid.to_u64() < ast.tys.len() {
+                            if aid != NO_ID && aid.to_u64() < ast.tys.len() && !is_const_generic_ast_ty(ast, aid) {
                                 if emitted_a > 0 { ctx.out.push_str(", ") }
                                 ctx.emit_type(ast, sema, aid)
                                 emitted_a += 1
