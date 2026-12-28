@@ -1,0 +1,169 @@
+namespace rust2blood
+
+priv fn default_opts() -> TranspileOptions {
+    TranspileOptions {
+        namespace_name: "testport"
+        emit_tests: true
+        emit_docs: true
+        strict: false
+    }
+}
+
+test "emit struct named tuple unit and derives" {
+    let src = """
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    pub struct Point {
+        pub x: i32,
+        pub y: i32,
+    }
+
+    pub struct Pair(pub u64, u32);
+    pub struct Marker;
+    """
+    let out = transpile_source(src, default_opts())
+    assert(out.code.contains("namespace testport"))
+    assert(out.code.contains("@derive(Copy, Eq)"))
+    assert(out.code.contains("pub struct Point"))
+    assert(out.code.contains("pub x: i32"))
+    assert(out.code.contains("pub struct Pair"))
+    assert(out.code.contains("f0: u64"))
+    assert(out.code.contains("pub struct Marker {}"))
+}
+
+test "emit enum variants and explicit discriminant helpers" {
+    let src = """
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub enum Status {
+        Ok = 0,
+        Err = 1,
+        Retry = 5,
+    }
+    """
+    let out = transpile_source(src, default_opts())
+    assert(out.code.contains("pub enum Status"))
+    assert(out.code.contains("Status.to_discriminant"))
+    assert(out.code.contains("Status.from_discriminant"))
+    assert(out.code.contains("Retry => 5"))
+}
+
+test "emit free function arithmetic casts and mut" {
+    let src = """
+    pub fn add_cast(a: i32, b: u32) -> i64 {
+        let sum = a as i64 + b as i64;
+        sum
+    }
+
+    pub fn flag_num(flag: bool) -> i64 {
+        flag as i64
+    }
+    """
+    let out = transpile_source(src, default_opts())
+    assert(out.translated_count == 2)
+    assert(out.blocked_count == 0)
+    assert(out.code.contains("pub fn add_cast(a: i32, b: u32) -> i64"))
+    assert(out.code.contains(".to_i64()"))
+}
+
+test "emit impl methods Default and Display" {
+    let src = """
+    pub struct Counter {
+        pub n: u64,
+    }
+
+    impl Counter {
+        pub fn new(n: u64) -> Self {
+            Counter { n }
+        }
+
+        pub fn inc(&mut self) {
+            self.n += 1;
+        }
+    }
+
+    impl Default for Counter {
+        fn default() -> Self {
+            Counter { n: 0 }
+        }
+    }
+    """
+    let out = transpile_source(src, default_opts())
+    assert(out.code.contains("pub fn Counter.new(n: u64) -> Counter"))
+    assert(out.code.contains("pub fn Counter.inc(mut val: Counter)"))
+    assert(out.code.contains("pub fn Counter.default() -> Counter"))
+}
+
+test "emit iterator chain fusion sum filter map" {
+    let src = """
+    pub fn sum_even_sq(xs: Vec<i64>) -> i64 {
+        xs.iter().filter(|x| x % 2 == 0).map(|x| x * x).sum()
+    }
+    """
+    let out = transpile_source(src, default_opts())
+    assert(out.translated_count == 1)
+    assert(out.code.contains("for _el_"))
+    assert(out.code.contains("_acc_"))
+    assert(out.code.contains("if "))
+}
+
+test "emit macros vec format println assert matches" {
+    let src = """
+    pub fn demo(x: i32) {
+        let v = vec![1, 2, 3];
+        let z = vec![0; 8];
+        let s = format!("val={}", x);
+        println!("hello {}", s);
+        assert_eq!(x, 1);
+        let ok = matches!(x, 1);
+        let _ = (v, z, ok);
+    }
+    """
+    let out = transpile_source(src, default_opts())
+    assert(out.uses_stdio)
+    assert(out.code.contains("[1, 2, 3]"))
+    assert(out.code.contains("Vec.filled(8, 0)"))
+    assert(out.code.contains("std.sys.Stdio.write_out("))
+    assert(out.code.contains("needs { std.sys.Stdio }"))
+}
+
+test "emit graceful partial stub for async fn" {
+    let src = """
+    pub async fn fetch_data() -> i32 {
+        42
+    }
+
+    pub fn sync_ok() -> i32 {
+        7
+    }
+    """
+    let out = transpile_source(src, default_opts())
+    assert(out.translated_count == 1)
+    assert(out.blocked_count == 1)
+    assert(out.code.contains("TODO(rust2blood): async fn is not yet supported"))
+    assert(out.code.contains("pub fn sync_ok() -> i32"))
+}
+
+test "emit match range pattern lowered to guard" {
+    let src = """
+    pub fn classify(c: u8) -> i32 {
+        match c {
+            0..=9 => 1,
+            _ => 0,
+        }
+    }
+    """
+    let out = transpile_source(src, default_opts())
+    assert(out.code.contains("if _m_"))
+    assert(out.code.contains(">="))
+    assert(out.code.contains("<="))
+}
+
+test "emit rust test attribute as blood test" {
+    let src = """
+    #[test]
+    fn adds_two() {
+        assert_eq!(1 + 1, 2);
+    }
+    """
+    let out = transpile_source(src, default_opts())
+    assert(out.code.contains("test \"adds_two\" {"))
+}

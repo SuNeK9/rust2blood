@@ -1,0 +1,452 @@
+namespace rust2blood
+
+@derive(Copy, Eq)
+priv enum IterStageKind {
+    Filter { closure: u32 }
+    Map { closure: u32 }
+    Enumerate
+    Take { count: u32 }
+    Skip { count: u32 }
+    Rev
+    StepBy { step: u32 }
+    Zip { other: u32 }
+}
+
+priv struct IterChain {
+    pub source: u32
+    pub source_is_chars: bool
+    pub stages: Vec<IterStageKind>
+    pub terminal: str
+    pub term_args: IdRange
+}
+
+pub fn try_emit_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32) -> bool {
+    if expr_id == NO_ID || expr_id.to_u64() >= ast.exprs.len() {
+        return false
+    }
+    let e = ast.exprs[expr_id.to_u64()]
+    let .MethodCall { receiver, method, turbofish: _, args } = e.kind else {
+        return false
+    }
+    let term = span_str(ast.src, method)
+    if !is_iter_terminal(term) {
+        return false
+    }
+    let stages_rev: Vec<IterStageKind> = []
+    let cur = receiver
+    let found_source = false
+    let source_is_chars = false
+    let source_expr = NO_ID
+
+    for _ in 0..32 {
+        if cur == NO_ID || cur.to_u64() >= ast.exprs.len() {
+            break
+        }
+        let ce = ast.exprs[cur.to_u64()]
+        match ce.kind {
+            .MethodCall { receiver: next_recv, method: msp, turbofish: _, args: margs } => {
+                let m = span_str(ast.src, msp)
+                if m == "iter" || m == "into_iter" || m == "iter_mut" || m == "bytes" {
+                    source_expr = next_recv
+                    found_source = true
+                    break
+                } else if m == "chars" {
+                    source_expr = next_recv
+                    source_is_chars = true
+                    found_source = true
+                    break
+                } else if m == "filter" && margs.len == 1 {
+                    stages_rev.push(IterStageKind.Filter { closure: ast.id_pool[margs.start.to_u64()] })
+                } else if m == "map" && margs.len == 1 {
+                    stages_rev.push(IterStageKind.Map { closure: ast.id_pool[margs.start.to_u64()] })
+                } else if m == "enumerate" {
+                    stages_rev.push(IterStageKind.Enumerate)
+                } else if m == "take" && margs.len == 1 {
+                    stages_rev.push(IterStageKind.Take { count: ast.id_pool[margs.start.to_u64()] })
+                } else if m == "skip" && margs.len == 1 {
+                    stages_rev.push(IterStageKind.Skip { count: ast.id_pool[margs.start.to_u64()] })
+                } else if m == "rev" {
+                    stages_rev.push(IterStageKind.Rev)
+                } else if m == "step_by" && margs.len == 1 {
+                    stages_rev.push(IterStageKind.StepBy { step: ast.id_pool[margs.start.to_u64()] })
+                } else if m == "zip" && margs.len == 1 {
+                    stages_rev.push(IterStageKind.Zip { other: ast.id_pool[margs.start.to_u64()] })
+                } else {
+                    break
+                }
+                cur = next_recv
+            }
+            .Range { lo: _, hi: _, inclusive: _ } => {
+                source_expr = cur
+                found_source = true
+                break
+            }
+            _ => break
+        }
+    }
+
+    if !found_source || source_expr == NO_ID {
+        return false
+    }
+
+    let stages: Vec<IterStageKind> = []
+    let i = stages_rev.len()
+    while i > 0 {
+        i -= 1
+        stages.push(stages_rev[i])
+    }
+
+    let chain = IterChain {
+        source: source_expr
+        source_is_chars
+        stages
+        terminal: term
+        term_args: args
+    }
+    emit_fused_iter_chain(mut ctx, ast, sema, chain)
+    true
+}
+
+priv fn is_iter_terminal(m: str) -> bool {
+    match m {
+        "sum" | "product" | "count" | "fold" | "any" | "all" | "find" | "position" | "collect" | "for_each" | "min" | "max" => true
+        _ => false
+    }
+}
+
+priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chain: IterChain) {
+    let acc = ctx.fresh_tmp("acc")
+    let elem = ctx.fresh_tmp("el")
+    let idx_var = ctx.fresh_tmp("idx")
+    let taken_var = ctx.fresh_tmp("taken")
+    let has_enum = false
+    let has_take = false
+    let take_expr = NO_ID
+    let has_skip = false
+    let skip_expr = NO_ID
+    let has_step = false
+    let step_expr = NO_ID
+    let has_rev = false
+    for st in chain.stages {
+        match st {
+            .Enumerate => has_enum = true
+            .Take { count } => {
+                has_take = true
+                take_expr = count
+            }
+            .Skip { count } => {
+                has_skip = true
+                skip_expr = count
+            }
+            .StepBy { step } => {
+                has_step = true
+                step_expr = step
+            }
+            .Rev => has_rev = true
+            _ => {}
+        }
+    }
+
+    ctx.out.push_str("{\n")
+    ctx.indent += 1
+
+    match chain.terminal {
+        "sum" => ctx.push_line("let ${acc} = 0")
+        "product" => ctx.push_line("let ${acc} = 1")
+        "count" => ctx.push_line("let ${acc}: u64 = 0")
+        "collect" => ctx.push_line("let ${acc} = []")
+        "any" => ctx.push_line("let ${acc} = false")
+        "all" => ctx.push_line("let ${acc} = true")
+        "find" | "position" => ctx.push_line("let ${acc} = .None")
+        "fold" => {
+            ctx.write_indent()
+            ctx.out.push_str("let ")
+            ctx.out.push_str(acc)
+            ctx.out.push_str(" = ")
+            if chain.term_args.len >= 1 {
+                emit_expr(mut ctx, ast, sema, ast.id_pool[chain.term_args.start.to_u64()])
+            } else {
+                ctx.out.push_byte('0')
+            }
+            ctx.out.push_byte('\n')
+        }
+        _ => {}
+    }
+
+    if has_enum || has_skip || has_step {
+        ctx.push_line("let ${idx_var}: u64 = 0")
+    }
+    if has_take {
+        ctx.push_line("let ${taken_var}: u64 = 0")
+    }
+
+    let src_var = ctx.fresh_tmp("src")
+    if has_rev {
+        ctx.write_indent()
+        ctx.out.push_str("let ")
+        ctx.out.push_str(src_var)
+        ctx.out.push_str(" = ")
+        emit_expr(mut ctx, ast, sema, chain.source)
+        ctx.out.push_byte('\n')
+        ctx.push_line("let _ri = ${src_var}.len()")
+        ctx.push_line("while _ri > 0 {")
+        ctx.indent += 1
+        ctx.push_line("_ri -= 1")
+        ctx.push_line("let ${elem} = ${src_var}[_ri]")
+    } else {
+        ctx.write_indent()
+        ctx.out.push_str("for ")
+        ctx.out.push_str(elem)
+        ctx.out.push_str(" in ")
+        emit_expr(mut ctx, ast, sema, chain.source)
+        if chain.source_is_chars {
+            ctx.out.push_str(".chars()")
+        }
+        ctx.out.push_str(" {\n")
+        ctx.indent += 1
+    }
+
+    if has_skip {
+        ctx.write_indent()
+        ctx.out.push_str("if ")
+        ctx.out.push_str(idx_var)
+        ctx.out.push_str(" < ")
+        emit_expr(mut ctx, ast, sema, skip_expr)
+        ctx.out.push_str(" { ")
+        ctx.out.push_str(idx_var)
+        ctx.out.push_str(" += 1; continue }\n")
+    }
+    if has_step {
+        ctx.write_indent()
+        ctx.out.push_str("if ")
+        ctx.out.push_str(idx_var)
+        ctx.out.push_str(" % ")
+        emit_expr(mut ctx, ast, sema, step_expr)
+        ctx.out.push_str(" != 0 { ")
+        ctx.out.push_str(idx_var)
+        ctx.out.push_str(" += 1; continue }\n")
+    }
+
+    let cur_elem = elem.clone()
+    let open_ifs: u64 = 0
+    for st in chain.stages {
+        match st {
+            .Filter { closure } => {
+                let (param_name, body_id) = unpack_closure1(ast, closure)
+                if body_id != NO_ID {
+                    if !param_name.is_empty() {
+                        ctx.push_line("let ${param_name} = ${cur_elem}")
+                    }
+                    ctx.write_indent()
+                    ctx.out.push_str("if ")
+                    emit_expr(mut ctx, ast, sema, body_id)
+                    ctx.out.push_str(" {\n")
+                    ctx.indent += 1
+                    open_ifs += 1
+                }
+            }
+            .Map { closure } => {
+                let (param_name, body_id) = unpack_closure1(ast, closure)
+                let next_el = ctx.fresh_tmp("mapped")
+                if body_id != NO_ID {
+                    if !param_name.is_empty() {
+                        ctx.push_line("let ${param_name} = ${cur_elem}")
+                    }
+                    ctx.write_indent()
+                    ctx.out.push_str("let ")
+                    ctx.out.push_str(next_el)
+                    ctx.out.push_str(" = ")
+                    emit_expr(mut ctx, ast, sema, body_id)
+                    ctx.out.push_byte('\n')
+                    cur_elem = next_el
+                }
+            }
+            .Enumerate => {
+                let next_el = ctx.fresh_tmp("en")
+                ctx.push_line("let ${next_el} = (${idx_var}, ${cur_elem})")
+                cur_elem = next_el
+            }
+            _ => {}
+        }
+    }
+
+    if has_take {
+        ctx.write_indent()
+        ctx.out.push_str("if ")
+        ctx.out.push_str(taken_var)
+        ctx.out.push_str(" >= ")
+        emit_expr(mut ctx, ast, sema, take_expr)
+        ctx.out.push_str(" { break }\n")
+        ctx.push_line("${taken_var} += 1")
+    }
+
+    match chain.terminal {
+        "sum" => ctx.push_line("${acc} += ${cur_elem}")
+        "product" => ctx.push_line("${acc} *= ${cur_elem}")
+        "count" => ctx.push_line("${acc} += 1")
+        "collect" => ctx.push_line("${acc}.push(${cur_elem})")
+        "any" => {
+            if chain.term_args.len == 1 {
+                let (p, b) = unpack_closure1(ast, ast.id_pool[chain.term_args.start.to_u64()])
+                if b != NO_ID {
+                    if !p.is_empty() {
+                        ctx.push_line("let ${p} = ${cur_elem}")
+                    }
+                    ctx.write_indent()
+                    ctx.out.push_str("if ")
+                    emit_expr(mut ctx, ast, sema, b)
+                    ctx.out.push_str(" { ")
+                    ctx.out.push_str(acc)
+                    ctx.out.push_str(" = true; break }\n")
+                }
+            }
+        }
+        "all" => {
+            if chain.term_args.len == 1 {
+                let (p, b) = unpack_closure1(ast, ast.id_pool[chain.term_args.start.to_u64()])
+                if b != NO_ID {
+                    if !p.is_empty() {
+                        ctx.push_line("let ${p} = ${cur_elem}")
+                    }
+                    ctx.write_indent()
+                    ctx.out.push_str("if !(")
+                    emit_expr(mut ctx, ast, sema, b)
+                    ctx.out.push_str(") { ")
+                    ctx.out.push_str(acc)
+                    ctx.out.push_str(" = false; break }\n")
+                }
+            }
+        }
+        "find" => {
+            if chain.term_args.len == 1 {
+                let (p, b) = unpack_closure1(ast, ast.id_pool[chain.term_args.start.to_u64()])
+                if b != NO_ID {
+                    if !p.is_empty() {
+                        ctx.push_line("let ${p} = ${cur_elem}")
+                    }
+                    ctx.write_indent()
+                    ctx.out.push_str("if ")
+                    emit_expr(mut ctx, ast, sema, b)
+                    ctx.out.push_str(" { ")
+                    ctx.out.push_str(acc)
+                    ctx.out.push_str(" = .Some(")
+                    ctx.out.push_str(cur_elem)
+                    ctx.out.push_str("); break }\n")
+                }
+            }
+        }
+        "position" => {
+            if chain.term_args.len == 1 {
+                let (p, b) = unpack_closure1(ast, ast.id_pool[chain.term_args.start.to_u64()])
+                if b != NO_ID {
+                    if !p.is_empty() {
+                        ctx.push_line("let ${p} = ${cur_elem}")
+                    }
+                    ctx.write_indent()
+                    ctx.out.push_str("if ")
+                    emit_expr(mut ctx, ast, sema, b)
+                    ctx.out.push_str(" { ")
+                    ctx.out.push_str(acc)
+                    ctx.out.push_str(" = .Some(")
+                    ctx.out.push_str(idx_var)
+                    ctx.out.push_str("); break }\n")
+                }
+            }
+        }
+        "fold" => {
+            if chain.term_args.len >= 2 {
+                let (p1, p2, b) = unpack_closure2(ast, ast.id_pool[(chain.term_args.start + 1).to_u64()])
+                if b != NO_ID {
+                    if !p1.is_empty() {
+                        ctx.push_line("let ${p1} = ${acc}")
+                    }
+                    if !p2.is_empty() {
+                        ctx.push_line("let ${p2} = ${cur_elem}")
+                    }
+                    ctx.write_indent()
+                    ctx.out.push_str(acc)
+                    ctx.out.push_str(" = ")
+                    emit_expr(mut ctx, ast, sema, b)
+                    ctx.out.push_byte('\n')
+                }
+            }
+        }
+        "for_each" => {
+            if chain.term_args.len == 1 {
+                let (p, b) = unpack_closure1(ast, ast.id_pool[chain.term_args.start.to_u64()])
+                if b != NO_ID {
+                    if !p.is_empty() {
+                        ctx.push_line("let ${p} = ${cur_elem}")
+                    }
+                    ctx.write_indent()
+                    emit_expr(mut ctx, ast, sema, b)
+                    ctx.out.push_byte('\n')
+                }
+            }
+        }
+        _ => {}
+    }
+
+    for _ in 0..open_ifs {
+        ctx.indent -= 1
+        ctx.push_line("}")
+    }
+
+    if has_enum || has_skip || has_step {
+        ctx.push_line("${idx_var} += 1")
+    }
+
+    ctx.indent -= 1
+    ctx.push_line("}")
+
+    if chain.terminal != "for_each" {
+        ctx.push_line(acc)
+    }
+    ctx.indent -= 1
+    ctx.write_indent()
+    ctx.out.push_byte('}')
+}
+
+priv fn unpack_closure1(ast: Ast, expr_id: u32) -> (str, u32) {
+    if expr_id == NO_ID || expr_id.to_u64() >= ast.exprs.len() {
+        return ("", NO_ID)
+    }
+    let e = ast.exprs[expr_id.to_u64()]
+    if e.kind is .Closure { is_move: _, params, ret_ty: _, body } {
+        let pname = if params.len >= 1 && params.start.to_u64() < ast.id_pool.len() {
+            let pid = ast.id_pool[params.start.to_u64()]
+            if pid.to_u64() < ast.params.len() {
+                escape_blood_ident(span_str(ast.src, ast.params[pid.to_u64()].name))
+            } else {
+                ""
+            }
+        } else {
+            ""
+        }
+        return (pname, body)
+    }
+    ("", NO_ID)
+}
+
+priv fn unpack_closure2(ast: Ast, expr_id: u32) -> (str, str, u32) {
+    if expr_id == NO_ID || expr_id.to_u64() >= ast.exprs.len() {
+        return ("", "", NO_ID)
+    }
+    let e = ast.exprs[expr_id.to_u64()]
+    if e.kind is .Closure { is_move: _, params, ret_ty: _, body } {
+        let p1 = if params.len >= 1 && params.start.to_u64() < ast.id_pool.len() {
+            let pid = ast.id_pool[params.start.to_u64()]
+            if pid.to_u64() < ast.params.len() {
+                escape_blood_ident(span_str(ast.src, ast.params[pid.to_u64()].name))
+            } else { "" }
+        } else { "" }
+        let p2 = if params.len >= 2 && (params.start + 1).to_u64() < ast.id_pool.len() {
+            let pid = ast.id_pool[(params.start + 1).to_u64()]
+            if pid.to_u64() < ast.params.len() {
+                escape_blood_ident(span_str(ast.src, ast.params[pid.to_u64()].name))
+            } else { "" }
+        } else { "" }
+        return (p1, p2, body)
+    }
+    ("", "", NO_ID)
+}

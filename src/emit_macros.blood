@@ -1,0 +1,202 @@
+namespace rust2blood
+
+pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, body_start: u32, body_end: u32, args: IdRange) {
+    match name {
+        "vec" => emit_vec_macro(mut ctx, ast, sema, body_start, body_end, args)
+        "format" => emit_format_macro(mut ctx, ast, sema, args)
+        "println" => {
+            ctx.current_fn_uses_stdio = true
+            ctx.out.push_str("std.sys.Stdio.write_out(")
+            emit_format_macro(mut ctx, ast, sema, args)
+            ctx.out.push_str(" + \"\\n\")?")
+        }
+        "print" => {
+            ctx.current_fn_uses_stdio = true
+            ctx.out.push_str("std.sys.Stdio.write_out(")
+            emit_format_macro(mut ctx, ast, sema, args)
+            ctx.out.push_str(")?")
+        }
+        "eprintln" | "eprint" => {
+            ctx.current_fn_uses_stdio = true
+            ctx.out.push_str("std.sys.Stdio.eprintln(")
+            emit_format_macro(mut ctx, ast, sema, args)
+            ctx.out.push_byte(')')
+        }
+        "assert" => emit_assert_macro(mut ctx, ast, sema, args)
+        "assert_eq" => emit_assert_cmp_macro(mut ctx, ast, sema, args, "!=")
+        "assert_ne" => emit_assert_cmp_macro(mut ctx, ast, sema, args, "==")
+        "matches" => {
+            if args.len >= 2 {
+                emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
+                ctx.out.push_str(" is ")
+                emit_expr(mut ctx, ast, sema, ast.id_pool[(args.start + 1).to_u64()])
+            } else {
+                ctx.out.push_str("false")
+            }
+        }
+        "dbg" => {
+            ctx.out.push_str("dbg(")
+            for i in 0..args.len {
+                if i > 0 {
+                    ctx.out.push_str(", ")
+                }
+                emit_expr(mut ctx, ast, sema, ast.id_pool[(args.start + i).to_u64()])
+            }
+            ctx.out.push_byte(')')
+        }
+        "panic" => {
+            ctx.out.push_str("panic(")
+            if args.len >= 1 {
+                emit_format_macro(mut ctx, ast, sema, args)
+            } else {
+                ctx.out.push_str("\"explicit panic\"")
+            }
+            ctx.out.push_byte(')')
+        }
+        "todo" => {
+            ctx.out.push_str("panic(")
+            if args.len >= 1 {
+                emit_format_macro(mut ctx, ast, sema, args)
+            } else {
+                ctx.out.push_str("\"not yet implemented\"")
+            }
+            ctx.out.push_byte(')')
+        }
+        "unreachable" => {
+            ctx.out.push_str("panic(")
+            if args.len >= 1 {
+                emit_format_macro(mut ctx, ast, sema, args)
+            } else {
+                ctx.out.push_str("\"entered unreachable code\"")
+            }
+            ctx.out.push_byte(')')
+        }
+        "write" | "writeln" => {
+            if args.len >= 2 {
+                let buf_id = ast.id_pool[args.start.to_u64()]
+                emit_expr(mut ctx, ast, sema, buf_id)
+                ctx.out.push_str(".push(")
+                let fmt_args: Vec<u32> = []
+                for i in 1..args.len {
+                    fmt_args.push(ast.id_pool[(args.start + i).to_u64()])
+                }
+                emit_format_ids(mut ctx, ast, sema, fmt_args)
+                ctx.out.push_byte(')')
+            } else {
+                ctx.mark_unsupported("malformed write! macro")
+            }
+        }
+        _ => ctx.mark_unsupported("unsupported macro: ${name}!")
+    }
+}
+
+priv fn emit_vec_macro(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, body_start: u32, body_end: u32, args: IdRange) {
+    let raw: view str = span_text(ast.src, Span { start: body_start, end: body_end })
+    if args.len == 2 && raw.contains(";") {
+        ctx.out.push_str("Vec.filled(")
+        emit_expr(mut ctx, ast, sema, ast.id_pool[(args.start + 1).to_u64()])
+        ctx.out.push_str(", ")
+        emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
+        ctx.out.push_byte(')')
+        return
+    }
+    ctx.out.push_byte('[')
+    for i in 0..args.len {
+        if i > 0 {
+            ctx.out.push_str(", ")
+        }
+        emit_expr(mut ctx, ast, sema, ast.id_pool[(args.start + i).to_u64()])
+    }
+    ctx.out.push_byte(']')
+}
+
+priv fn emit_format_macro(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, args: IdRange) {
+    if args.len == 0 {
+        ctx.out.push_str("\"\"")
+        return
+    }
+    let ids: Vec<u32> = []
+    for i in 0..args.len {
+        ids.push(ast.id_pool[(args.start + i).to_u64()])
+    }
+    emit_format_ids(mut ctx, ast, sema, ids)
+}
+
+priv fn emit_format_ids(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ids: Vec<u32>) {
+    if ids.is_empty() {
+        ctx.out.push_str("\"\"")
+        return
+    }
+    if ids.len() == 1 {
+        emit_expr(mut ctx, ast, sema, ids[0])
+        return
+    }
+    let fmt_id = ids[0]
+    if fmt_id.to_u64() < ast.exprs.len() {
+        let fe = ast.exprs[fmt_id.to_u64()]
+        if fe.kind is .StrLit { span, is_raw: _ } {
+            let fmt_raw = span_str(ast.src, span)
+            let out = std.bytes.Bytes.with_capacity(fmt_raw.len() + 32)
+            let arg_idx: u64 = 1
+            let i: u64 = 0
+            let len = fmt_raw.len()
+            while i < len {
+                let b = fmt_raw.byte(i)
+                if b == '{' && i + 1 < len && fmt_raw.byte(i + 1) == '{' {
+                    out.push_byte('{')
+                    i += 2
+                } else if b == '}' && i + 1 < len && fmt_raw.byte(i + 1) == '}' {
+                    out.push_byte('}')
+                    i += 2
+                } else if b == '{' {
+                    let close = i + 1
+                    while close < len && fmt_raw.byte(close) != '}' {
+                        close += 1
+                    }
+                    if arg_idx < ids.len() {
+                        let tmp_buf = std.bytes.Bytes.with_capacity(32)
+                        let saved = std.mem.replace(mut ctx.out, tmp_buf)
+                        emit_expr(mut ctx, ast, sema, ids[arg_idx])
+                        let arg_str = ctx.out.to_str() catch { std.Malformed => "" }
+                        ctx.out = saved
+                        out.push_byte('$')
+                        out.push_byte('{')
+                        out.push_str(arg_str)
+                        out.push_byte('}')
+                        arg_idx += 1
+                    }
+                    i = if close < len { close + 1 } else { len }
+                } else {
+                    out.push_byte(b)
+                    i += 1
+                }
+            }
+            let rendered = out.to_str() catch { std.Malformed => "\"\"" }
+            ctx.out.push_str(rendered)
+            return
+        }
+    }
+    emit_expr(mut ctx, ast, sema, fmt_id)
+}
+
+priv fn emit_assert_macro(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, args: IdRange) {
+    if args.len == 0 {
+        return
+    }
+    ctx.out.push_str("if !(")
+    emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
+    ctx.out.push_str(") { panic(\"assertion failed\") }")
+}
+
+priv fn emit_assert_cmp_macro(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, args: IdRange, fail_op: str) {
+    if args.len < 2 {
+        return
+    }
+    ctx.out.push_str("if (")
+    emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
+    ctx.out.push_str(") ")
+    ctx.out.push_str(fail_op)
+    ctx.out.push_str(" (")
+    emit_expr(mut ctx, ast, sema, ast.id_pool[(args.start + 1).to_u64()])
+    ctx.out.push_str(") { panic(\"assertion failed\") }")
+}
