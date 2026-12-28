@@ -45,31 +45,25 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
             ctx.out.push_byte(')')
         }
         "panic" => {
-            ctx.out.push_str("panic(")
+            ctx.out.push_str("assert(false)")
             if args.len >= 1 {
+                ctx.out.push_str(" // ")
                 emit_format_macro(mut ctx, ast, sema, args)
-            } else {
-                ctx.out.push_str("\"explicit panic\"")
             }
-            ctx.out.push_byte(')')
         }
         "todo" => {
-            ctx.out.push_str("panic(")
+            ctx.out.push_str("assert(false) // todo")
             if args.len >= 1 {
+                ctx.out.push_str(": ")
                 emit_format_macro(mut ctx, ast, sema, args)
-            } else {
-                ctx.out.push_str("\"not yet implemented\"")
             }
-            ctx.out.push_byte(')')
         }
         "unreachable" => {
-            ctx.out.push_str("panic(")
+            ctx.out.push_str("assert(false) // unreachable")
             if args.len >= 1 {
+                ctx.out.push_str(": ")
                 emit_format_macro(mut ctx, ast, sema, args)
-            } else {
-                ctx.out.push_str("\"entered unreachable code\"")
             }
-            ctx.out.push_byte(')')
         }
         "write" | "writeln" => {
             if args.len >= 2 {
@@ -183,20 +177,21 @@ priv fn emit_assert_macro(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, args: Id
     if args.len == 0 {
         return
     }
-    ctx.out.push_str("if !(")
+    ctx.out.push_str("assert(")
     emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
-    ctx.out.push_str(") { panic(\"assertion failed\") }")
+    ctx.out.push_byte(')')
 }
 
 priv fn emit_assert_cmp_macro(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, args: IdRange, fail_op: str) {
     if args.len < 2 {
         return
     }
-    ctx.out.push_str("if (")
+    let ok_op = if fail_op == "!=" { "==" } else { "!=" }
+    ctx.out.push_str("assert((")
     emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
     ctx.out.push_str(") ")
-    ctx.out.push_str(fail_op)
+    ctx.out.push_str(ok_op)
     ctx.out.push_str(" (")
     emit_expr(mut ctx, ast, sema, ast.id_pool[(args.start + 1).to_u64()])
-    ctx.out.push_str(") { panic(\"assertion failed\") }")
+    ctx.out.push_str("))")
 }

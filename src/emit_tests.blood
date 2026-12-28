@@ -167,3 +167,190 @@ test "emit rust test attribute as blood test" {
     let out = transpile_source(src, default_opts())
     assert(out.code.contains("test \"adds_two\" {"))
 }
+
+priv fn check_emitted_pkg(name: str, rust_src: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let opts = TranspileOptions {
+        namespace_name: "e2e"
+        emit_tests: true
+        emit_docs: true
+        strict: false
+    }
+    let out = transpile_source(rust_src.clone(), opts)
+    let td = std.r#test.TempDir.with_prefix("r2b_emit_${name}")?
+    let dir = td.path().clone()
+    let src_dir = std.path.join(dir, "src")
+    defer { td.close_quiet() }
+    std.sys.Fs.make_dir_all(src_dir)?
+    std.sys.write_text(std.path.join(dir, "package.blood"), "Package {\n    name: \"e2e\"\n}\n")?
+    std.sys.write_text(std.path.join(src_dir, "lib.blood"), out.code)?
+    let cmd = std.sys.command("blood")
+    cmd.args.push("check")
+    cmd.cwd = dir
+    let ok = true
+    let err_msg = ""
+    let res = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            ok = false
+            err_msg = output.stderr.clone()
+            output
+        }
+        std.sys.IoError { .. } => {
+            ok = false
+            err_msg = "failed to spawn blood check"
+            std.sys.Output { status: .Code(1), stdout: "", stderr: "" }
+        }
+    }
+    if !ok {
+        dbg(out.code)
+        dbg(err_msg)
+        assert(false)
+    }
+}
+
+test "e2e blood check structs and enums with discriminants" {
+    let src = """
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    pub struct Point {
+        pub x: i64,
+        pub y: i64,
+    }
+
+    pub struct Pair(pub u64, pub u32);
+    pub struct Marker;
+
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub enum Status {
+        Ok = 0,
+        Err = 1,
+        Retry = 5,
+    }
+    """
+    provide { std.sys.Host } {
+        check_emitted_pkg("structs_enums", src)?
+    }
+}
+
+test "e2e blood check impls mut params and recursion" {
+    let src = """
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub struct Counter {
+        pub n: u64,
+    }
+
+    impl Counter {
+        pub fn new(n: u64) -> Self {
+            Counter { n }
+        }
+
+        pub fn inc(&mut self) {
+            self.n += 1;
+        }
+
+        pub fn value(&self) -> u64 {
+            self.n
+        }
+    }
+
+    impl Default for Counter {
+        fn default() -> Self {
+            Counter { n: 0 }
+        }
+    }
+
+    pub fn fact(n: u64) -> u64 {
+        if n <= 1 {
+            1
+        } else {
+            n * fact(n - 1)
+        }
+    }
+
+    pub fn bump(x: &mut u64) {
+        *x += 1;
+    }
+
+    pub fn caller(a: u64) -> u64 {
+        let mut v = a;
+        bump(&mut v);
+        v
+    }
+    """
+    provide { std.sys.Host } {
+        check_emitted_pkg("impls_mut", src)?
+    }
+}
+
+test "e2e blood check match ranges and casts" {
+    let src = """
+    pub fn classify(c: u8) -> i32 {
+        match c {
+            0..=9 => 1,
+            10..=19 => 2,
+            _ => 0,
+        }
+    }
+
+    pub fn add_cast(a: i32, b: u32) -> i64 {
+        a as i64 + b as i64
+    }
+
+    pub fn flag_num(flag: bool) -> i64 {
+        flag as i64
+    }
+    """
+    provide { std.sys.Host } {
+        check_emitted_pkg("match_ranges", src)?
+    }
+}
+
+test "e2e blood check iterator fusion" {
+    let src = """
+    pub fn sum_even_sq(xs: Vec<i64>) -> i64 {
+        xs.iter().filter(|x| x % 2 == 0).map(|x| x * x).sum()
+    }
+
+    pub fn count_pos(xs: Vec<i64>) -> u64 {
+        xs.iter().filter(|x| x > 0).count()
+    }
+
+    pub fn has_big(xs: Vec<i64>) -> bool {
+        xs.iter().any(|x| x > 100)
+    }
+
+    pub fn all_pos(xs: Vec<i64>) -> bool {
+        xs.iter().all(|x| x > 0)
+    }
+
+    pub fn fold_sum(xs: Vec<i64>) -> i64 {
+        xs.iter().fold(0, |acc, x| acc + x)
+    }
+    """
+    provide { std.sys.Host } {
+        check_emitted_pkg("iter_fusion", src)?
+    }
+}
+
+test "e2e blood check macros and generics" {
+    let src = """
+    pub fn make_vec() -> Vec<i64> {
+        let v = vec![1, 2, 3];
+        v
+    }
+
+    pub fn make_filled() -> Vec<i64> {
+        vec![0; 8]
+    }
+
+    pub fn identity<T>(x: T) -> T {
+        x
+    }
+
+    pub fn check_val(x: i64) -> bool {
+        assert_eq!(x, 1);
+        matches!(x, 1)
+    }
+    """
+    provide { std.sys.Host } {
+        check_emitted_pkg("macros_generics", src)?
+    }
+}

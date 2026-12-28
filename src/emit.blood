@@ -593,6 +593,59 @@ priv fn emit_trait_method_sig(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id
     ctx.out.push_byte('\n')
 }
 
+priv fn is_param_mut(ast: Ast, p: Param) -> bool {
+    if p.is_mut {
+        return true
+    }
+    if p.ty != NO_ID && p.ty.to_u64() < ast.tys.len() {
+        let t = ast.tys[p.ty.to_u64()]
+        if t.kind is .Ref { is_mut, inner: _ } {
+            return is_mut
+        }
+    }
+    false
+}
+
+priv fn seed_param_locals(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, params: IdRange, self_ty: str) {
+    for i in 0..params.len {
+        let idx = params.start + i
+        if idx.to_u64() >= ast.id_pool.len() {
+            continue
+        }
+        let pid = ast.id_pool[idx.to_u64()]
+        if pid.to_u64() >= ast.params.len() {
+            continue
+        }
+        let p = ast.params[pid.to_u64()]
+        match p.kind {
+            .SelfVal | .SelfRef => ctx.locals.insert("self", self_ty.clone())
+            .SelfMutRef | .SelfMutVal => {
+                ctx.locals.insert("self", self_ty.clone())
+                ctx.mut_vars.insert("self")
+            }
+            .Normal => {
+                let raw = span_str(ast.src, p.name)
+                if is_param_mut(ast, p) && !raw.is_empty() && raw != "_" {
+                    ctx.mut_vars.insert(raw.clone())
+                }
+                let bty = if p.ty != NO_ID {
+                    map_rust_type(ast, sema, p.ty)
+                } else {
+                    "i64"
+                }
+                let final_ty = if bty == "Self" && !self_ty.is_empty() {
+                    self_ty.clone()
+                } else {
+                    bty
+                }
+                if !raw.is_empty() && raw != "_" {
+                    ctx.locals.insert(raw, final_ty)
+                }
+            }
+        }
+    }
+}
+
 priv fn emit_param_list(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, params: IdRange, self_ty: str) {
     for i in 0..params.len {
         if i > 0 {
@@ -637,12 +690,10 @@ priv fn emit_param_list(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, params: Id
                 } else {
                     escape_blood_ident(raw)
                 }
-                if p.is_mut {
+                if is_param_mut(ast, p) {
                     ctx.out.push_str("mut ")
                     ctx.mut_vars.insert(raw.clone())
                 }
-                ctx.out.push_str(pname)
-                ctx.out.push_str(": ")
                 let bty = if p.ty != NO_ID {
                     map_rust_type(ast, sema, p.ty)
                 } else {
@@ -653,6 +704,16 @@ priv fn emit_param_list(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, params: Id
                 } else {
                     bty
                 }
+                let is_ref = if p.ty != NO_ID && p.ty.to_u64() < ast.tys.len() {
+                    ast.tys[p.ty.to_u64()].kind is .Ref { is_mut: _, inner: _ }
+                } else {
+                    false
+                }
+                if !is_param_mut(ast, p) && !is_ref && final_ty == ctx.current_fn_ret && !is_copy_type(sema, final_ty) {
+                    ctx.out.push_str("move ")
+                }
+                ctx.out.push_str(pname)
+                ctx.out.push_str(": ")
                 ctx.out.push_str(final_ty)
                 if !raw.is_empty() && raw != "_" {
                     ctx.locals.insert(raw, final_ty)
@@ -775,6 +836,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
 
     ctx.locals = Map.new<str, str>()
     ctx.mut_vars = Set.new<str>()
+    seed_param_locals(mut ctx, ast, sema, fn_d.params, owner_ty)
     ctx.current_self_ty = owner_ty.clone()
     ctx.current_fn_uses_stdio = sig_needs_stdio
     ctx.current_fn_uses_env = sig_needs_env
@@ -895,9 +957,9 @@ priv fn emit_stub_fn(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, fn_d: FnDecl,
     ctx.out.push_str(" {\n")
     ctx.indent += 1
     ctx.write_indent()
-    ctx.out.push_str("panic(\"TODO(rust2blood): ")
+    ctx.out.push_str("assert(false) // TODO(rust2blood): ")
     ctx.out.push_str(escape_str_content(reason))
-    ctx.out.push_str("\")\n")
+    ctx.out.push_byte('\n')
     ctx.indent -= 1
     ctx.out.push_str("}\n\n")
 
