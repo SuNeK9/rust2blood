@@ -678,6 +678,21 @@ priv fn ws_collect_index_item(
                             } else {
                                 ws_collect_pub_use_syms(rest, crate_name, root, mut reexports, mut globs)
                             }
+                        } else if root == crate_name || root == "self" || root == "crate" {
+                            // Handle `pub use self::MyEnum::*;` / `pub use crate::MyEnum::*;`.
+                            let rest_v: view str = up[(sep + 2)..up.len()]
+                            let rest = rest_v.trim()
+                            if rest.ends_with("::*") {
+                                let pv: view str = rest[0..(rest.len() - 3)]
+                                let ename = escape_blood_ident(strip_self_prefix(pv.trim()))
+                                let ekey = "${crate_name}.${ename}"
+                                if enum_variants.get_view(ekey) is .Some(evs) {
+                                    for vi in 0..evs.len() {
+                                        let vn = evs[vi]
+                                        reexports.insert("${crate_name}.${vn}", "${crate_name}.${ename}.${vn}")
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -879,7 +894,11 @@ priv fn ws_resolve_reexport(
         if dot > 0 && dot + 1 < next.len() {
             let nc_v: view str = next[0..dot]
             let ns_v: view str = next[(dot + 1)..next.len()]
-            return ws_resolve_reexport(nc_v.to_owned(), ns_v.to_owned(), crate_defs, crate_reexports, crate_globs, depth + 1)
+            let ns_s = ns_v.to_owned()
+            if ns_s.contains(".") {
+                return .Some(next.to_owned())
+            }
+            return ws_resolve_reexport(nc_v.to_owned(), ns_s, crate_defs, crate_reexports, crate_globs, depth + 1)
         }
     }
     if crate_globs.get_view(crate_name) is .Some(targets) {
@@ -1496,6 +1515,23 @@ pub fn run_workspace(
                     crate_reexports.insert(k.clone(), v.clone())
                     rx_keys.push(k.clone())
                 }
+            }
+            // Expand sibling non-generic aliases within the same crate (up to 3 passes).
+            for _ in 0..3 {
+                let next_aliases: Vec<(str, Vec<str>, Vec<str>, str)> = []
+                for ai in 0..raw_aliases.len() {
+                    let (anm, aparams, anames, arhs) = raw_aliases[ai]
+                    let updated = arhs.clone()
+                    for aj in 0..raw_aliases.len() {
+                        if ai == aj { continue }
+                        let (bnm, bparams, _, brhs) = raw_aliases[aj]
+                        if bparams.is_empty() && !ws_contains(anames, bnm) && updated.contains(bnm) {
+                            updated = subst_ident_word(updated, bnm, brhs)
+                        }
+                    }
+                    next_aliases.push((anm.clone(), aparams.clone(), anames.clone(), updated))
+                }
+                raw_aliases = next_aliases
             }
             let encoded_aliases: Vec<str> = []
             for ai in 0..raw_aliases.len() {

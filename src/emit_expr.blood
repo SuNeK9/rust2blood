@@ -359,10 +359,10 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
                 ctx.out.push_str("std.Range")
             } else if pclean.contains("::") {
                 let converted = pclean.replace("::", ".")
-                ctx.out.push_str(collapse_dep_crate_path(ctx, converted))
+                ctx.out.push_str(strip_generic_args(collapse_dep_crate_path(ctx, converted)))
             } else {
                 let base_pat = replace_self_ty(strip_generic_args(lower_pat_path(praw, ctx.current_self_ty)), self_base)
-                ctx.out.push_str(qualify_dep_ident(ctx, base_pat))
+                ctx.out.push_str(strip_generic_args(qualify_dep_ident(ctx, base_pat)))
             }
             ctx.out.push_str(" { ")
             for i in 0..fields.len {
@@ -2169,7 +2169,7 @@ priv fn emit_struct_lit(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, path: Span
         // Resolve `Self::Variant` / `Enum::Variant` without mapping variant names like `String` to `str`.
         let converted = praw.replace("::", ".")
         let parts = converted.split(".")
-        if parts.len() >= 1 && ctx.dep_crates.contains(parts[0].replace("-", "_")) {
+        if parts.len() >= 1 && (parts[0].replace("-", "_") == ctx.opts.namespace_name || parts[0] == "crate" || ctx.dep_crates.contains(parts[0].replace("-", "_"))) {
             ctx.out.push_str(collapse_dep_crate_path(ctx, converted))
         } else if parts.len() >= 2 && ctx.dep_mod_aliases.get_view(parts[0]) is .Some(dcrate) {
             let rest_path = "${dcrate}.${converted[(parts[0].len() + 1)..converted.len()]}"

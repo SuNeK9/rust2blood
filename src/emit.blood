@@ -2323,7 +2323,66 @@ priv fn extract_str_conv_bound(bounds: str) -> str {
     ""
 }
 
-priv fn emit_merged_generics(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, owner_generics: IdRange, fn_generics: IdRange) {
+priv fn extract_where_bounds(src: str, span: Span, body_id: u32, ast: Ast) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    let end_off = if body_id != NO_ID && body_id.to_u64() < ast.exprs.len() {
+        ast.exprs[body_id.to_u64()].span.start
+    } else {
+        span.end
+    }
+    if end_off <= span.start {
+        return out
+    }
+    let header = span_str(src, Span { start: span.start, end: end_off })
+    let wpos = header.find("where") catch { NotFound => header.len() }
+    if wpos >= header.len() {
+        return out
+    }
+    // Verify word boundary around `where`
+    if wpos > 0 && is_ident_byte(header.byte(wpos - 1)) {
+        return out
+    }
+    if wpos + 5 < header.len() && is_ident_byte(header.byte(wpos + 5)) {
+        return out
+    }
+    let tail_v: view str = header[(wpos + 5)..header.len()]
+    let clauses = split_top_level_commas(tail_v.trim())
+    for ci in 0..clauses.len() {
+        let cl = clauses[ci].trim()
+        if cl.is_empty() || cl.starts_with("'") || cl.starts_with("for<") || cl.starts_with("for <") || cl.contains("=") || cl.contains("::") && (cl.contains("Item") || cl.contains("Output")) {
+            continue
+        }
+        let colon = cl.len()
+        let ci_pos: u64 = 0
+        while ci_pos < cl.len() {
+            if cl.byte(ci_pos) == ':' {
+                if ci_pos + 1 < cl.len() && cl.byte(ci_pos + 1) == ':' {
+                    ci_pos += 2
+                    continue
+                }
+                colon = ci_pos
+                break
+            }
+            ci_pos += 1
+        }
+        if colon == 0 || colon + 1 >= cl.len() {
+            continue
+        }
+        let lhs_v: view str = cl[0..colon]
+        let lhs = lhs_v.trim()
+        if lhs.is_empty() || lhs.contains("<") || lhs.contains("::") || lhs.contains(" ") {
+            continue
+        }
+        let rhs_v: view str = cl[(colon + 1)..cl.len()]
+        let cleaned = strip_lifetime_bounds(rhs_v.trim())
+        if !cleaned.is_empty() && !cleaned.contains(" + ") && !cleaned.contains("fn(") {
+            out.insert(escape_blood_ident(lhs), cleaned)
+        }
+    }
+    out
+}
+
+priv fn emit_merged_generics(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, owner_generics: IdRange, fn_generics: IdRange, where_bounds: Map<str, str>) {
     let seen = Set.new<str>()
     let items: Vec<(str, str)> = []
     let ranges: Vec<IdRange> = [owner_generics, fn_generics]
@@ -2351,6 +2410,11 @@ priv fn emit_merged_generics(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, owner
                     bound = strip_lifetime_bounds(btrim)
                 }
             }
+            if bound.is_empty() {
+                if where_bounds.get_view(ename) is .Some(wb) {
+                    bound = wb.to_owned()
+                }
+            }
             items.push((ename, bound))
         }
     }
@@ -2364,7 +2428,8 @@ priv fn emit_merged_generics(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, owner
         ctx.out.push_str(ename)
         if !bound.is_empty() {
             ctx.out.push_str(": ")
-            ctx.out.push_str(qualify_dep_ident(ctx, bound))
+            let qbound = qualify_dep_ident(ctx, bound).replace(" <", "<")
+            ctx.out.push_str(qbound)
         }
     }
     ctx.out.push_byte('>')
@@ -2596,7 +2661,8 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
             ctx.out.push_str("priv fn ")
         }
         ctx.out.push_str(blood_name)
-        emit_merged_generics(mut ctx, ast, sema, owner_generics, fn_d.generics)
+        let where_bounds = extract_where_bounds(ast.src, fn_d.span, fn_d.body, ast)
+        emit_merged_generics(mut ctx, ast, sema, owner_generics, fn_d.generics, where_bounds)
         ctx.out.push_byte('(')
         let const_emitted: u64 = 0
         for gi in 0..fn_d.generics.len {
@@ -2674,9 +2740,14 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
                     && !ft_t.starts_with("(") && !ft_t.starts_with("[")
                     && !ft_t.contains("<") && !ft_t.contains(">")
                 {
-                    let qft = qualify_dep_ident(ctx, expand_generic_type_aliases(ctx, replace_self_ty(ft_t, owner_ty)))
+                    let qft_norm = match ft_t {
+                        "io::Error" | "std::io::Error" => "std.sys.IoError"
+                        "fmt::Error" | "std::fmt::Error" | "core::fmt::Error" => "str"
+                        _ => ft_t
+                    }
+                    let qft = qualify_dep_ident(ctx, expand_generic_type_aliases(ctx, replace_self_ty(qft_norm, owner_ty)))
                     let qft_t = qft.trim()
-                    if !qft_t.is_empty() && !qft_t.contains("<") && !qft_t.contains(">") && !seen_fails.contains(qft_t) {
+                    if !qft_t.is_empty() && qft_t != "str" && !qft_t.contains("<") && !qft_t.contains(">") && !seen_fails.contains(qft_t) {
                         let _ = seen_fails.insert(qft_t.clone())
                         valid_fails.push(qft_t)
                     }
@@ -2741,7 +2812,8 @@ priv fn emit_stub_fn(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, fn_d: FnDecl,
         ctx.out.push_str("priv fn ")
     }
     ctx.out.push_str(blood_name)
-    emit_merged_generics(mut ctx, ast, sema, owner_generics, fn_d.generics)
+    let stub_where = extract_where_bounds(ast.src, fn_d.span, fn_d.body, ast)
+    emit_merged_generics(mut ctx, ast, sema, owner_generics, fn_d.generics, stub_where)
     ctx.out.push_byte('(')
     emit_param_list(mut ctx, ast, sema, fn_d.params, owner_ty)
     ctx.out.push_byte(')')
@@ -2996,8 +3068,34 @@ priv fn collect_ctx_items(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, item_id:
                         }
                     }
                 }
+                if (ut == "std::io::Error" || ut == "io::Error" || (ut.contains("std::io::") && ut.contains("Error") && !ut.contains("Error as "))) && !is_local_symbol(sema, "Error") && !ctx.non_generic_aliases.contains_str("Error") {
+                    ctx.non_generic_aliases.insert("Error", "std.sys.IoError")
+                } else if (ut == "std::fmt::Error" || ut == "core::fmt::Error" || ut == "fmt::Error" || ((ut.contains("std::fmt::") || ut.contains("core::fmt::")) && ut.contains("Error") && !ut.contains("Error as "))) && !is_local_symbol(sema, "Error") && !ctx.non_generic_aliases.contains_str("Error") {
+                    ctx.non_generic_aliases.insert("Error", "str")
+                }
+                if (ut == "std::io::Result" || ut == "io::Result") && !is_local_symbol(sema, "Result") && !ctx.generic_aliases.contains_str("Result") {
+                    ctx.generic_aliases.insert("Result", GenericTypeAlias {
+                        params: ["T"]
+                        defaults: [""]
+                        rhs: "Result<T, std.sys.IoError>"
+                    })
+                } else if (ut == "std::fmt::Result" || ut == "core::fmt::Result" || ut == "fmt::Result") && !is_local_symbol(sema, "Result") && !ctx.non_generic_aliases.contains_str("Result") {
+                    ctx.non_generic_aliases.insert("Result", "Result<(), str>")
+                }
                 if !ctx.dep_crates.is_empty() || !ctx.enum_variants_map.is_empty() || !ctx.prelude_import_map.is_empty() || !ctx.prelude_variant_map.is_empty() {
                     register_use_dep_imports(mut ctx, sema, ut)
+                }
+            }
+        }
+        .TypeAlias(ta_id) => {
+            if ta_id.to_u64() < ast.type_aliases.len() {
+                let ta = ast.type_aliases[ta_id.to_u64()]
+                if ta.generics.len == 0 && ta.ty != NO_ID {
+                    let anm = escape_blood_ident(span_str(ast.src, ta.name))
+                    let arhs = strip_lifetimes_in_bound(map_rust_type(ast, sema, ta.ty))
+                    if !anm.is_empty() && !arhs.is_empty() && !arhs.contains("Self") && arhs != anm && !ctx.non_generic_aliases.contains_str(anm) {
+                        ctx.non_generic_aliases.insert(anm, arhs)
+                    }
                 }
             }
         }
@@ -3405,6 +3503,11 @@ pub fn collapse_dep_crate_path(ctx: EmitCtx, dot_path: str) -> str {
         return dot_path.clone()
     }
     let root = parts[0].replace("-", "_")
+    // Resolve module alias (e.g. `use dep::token;` -> `token.Type` => `dep.Type`).
+    if parts.len() >= 2 && ctx.dep_mod_aliases.get_view(root) is .Some(aliased_crate) {
+        let rest_v: view str = dot_path[(parts[0].len() + 1)..dot_path.len()]
+        return collapse_dep_crate_path(ctx, "${aliased_crate}.${rest_v}")
+    }
     // Same-crate prefix or `crate.` prefix: strip root and intermediate lowercase submodule segments.
     if root == ctx.opts.namespace_name || root == "crate" {
         if parts.len() == 1 {
@@ -3663,7 +3766,7 @@ priv fn expand_generic_type_aliases(ctx: EmitCtx, raw: str) -> str {
     if ctx.generic_aliases.is_empty() || !cur.contains("<") {
         return cur
     }
-    for _ in 0..2 {
+    for _ in 0..3 {
         let changed = false
         let out = std.bytes.Bytes.with_capacity(cur.len() + 16)
         let n = cur.len()
