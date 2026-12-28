@@ -1039,3 +1039,37 @@ test "e2e wave 43 braced self as alias in type aliases and crate alias mod reexp
         assert ws_rep.check_ok
     }
 }
+
+test "e2e wave 44 qualified non-generic alias chained pat alias and enum glob reexport" {
+    provide { std.sys.Host } {
+        let base = "/tmp/r2b_wave44_ws_test"
+        let in_dir = "${base}/in"
+        let out_dir = "${base}/out"
+        let a_src = "${in_dir}/crate_a/src"
+        let b_src = "${in_dir}/crate_b/src"
+        let c_src = "${in_dir}/crate_c/src"
+        std.sys.Fs.make_dir_all(a_src) catch { _ => {} }
+        std.sys.Fs.make_dir_all(b_src) catch { _ => {} }
+        std.sys.Fs.make_dir_all(c_src) catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[workspace]\nmembers = [\"crate_a\", \"crate_b\", \"crate_c\"]\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_a/Cargo.toml", "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\n") catch { _ => {} }
+        std.sys.write_text("${a_src}/lib.rs", "pub mod token;\npub struct Binder<C, T> { pub c: C, pub t: T }\npub struct Clause<C> { pub c: C }\npub enum NodeKind { StructVar { val: u32 }, Leaf }\n") catch { _ => {} }
+        std.sys.write_text("${a_src}/token.rs", "pub enum TokenKind { Eof, Ident }\npub use TokenKind::*;\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_b/Cargo.toml", "[package]\nname = \"crate_b\"\nversion = \"0.1.0\"\n[dependencies]\ncrate_a = { path = \"../crate_a\" }\n") catch { _ => {} }
+        std.sys.write_text("${b_src}/lib.rs", "pub struct Ctx { pub id: u32 }\npub type MyClause = crate_a::Clause<Ctx>;\npub type MyClause2 = MyClause;\npub fn make_tok() -> crate_a::token::TokenKind { crate_a::token::Eof }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_c/Cargo.toml", "[package]\nname = \"crate_c\"\nversion = \"0.1.0\"\n[dependencies]\ncrate_a = { path = \"../crate_a\" }\ncrate_b = { path = \"../crate_b\" }\n") catch { _ => {} }
+        std.sys.write_text("${c_src}/lib.rs", "use crate_a::NodeKind;\nuse crate_b::MyClause2;\npub struct Holder { pub items: Vec<crate_a::Binder<crate_b::Ctx, crate_b::MyClause>> }\npub fn read_clause(c: MyClause2) -> u32 { match c { MyClause2 { c: ctx } => ctx.id } }\npub fn read_node(n: NodeKind) -> u32 { match n { crate_a::NodeKind::StructVar { val } => val, _ => 0 } }\npub fn with_cb<F: FnOnce(&mut crate_b::Ctx) -> u32>(f: F, ctx: &mut crate_b::Ctx) -> u32 { f(ctx) }\n") catch { _ => {} }
+
+        let ws_rep = run_workspace(in_dir, out_dir, WorkspaceOptions {
+            namespace_name: "ws_root",
+            check: true,
+        }) catch { _ => { assert false; return } }
+        let code_b = std.sys.Fs.read_text("${out_dir}/crate_b/src/lib.blood") catch { _ => "" }
+        let code_c = std.sys.Fs.read_text("${out_dir}/crate_c/src/lib.blood") catch { _ => "" }
+        assert code_b.contains("crate_a.TokenKind.Eof")
+        assert code_c.contains("crate_a.Binder<crate_b.Ctx, crate_a.Clause<crate_b.Ctx>>")
+        assert code_c.contains("crate_a.Clause { c: ctx }")
+        assert code_c.contains("crate_a.NodeKind.StructVar { val }")
+        assert ws_rep.check_ok
+    }
+}

@@ -526,7 +526,9 @@ pub fn EmitCtx.emit_type(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty_id: u3
     ctx.emit_type_inner(ast, sema, ty_id)
     let rendered = ctx.out.to_str() catch { std.Malformed => "()" }
     ctx.out = saved_out
-    ctx.out.push_str(unwrap_cow_in_type_str(strip_self_crate_prefix(ctx, expand_generic_type_aliases(ctx, rendered))))
+    let after_ga = expand_generic_type_aliases(ctx, rendered)
+    let after_qng = expand_qualified_non_generic_aliases(ctx, after_ga)
+    ctx.out.push_str(unwrap_cow_in_type_str(strip_self_crate_prefix(ctx, after_qng)))
 }
 
 priv fn EmitCtx.emit_type_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty_id: u32) {
@@ -560,6 +562,19 @@ priv fn EmitCtx.emit_type_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty
             }
             if rp == "fmt::Result" || rp == "std::fmt::Result" || rp == "core::fmt::Result" {
                 ctx.out.push_str("Result<(), str>")
+                return
+            }
+            if (rp == "ControlFlow" || rp == "core::ops::ControlFlow" || rp == "std::ops::ControlFlow") && args.len >= 1 {
+                let brk_id = ast.id_pool[args.start.to_u64()]
+                ctx.out.push_str("Result<")
+                if args.len >= 2 && (args.start + 1).to_u64() < ast.id_pool.len() {
+                    ctx.emit_type(ast, sema, ast.id_pool[(args.start + 1).to_u64()])
+                } else {
+                    ctx.out.push_str("()")
+                }
+                ctx.out.push_str(", ")
+                ctx.emit_type(ast, sema, brk_id)
+                ctx.out.push_byte('>')
                 return
             }
         }
@@ -2608,34 +2623,44 @@ priv fn strip_self_crate_prefix(ctx: EmitCtx, s: str) -> str {
 }
 
 pub fn resolve_alias_base(ctx: EmitCtx, name: str) -> str {
-    let lookup_name = name.clone()
-    let rhs = if ctx.non_generic_aliases.get_view(lookup_name) is .Some(ng) {
-        ng.to_owned()
-    } else if ctx.generic_aliases.get_view(lookup_name) is .Some(ga) {
-        ga.rhs.clone()
-    } else if !lookup_name.contains(".") {
-        let q_own = if ctx.dep_imports.get_view(lookup_name) is .Some(qimp) { qimp.to_owned() } else { "" }
-        if !q_own.is_empty() {
-            if ctx.non_generic_aliases.get_view(q_own) is .Some(ng2) {
-                lookup_name = q_own.clone()
-                ng2.to_owned()
-            } else if ctx.generic_aliases.get_view(q_own) is .Some(ga2) {
-                lookup_name = q_own.clone()
-                ga2.rhs.clone()
+    let cur = name.clone()
+    let last_good = ""
+    for _ in 0..3 {
+        let lookup_name = cur.clone()
+        let rhs = if ctx.non_generic_aliases.get_view(lookup_name) is .Some(ng) {
+            ng.to_owned()
+        } else if ctx.generic_aliases.get_view(lookup_name) is .Some(ga) {
+            ga.rhs.clone()
+        } else if !lookup_name.contains(".") {
+            let q_own = if ctx.dep_imports.get_view(lookup_name) is .Some(qimp) { qimp.to_owned() } else { "" }
+            if !q_own.is_empty() {
+                if ctx.non_generic_aliases.get_view(q_own) is .Some(ng2) {
+                    lookup_name = q_own.clone()
+                    ng2.to_owned()
+                } else if ctx.generic_aliases.get_view(q_own) is .Some(ga2) {
+                    lookup_name = q_own.clone()
+                    ga2.rhs.clone()
+                } else {
+                    break
+                }
             } else {
-                return ""
+                break
             }
         } else {
-            return ""
+            break
         }
-    } else {
-        return ""
+        let head = strip_generic_args(rhs).trim()
+        if head.is_empty() || head == lookup_name || head == cur || head == name || head.contains(" ") || head.contains("->") || head.contains("(") || head.contains("[") {
+            break
+        }
+        let next = strip_self_crate_prefix(ctx, head)
+        if next.is_empty() || next == cur || next == name {
+            break
+        }
+        last_good = next.clone()
+        cur = next
     }
-    let head = strip_generic_args(rhs).trim()
-    if head.is_empty() || head == lookup_name || head == name || head.contains(" ") || head.contains("->") || head.contains("(") || head.contains("[") {
-        return ""
-    }
-    strip_self_crate_prefix(ctx, head)
+    last_good
 }
 
 priv fn flatten_bound_paths(ctx: EmitCtx, bound: str) -> str {
@@ -2859,11 +2884,13 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
                     let braw = span_str(ast.src, gp.bounds)
                     let fsig = extract_fn_bound_sig(braw)
                     if !fsig.is_empty() {
-                        ctx.fn_bound_substs.insert(span_str(ast.src, gp.name), replace_self_ty(fsig, owner_ty))
+                        let qsig = strip_self_crate_prefix(ctx, expand_qualified_non_generic_aliases(ctx, expand_generic_type_aliases(ctx, qualify_dep_ident(ctx, replace_self_ty(fsig, owner_ty)))))
+                        ctx.fn_bound_substs.insert(span_str(ast.src, gp.name), qsig)
                     } else {
                         let sconv = extract_str_conv_bound(braw)
                         if !sconv.is_empty() {
-                            ctx.fn_bound_substs.insert(span_str(ast.src, gp.name), sconv)
+                            let qsconv = strip_self_crate_prefix(ctx, expand_qualified_non_generic_aliases(ctx, expand_generic_type_aliases(ctx, qualify_dep_ident(ctx, replace_self_ty(sconv, owner_ty)))))
+                            ctx.fn_bound_substs.insert(span_str(ast.src, gp.name), qsconv)
                         }
                     }
                 }
@@ -3395,6 +3422,9 @@ priv fn collect_ctx_items(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, item_id:
                     })
                 } else if (ut == "std::fmt::Result" || ut == "core::fmt::Result" || ut == "fmt::Result") && !is_local_symbol(sema, "Result") && !ctx.non_generic_aliases.contains_str("Result") {
                     ctx.non_generic_aliases.insert("Result", "Result<(), str>")
+                }
+                if (ut == "std::hash::Hasher" || ut == "core::hash::Hasher" || ((ut.contains("std::hash::") || ut.contains("core::hash::")) && ut.contains("Hasher") && !ut.contains("Hasher as "))) && !is_local_symbol(sema, "Hasher") && !ctx.non_generic_aliases.contains_str("Hasher") {
+                    ctx.non_generic_aliases.insert("Hasher", "std.hash.Hasher")
                 }
                 if !ctx.dep_crates.is_empty() || !ctx.enum_variants_map.is_empty() || !ctx.prelude_import_map.is_empty() || !ctx.prelude_variant_map.is_empty() {
                     register_use_dep_imports(mut ctx, sema, ut)
@@ -4414,6 +4444,60 @@ priv fn normalize_qualified_std_collections(raw: str) -> str {
         }
     }
     out.to_str() catch { std.Malformed => raw.clone() }
+}
+
+priv fn expand_qualified_non_generic_aliases(ctx: EmitCtx, raw: str) -> str {
+    if ctx.non_generic_aliases.is_empty() || !raw.contains(".") {
+        return raw.clone()
+    }
+    let cur = raw.clone()
+    for _ in 0..2 {
+        let changed = false
+        let out = std.bytes.Bytes.with_capacity(cur.len() + 16)
+        let n = cur.len()
+        let i: u64 = 0
+        while i < n {
+            let b = cur.byte(i)
+            if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' {
+                let prev_is_dot = i > 0 && cur.byte(i - 1) == '.'
+                let j = i + 1
+                while j < n && is_ident_byte(cur.byte(j)) {
+                    j += 1
+                }
+                if !prev_is_dot && j + 1 < n && cur.byte(j) == '.' && is_ident_byte(cur.byte(j + 1)) {
+                    let k = j + 1
+                    while k < n && is_ident_byte(cur.byte(k)) {
+                        k += 1
+                    }
+                    let next_b: u8 = if k < n { cur.byte(k) } else { 0 }
+                    if next_b != '.' && next_b != '<' {
+                        let key_v: view str = cur[i..k]
+                        let key = key_v.to_owned()
+                        if ctx.non_generic_aliases.get_view(key) is .Some(rhs_v) {
+                            let rhs = rhs_v.to_owned()
+                            if !rhs.is_empty() && rhs.trim() != key && strip_generic_args(rhs).trim() != key {
+                                out.push_str(rhs)
+                                i = k
+                                changed = true
+                                continue
+                            }
+                        }
+                    }
+                }
+                let tok_v: view str = cur[i..j]
+                out.push_str(tok_v)
+                i = j
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+        }
+        cur = out.to_str() catch { std.Malformed => cur.clone() }
+        if !changed {
+            break
+        }
+    }
+    cur
 }
 
 priv fn expand_generic_type_aliases(ctx: EmitCtx, raw: str) -> str {

@@ -690,6 +690,15 @@ priv fn ws_collect_index_item(
                                     reexports.insert("__ENUM_GLOB__:${crate_name}.${ename}", ename.clone())
                                 }
                             }
+                        } else if root.len() > 0 && root.byte(0) >= 'A' && root.byte(0) <= 'Z' {
+                            let rest_v: view str = up[(sep + 2)..up.len()]
+                            let rest = rest_v.trim()
+                            if rest == "*" {
+                                let ename = escape_blood_ident(root)
+                                if !ename.is_empty() {
+                                    reexports.insert("__ENUM_GLOB__:${crate_name}.${ename}", ename.clone())
+                                }
+                            }
                         }
                     }
                 }
@@ -1007,6 +1016,12 @@ priv fn ws_alias_type_str(
                 }
                 abuf.push_byte('>')
                 return ws_bytes_str(move abuf)
+            }
+            if args.len == 0 && !raw_path.contains("::") {
+                let raw_esc = escape_blood_ident(raw_path)
+                if sema.type_aliases.contains_str(raw_path) || sema.type_aliases.contains_str(raw_esc) {
+                    return raw_esc
+                }
             }
             strip_lifetimes_in_bound(map_rust_type(ast, sema, ty_id))
         }

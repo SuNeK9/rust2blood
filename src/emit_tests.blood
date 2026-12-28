@@ -3141,3 +3141,74 @@ test "emit and e2e blood check wave 42 sibling impl assoc type inheritance" {
     assert out.code.contains("-> T")
     assert !out.code.contains("Output")
 }
+
+test "emit and e2e blood check wave 44 hasher pat locals controlflow and utf8" {
+    let src = """
+    use std::hash::{Hash, Hasher};
+    use dep::ty;
+
+    pub struct TyVal { pub v: i32 }
+    pub enum Kind { Ty(TyVal), Empty }
+
+    pub fn read_ty(k: Kind) -> i32 {
+        match k {
+            Kind::Ty(ty) => ty.v,
+            Kind::Empty => 0,
+        }
+    }
+
+    pub fn cf_short(x: i32) -> ControlFlow<i32> {
+        ControlFlow::Break(x)
+    }
+
+    pub fn cf_full(x: i32) -> ControlFlow<str, i32> {
+        ControlFlow::Continue(x)
+    }
+
+    pub fn parse_bytes(bs: &[u8]) -> Result<&str, std::str::Utf8Error> {
+        std::str::from_utf8(bs)
+    }
+
+    pub fn take_hasher<H: Hasher>(h: H) -> H {
+        h
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {
+        dep_crates: ["dep"],
+    })
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("ty.v")
+    assert !out.code.contains("dep.v")
+    assert out.code.contains("Result<(), i32>")
+    assert out.code.contains("Result<i32, str>")
+    assert out.code.contains("std.text.from_utf8_slice(bs)")
+    assert out.code.contains("std.hash.Hasher")
+    let e2e_src = """
+    use std::hash::{Hash, Hasher};
+
+    pub struct TyVal { pub v: i32 }
+    pub enum Kind { Ty(TyVal), Empty }
+
+    pub fn read_ty(k: Kind) -> i32 {
+        match k {
+            Kind::Ty(ty) => ty.v,
+            Kind::Empty => 0,
+        }
+    }
+
+    pub fn cf_short(x: i32) -> ControlFlow<i32> {
+        ControlFlow::Break(x)
+    }
+
+    pub fn cf_full(x: i32) -> ControlFlow<str, i32> {
+        ControlFlow::Continue(x)
+    }
+
+    pub fn take_hasher<H: Hasher>(h: H) -> H {
+        h
+    }
+    """
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave44_hasher_pat_locals_cf_utf8", e2e_src)?
+    }
+}

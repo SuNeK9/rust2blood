@@ -367,9 +367,31 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
                 ctx.out.push_str("std.Range")
             } else if pclean.contains("::") {
                 let converted = pclean.replace("::", ".")
+                let parts = converted.split(".")
+                if parts.len() >= 3 && parts[0].len() > 0 && parts[0].byte(0) >= 'a' && parts[0].byte(0) <= 'z' && !ctx.dep_crates.contains(parts[0].replace("-", "_")) && !ctx.dep_mod_aliases.contains_str(parts[0]) && parts[0] != "crate" && parts[0].replace("-", "_") != ctx.opts.namespace_name {
+                    let tail_v: view str = converted[(parts[0].len() + 1)..converted.len()]
+                    converted = tail_v.to_owned()
+                }
                 let flat_p = strip_generic_args(collapse_dep_crate_path(ctx, converted))
                 let alias_p = resolve_alias_base(ctx, flat_p)
-                ctx.out.push_str(if !alias_p.is_empty() { strip_generic_args(alias_p) } else { flat_p })
+                if !alias_p.is_empty() {
+                    ctx.out.push_str(strip_generic_args(alias_p))
+                } else {
+                    let fparts = flat_p.split(".")
+                    if fparts.len() == 3 && ctx.dep_crates.contains(fparts[0]) {
+                        let enum_key = "${fparts[0]}.${fparts[1]}"
+                        let resolved_enum = resolve_alias_base(ctx, enum_key)
+                        if !resolved_enum.is_empty() {
+                            ctx.out.push_str("${strip_generic_args(resolved_enum)}.${fparts[2]}")
+                        } else if ctx.reexport_map.get_view(enum_key) is .Some(re_v) {
+                            ctx.out.push_str("${strip_generic_args(re_v.to_owned())}.${fparts[2]}")
+                        } else {
+                            ctx.out.push_str(flat_p)
+                        }
+                    } else {
+                        ctx.out.push_str(flat_p)
+                    }
+                }
             } else {
                 let base_pat = replace_self_ty(strip_generic_args(lower_pat_path(praw, ctx.current_self_ty)), self_base)
                 let qual_p = strip_generic_args(qualify_dep_ident(ctx, base_pat))
@@ -1742,6 +1764,12 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
                 return
             }
         }
+        "str::from_utf8" | "std::str::from_utf8" | "core::str::from_utf8" => {
+            ctx.out.push_str("std.text.from_utf8_slice(")
+            emit_arg_list(mut ctx, ast, sema, args, "")
+            ctx.out.push_byte(')')
+            return
+        }
         "ControlFlow::Continue" | "core::ops::ControlFlow::Continue" | "std::ops::ControlFlow::Continue" => {
             ctx.out.push_str(".Ok(")
             emit_arg_list(mut ctx, ast, sema, args, "")
@@ -2364,7 +2392,20 @@ priv fn emit_struct_lit(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, path: Span
             if !alias_head.is_empty() {
                 ctx.out.push_str(alias_head)
             } else {
-                ctx.out.push_str(flat_s)
+                let fparts = flat_s.split(".")
+                if fparts.len() == 3 && ctx.dep_crates.contains(fparts[0]) {
+                    let enum_key = "${fparts[0]}.${fparts[1]}"
+                    let resolved_enum = resolve_alias_base(ctx, enum_key)
+                    if !resolved_enum.is_empty() {
+                        ctx.out.push_str("${strip_generic_args(resolved_enum)}.${fparts[2]}")
+                    } else if ctx.reexport_map.get_view(enum_key) is .Some(re_v) {
+                        ctx.out.push_str("${strip_generic_args(re_v.to_owned())}.${fparts[2]}")
+                    } else {
+                        ctx.out.push_str(flat_s)
+                    }
+                } else {
+                    ctx.out.push_str(flat_s)
+                }
             }
         } else if parts.len() >= 2 && ctx.dep_mod_aliases.get_view(parts[0]) is .Some(dcrate) {
             let rest_path = "${dcrate}.${converted[(parts[0].len() + 1)..converted.len()]}"
@@ -2376,14 +2417,15 @@ priv fn emit_struct_lit(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, path: Span
                 ctx.out.push_str(flat_s)
             }
         } else {
-            for i in 0..parts.len() {
-                if i > 0 {
+            let start_idx: u64 = if parts.len() >= 3 && parts[0].len() > 0 && parts[0].byte(0) >= 'a' && parts[0].byte(0) <= 'z' && !ctx.dep_imports.contains_str(parts[0]) { 1 } else { 0 }
+            for i in start_idx..parts.len() {
+                if i > start_idx {
                     ctx.out.push_byte('.')
                 }
-                if i == 0 && parts[i] == "Self" && !ctx.current_self_ty.is_empty() {
+                if i == start_idx && parts[i] == "Self" && !ctx.current_self_ty.is_empty() {
                     ctx.out.push_str(ctx.current_self_ty)
-                } else if i == 0 {
-                    if ctx.dep_imports.get_view(parts[0]) is .Some(qname) {
+                } else if i == start_idx {
+                    if ctx.dep_imports.get_view(parts[start_idx]) is .Some(qname) {
                         ctx.out.push_str(qname)
                     } else {
                         ctx.out.push_str(escape_blood_ident(parts[i]))
@@ -2468,7 +2510,92 @@ priv fn emit_if(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, cond: u32, then_br
     }
 }
 
+priv fn collect_pat_bindings(ast: Ast, pat_id: u32, mut out: Vec<str>) {
+    if pat_id == NO_ID || pat_id.to_u64() >= ast.pats.len() {
+        return
+    }
+    match ast.pats[pat_id.to_u64()].kind {
+        .Ident { is_mut: _, is_ref: _, name, subpat } => {
+            let nm = span_str(ast.src, name)
+            if !nm.is_empty() && nm != "_" && !(nm.byte(0) >= 'A' && nm.byte(0) <= 'Z') {
+                out.push(nm)
+            }
+            if subpat != NO_ID {
+                collect_pat_bindings(ast, subpat, mut out)
+            }
+        }
+        .Tuple { elems } => {
+            for i in 0..elems.len {
+                let idx = (elems.start + i).to_u64()
+                if idx < ast.id_pool.len() {
+                    collect_pat_bindings(ast, ast.id_pool[idx], mut out)
+                }
+            }
+        }
+        .TupleStruct { path: _, elems } => {
+            for i in 0..elems.len {
+                let idx = (elems.start + i).to_u64()
+                if idx < ast.id_pool.len() {
+                    collect_pat_bindings(ast, ast.id_pool[idx], mut out)
+                }
+            }
+        }
+        .Struct { path: _, fields, has_rest: _ } => {
+            for i in 0..fields.len {
+                let idx = (fields.start + i).to_u64()
+                if idx < ast.id_pool.len() {
+                    let fid = ast.id_pool[idx]
+                    if fid.to_u64() < ast.field_inits.len() {
+                        let fi = ast.field_inits[fid.to_u64()]
+                        if fi.shorthand || fi.value == NO_ID {
+                            let fnm = span_str(ast.src, fi.name)
+                            if !fnm.is_empty() && fnm != "_" {
+                                out.push(fnm)
+                            }
+                        } else {
+                            collect_pat_bindings(ast, fi.value, mut out)
+                        }
+                    }
+                }
+            }
+        }
+        .Ref { is_mut: _, inner } => collect_pat_bindings(ast, inner, mut out)
+        .Or { alts } => {
+            if alts.len > 0 && alts.start.to_u64() < ast.id_pool.len() {
+                collect_pat_bindings(ast, ast.id_pool[alts.start.to_u64()], mut out)
+            }
+        }
+        .Slice { elems } => {
+            for i in 0..elems.len {
+                let idx = (elems.start + i).to_u64()
+                if idx < ast.id_pool.len() {
+                    collect_pat_bindings(ast, ast.id_pool[idx], mut out)
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn clone_locals_map(src: Map<str, str>) -> Map<str, str> {
+    let dst = Map.new<str, str>()
+    for (k, v) in src.entries() {
+        dst.insert(k.clone(), v.clone())
+    }
+    dst
+}
+
+priv fn insert_pat_locals(mut ctx: EmitCtx, bindings: Vec<str>) {
+    for i in 0..bindings.len() {
+        if !ctx.locals.contains_str(bindings[i]) {
+            ctx.locals.insert(bindings[i].clone(), "")
+        }
+    }
+}
+
 priv fn emit_if_let(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat: u32, scrutinee: u32, then_br: u32, else_br: u32) {
+    let pbinds: Vec<str> = []
+    collect_pat_bindings(ast, pat, mut pbinds)
     ctx.out.push_str("if ")
     if pat != NO_ID && pat.to_u64() < ast.pats.len() && ast.pats[pat.to_u64()].kind is .Slice { elems } {
         let has_rest = false
@@ -2512,7 +2639,10 @@ priv fn emit_if_let(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat: u32, scru
                 }
             }
         }
+        let saved_locals = if pbinds.len() > 0 { clone_locals_map(ctx.locals) } else { Map.new<str, str>() }
+        if pbinds.len() > 0 { insert_pat_locals(mut ctx, pbinds) }
         emit_block_contents(mut ctx, ast, sema, then_br)
+        if pbinds.len() > 0 { ctx.locals = saved_locals }
         ctx.indent -= 1
         ctx.write_indent()
         ctx.out.push_byte('}')
@@ -2531,7 +2661,10 @@ priv fn emit_if_let(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat: u32, scru
     emit_pat(mut ctx, ast, sema, pat)
     ctx.out.push_str(" {\n")
     ctx.indent += 1
+    let saved_locals = if pbinds.len() > 0 { clone_locals_map(ctx.locals) } else { Map.new<str, str>() }
+    if pbinds.len() > 0 { insert_pat_locals(mut ctx, pbinds) }
     emit_block_contents(mut ctx, ast, sema, then_br)
+    if pbinds.len() > 0 { ctx.locals = saved_locals }
     ctx.indent -= 1
     ctx.write_indent()
     ctx.out.push_byte('}')
@@ -2557,13 +2690,18 @@ priv fn emit_while(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, cond: u32, body
 }
 
 priv fn emit_while_let(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat: u32, scrutinee: u32, body: u32) {
+    let pbinds: Vec<str> = []
+    collect_pat_bindings(ast, pat, mut pbinds)
     ctx.out.push_str("while ")
     emit_expr(mut ctx, ast, sema, scrutinee)
     ctx.out.push_str(" is ")
     emit_pat(mut ctx, ast, sema, pat)
     ctx.out.push_str(" {\n")
     ctx.indent += 1
+    let saved_locals = if pbinds.len() > 0 { clone_locals_map(ctx.locals) } else { Map.new<str, str>() }
+    if pbinds.len() > 0 { insert_pat_locals(mut ctx, pbinds) }
     emit_block_contents(mut ctx, ast, sema, body)
+    if pbinds.len() > 0 { ctx.locals = saved_locals }
     ctx.indent -= 1
     ctx.write_indent()
     ctx.out.push_byte('}')
@@ -2721,7 +2859,12 @@ priv fn emit_for(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat: u32, iter: u
         ctx.out.push_str(tmp_name)
         ctx.out.push_str(" else { continue }\n")
     }
+    let pbinds: Vec<str> = []
+    collect_pat_bindings(ast, pat, mut pbinds)
+    let saved_locals = if pbinds.len() > 0 { clone_locals_map(ctx.locals) } else { Map.new<str, str>() }
+    if pbinds.len() > 0 { insert_pat_locals(mut ctx, pbinds) }
     emit_block_contents(mut ctx, ast, sema, body)
+    if pbinds.len() > 0 { ctx.locals = saved_locals }
     ctx.indent -= 1
     ctx.write_indent()
     ctx.out.push_byte('}')
@@ -2998,6 +3141,10 @@ priv fn emit_match(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, scrutinee: u32,
             continue
         }
         let arm = ast.arms[aid.to_u64()]
+        let pbinds: Vec<str> = []
+        collect_pat_bindings(ast, arm.pat, mut pbinds)
+        let saved_locals = if pbinds.len() > 0 { clone_locals_map(ctx.locals) } else { Map.new<str, str>() }
+        if pbinds.len() > 0 { insert_pat_locals(mut ctx, pbinds) }
         ctx.write_indent()
         if arm.pat != NO_ID && arm.pat.to_u64() < ast.pats.len() {
             let ap = ast.pats[arm.pat.to_u64()].kind
@@ -3044,6 +3191,7 @@ priv fn emit_match(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, scrutinee: u32,
         } else {
             emit_expr(mut ctx, ast, sema, arm.body)
         }
+        if pbinds.len() > 0 { ctx.locals = saved_locals }
         ctx.out.push_byte('\n')
     }
     ctx.indent -= 1
@@ -3066,6 +3214,7 @@ priv fn lookup_tuple_variant_arity(ast: Ast, path_raw: str) -> u64 {
 
 priv fn emit_closure(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, params: IdRange, body: u32) {
     let destruct_binds: Vec<(str, u32)> = []
+    let pbinds: Vec<str> = []
     ctx.out.push_str("{ ")
     for i in 0..params.len {
         if i > 0 {
@@ -3079,6 +3228,7 @@ priv fn emit_closure(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, params: IdRan
         if pid.to_u64() < ast.params.len() {
             let p = ast.params[pid.to_u64()]
             if p.pat != NO_ID && p.pat.to_u64() < ast.pats.len() {
+                collect_pat_bindings(ast, p.pat, mut pbinds)
                 let pk = ast.pats[p.pat.to_u64()].kind
                 match pk {
                     .Ident { is_mut: _, is_ref: _, name, subpat: NO_ID } => {
@@ -3093,6 +3243,9 @@ priv fn emit_closure(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, params: IdRan
                 }
             } else {
                 let raw = span_str(ast.src, p.name)
+                if !raw.is_empty() && raw != "_" {
+                    pbinds.push(raw.clone())
+                }
                 ctx.out.push_str(escape_blood_ident(raw))
             }
         }
@@ -3100,6 +3253,8 @@ priv fn emit_closure(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, params: IdRan
     if params.len > 0 {
         ctx.out.push_str(" => ")
     }
+    let saved_locals = if pbinds.len() > 0 { clone_locals_map(ctx.locals) } else { Map.new<str, str>() }
+    if pbinds.len() > 0 { insert_pat_locals(mut ctx, pbinds) }
     if destruct_binds.len() > 0 {
         ctx.out.push_str("{\n")
         ctx.indent += 1
@@ -3118,8 +3273,10 @@ priv fn emit_closure(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, params: IdRan
         ctx.indent -= 1
         ctx.write_indent()
         ctx.out.push_byte('}')
+        if pbinds.len() > 0 { ctx.locals = saved_locals }
     } else {
         emit_expr(mut ctx, ast, sema, body)
+        if pbinds.len() > 0 { ctx.locals = saved_locals }
     }
     ctx.out.push_str(" }")
 }
