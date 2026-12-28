@@ -2,6 +2,26 @@
 
 All notable changes to `rust2blood` are documented in this file.
 
+## [v0.1.5] - 2026-12-28
+
+### Added & Hardened
+- **Cross-crate type resolution, transitive deps & real AST `Iterator` lowering (Waves 44–47):**
+  - Exact qualified `pkg.NonGenericAlias` expansion and 1-dot `ctx.reexport_map` forwarding inside emitted types (`expand_qualified_non_generic_aliases`), without falling back to bare names and guarded against self-recursion.
+  - Cycle-safe transitive workspace dependency graph (BFS over `dep_graph` in `src/workspace.blood`) feeding transitive aliases, re-exports, mod re-exports, enum variants, and sibling `.Path` deps to each member crate.
+  - Pass 0.5 `pub use dep::submod;` pre-scan in `src/workspace.blood` applied transitively (up to 3 hops) when building `file_sym_imports`, plus bare submodule `pub use Enum::*;` (`__ENUM_GLOB__`) and `pub use dep::...` propagation across all crate files, and preserving bare same-crate type alias names in `ws_alias_type_str` so chained aliases retain dep crate qualifiers.
+  - Recursive 1-arg standard wrapper unwrapping (`Box`, `Arc`, `Rc`, `Pin`, `Cell`, `RefCell`, `UnsafeCell`, `Mutex`, `RwLock`, `ManuallyDrop`, `MaybeUninit`, `NonNull`, `NonZero`, `OnceLock`, `OnceCell`, `LazyLock`, `Weak`), recursive `ControlFlow<B>` / `ControlFlow<B, C>` → `Result<(), B>` / `Result<C, B>`, and user-defined generic type argument recursion (skipping const-generic literal args via `is_const_generic_ast_ty`).
+  - Real AST parsing for `impl Iterator` / `IntoIterator<Item = ...>` (using `parse_rust` + `analyze_ast` + `ctx.emit_type` instead of ad-hoc string cleanup).
+  - `impl` target (`Self`) and associated type RHS emitted via `ctx.emit_type` (`emit_impl_decl`, `struct_impl_assocs`), plus generic type parameter associated-type lifting (`T::Output`, `B::Error`) onto function generic lists (`fn_param_assoc_substs`).
+  - Lexical pattern-local scoping (`collect_pat_bindings`, `clone_locals_map`, `insert_pat_locals`) across `match`, `if let`, `while let`, `for`, and closures so dep module aliases cannot shadow locals.
+  - Multi-hop `resolve_alias_base` (up to 3 hops) and 2-segment `ImportedEnum::Variant` / 3-segment struct-variant resolution in `PatKind.Struct`, `ExprKind.StructLit`, and `emit_path` (`emit_collapsed_path_with_alias`).
+  - `std::any::Any` / `core::any::Any` (`Box<dyn Any>` → `std.ffi.Ptr<u8>`), `std::hash::Hasher` → `std.hash.Hasher`, `std::str::from_utf8` → `std.text.from_utf8_slice`, and `dep::` qualifier preservation in `extract_fn_bound_sig`.
+- **Unified 79-crate `rust-lang/rust/compiler/` benchmark (`2,285` `.rs` files, `43 MB`, zero `rustc`-specific code):**
+  - Parse: `2,285 / 2,285` (`100.00%`, `0` parse errors, `0` crashes).
+  - Transpile (`--no-tests`): `1,733` `.blood` files, **`25,682`** translated items in **`22.4s`**; unified `blood check --all-errors` in **`7.7s`**.
+  - `79 / 79` crates (`100.0%`) with `0` `syntax_error`, `0` `duplicate_definition`, `0` `unsupported_type`, `0` `unsupported_pattern`, `0` `region_escape_loop_control`, and `0` `priv`-qualified cross-file errors.
+  - **`unbound_name`:** `24,963` → **`8,018` (`−67.9%` total, `−1,736` since `v0.1.4`)**; `not_built_yet`: `39`; `type_argument`: `73`; multi-segment paths: `311`; total diagnostics: **`8,130`**.
+  - Test suite: **`159 / 159`** passing (`blood check --all-errors`: `ok: check`).
+
 ## [v0.1.4] - 2026-12-28
 
 ### Added & Hardened
