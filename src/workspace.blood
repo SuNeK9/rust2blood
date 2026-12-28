@@ -1638,6 +1638,7 @@ priv fn ws_emit_slice_bucket(move jobs: Vec<SliceEmitJob>) -> Vec<RawEmittedFile
             let pf = sf.file
             let blood_rel = "${job.mpkg}/src/${pf.unit}.blood"
             let blood_abs = std.path.join(out_src, "${pf.unit}.blood")
+            ctx.opts.unit_name = pf.unit.clone()
             let result = transpile_parsed_with_ctx(mut ctx, pf.ast, pf.sema)
             ctx.reset_for_file()
             let status = if result.blocked_count == 0 && result.parse_errors.len() == 0 {
@@ -3136,6 +3137,28 @@ pub fn run_workspace(
             if crate_pre_macro_vals.get_view(mpkg) is .Some(pvs) {
                 for pi in 0..pvs.len() { pm_vals.push(pvs[pi].clone()) }
             }
+            let test_name_seen = Set.new<str>()
+            let col_test_seen = Set.new<str>()
+            let col_tests_list: Vec<str> = []
+            if opts.emit_tests {
+                for fi in 0..parsed_by_idx[i].files.len() {
+                    let f_ast = parsed_by_idx[i].files[fi].ast
+                    for fni in 0..f_ast.fns.len() {
+                        let fd = f_ast.fns[fni]
+                        if fd.derives.is_test {
+                            let tnm = span_str(f_ast.src, fd.name)
+                            if test_name_seen.contains(tnm) {
+                                if !col_test_seen.contains(tnm) {
+                                    let _ = col_test_seen.insert(tnm.clone())
+                                    col_tests_list.push(tnm)
+                                }
+                            } else {
+                                let _ = test_name_seen.insert(tnm)
+                            }
+                        }
+                    }
+                }
+            }
             let t_opts = TranspileOptions {
                 namespace_name: mpkg.clone(),
                 emit_tests: opts.emit_tests,
@@ -3156,6 +3179,7 @@ pub fn run_workspace(
                 local_mods: self_local_mods,
                 pre_macro_keys: pm_keys,
                 pre_macro_vals: pm_vals,
+                colliding_tests: col_tests_list,
             }
             emit_opts_list.push(t_opts)
             emit_mouts.push(mout)

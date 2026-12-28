@@ -419,6 +419,9 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
                         }
                     } else if fparts.len() == 2 && ctx.dep_crates.contains(fparts[0]) && ctx.reexport_map.get_view(flat_p) is .Some(re_flat) {
                         ctx.out.push_str(strip_generic_args(re_flat.to_owned()))
+                    } else if fparts.len() == 2 && (ctx.dep_mod_aliases.contains_str(parts[0]) || ctx.local_mod_set.contains(parts[0])) && ctx.wildcard_enum_variants.contains_str(fparts[1]) && !sema.structs.contains_str(flat_p) {
+                        ctx.out.push_byte('.')
+                        ctx.out.push_str(fparts[1])
                     } else {
                         ctx.out.push_str(flat_p)
                     }
@@ -1195,8 +1198,20 @@ priv fn clean_turbofish_str(s: str) -> str {
     if has_standalone_underscore(atrim) {
         return "${head}${tail}"
     }
-    // Strip `&` / `&mut` inside turbofish args and map `String` -> `str`
+    // Replace standalone `!` (never type) inside turbofish args with `()`.
     let cleaned = atrim.replace("&mut ", "").replace("&", "").replace("String", "str")
+    if cleaned == "!" {
+        cleaned = "()"
+    } else if cleaned.contains("!") {
+        let tparts = cleaned.split(",")
+        let tbuf = std.bytes.Bytes.with_capacity(cleaned.len() + 8)
+        for ti in 0..tparts.len() {
+            if ti > 0 { tbuf.push_str(", ") }
+            let tp = tparts[ti].trim()
+            if tp == "!" { tbuf.push_str("()") } else { tbuf.push_str(tp) }
+        }
+        cleaned = tbuf.to_str() catch { std.Malformed => cleaned.clone() }
+    }
     // Lower `[T; NON_LIT]` inside turbofish args to `Vec<T>`
     if cleaned.starts_with("[") && cleaned.ends_with("]") && cleaned.contains(";") {
         let inner: view str = cleaned[1..(cleaned.len() - 1)]
@@ -1484,7 +1499,7 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
             ctx.out.push_str(renamed)
         } else if ctx.wildcard_enum_variants.get_view(raw) is .Some(qname) {
             ctx.out.push_str(qname)
-        } else if !ctx.locals.contains_str(raw) && ctx.dep_imports.get_view(raw) is .Some(qname) {
+        } else if !ctx.locals.contains_str(raw) && !ctx.local_mod_set.contains(raw) && ctx.dep_imports.get_view(raw) is .Some(qname) {
             ctx.out.push_str(qname)
         } else {
             ctx.out.push_str(escape_blood_ident(raw))
@@ -1925,6 +1940,14 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
             emit_arg_list(mut ctx, ast, sema, args, "")
             ctx.out.push_byte(')')
             return
+        }
+        "drop" => {
+            if args.len == 1 && !ctx.locals.contains_str("drop") && !sema.fn_sigs.contains_str("drop") && args.start.to_u64() < ast.id_pool.len() {
+                ctx.out.push_str("{ let _ = ")
+                emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
+                ctx.out.push_str(" }")
+                return
+            }
         }
         "mem::drop" | "std::mem::drop" | "core::mem::drop"
         | "mem::forget" | "std::mem::forget" | "core::mem::forget" => {

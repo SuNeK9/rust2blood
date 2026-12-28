@@ -20,6 +20,8 @@ pub struct TranspileOptions {
     pub local_mods: Vec<str> = []
     pub pre_macro_keys: Vec<str> = []
     pub pre_macro_vals: Vec<str> = []
+    pub colliding_tests: Vec<str> = []
+    pub unit_name: str = ""
 }
 
 priv struct GenericTypeAlias {
@@ -106,6 +108,7 @@ pub struct EmitCtx {
     pub fn_param_bounds: Map<str, str>
     pub impl_extra_generics: Vec<str>
     pub pre_expanded_macros: Map<str, str>
+    pub colliding_tests: Set<str>
     pub local_mod_set: Set<str>
     pub base_local_mod_set: Set<str>
     pub dirty_local_mods: bool
@@ -391,6 +394,10 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
     for pmi in 0..pm_n {
         pre_mac_map.insert(opts.pre_macro_keys[pmi].clone(), opts.pre_macro_vals[pmi].clone())
     }
+    let col_tests = Set.new<str>()
+    for cti in 0..opts.colliding_tests.len() {
+        let _ = col_tests.insert(opts.colliding_tests[cti].clone())
+    }
     EmitCtx {
         out: std.bytes.Bytes.with_capacity(65536)
         indent: 0
@@ -448,6 +455,7 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         fn_param_bounds: Map.new<str, str>()
         impl_extra_generics: []
         pre_expanded_macros: pre_mac_map
+        colliding_tests: col_tests
         local_mod_set: lm_set
         base_local_mod_set: base_lm
         dirty_local_mods: false
@@ -879,6 +887,12 @@ priv fn EmitCtx.emit_type_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty
         }
         .Path { path, args } => {
             let raw_path = strip_rel_mod_prefix(span_str(ast.src, path))
+            if raw_path == "CStr" || raw_path == "ffi::CStr" || raw_path == "std::ffi::CStr" || raw_path == "core::ffi::CStr" {
+                if !ctx.local_def_set.contains("CStr") && !sema.enums.contains_str("CStr") && !sema.structs.contains_str("CStr") {
+                    ctx.out.push_str("std.ffi.CStr")
+                    return
+                }
+            }
             if raw_path == "Ordering" || raw_path == "atomic::Ordering"
                 || raw_path == "std::sync::atomic::Ordering" || raw_path == "core::sync::atomic::Ordering"
             {
@@ -3512,6 +3526,10 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     ctx.write_indent()
     if fn_d.derives.is_test {
         ctx.out.push_str("test \"")
+        if ctx.colliding_tests.contains(raw_name) && !ctx.opts.unit_name.is_empty() {
+            ctx.out.push_str(ctx.opts.unit_name)
+            ctx.out.push_str("__")
+        }
         ctx.out.push_str(raw_name)
         ctx.out.push_str("\" {\n")
         ctx.out.push_str(rendered_body)

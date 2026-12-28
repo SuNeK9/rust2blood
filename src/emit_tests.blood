@@ -3733,3 +3733,45 @@ test "emit and e2e blood check wave 59 ufcs output zero not_built_yet and std pt
         check_emitted_pkg("wave59_ufcs_std_ptr_atomic_mem", src)?
     }
 }
+
+test "emit and e2e blood check wave 60 drop cstr never turbofish nested opt macro and mod shadow" {
+    let src = """
+    use std::ffi::CStr;
+
+    pub struct Tree<A, B, C> { pub x: i32 }
+    impl<A, B, C> Tree<A, B, C> {
+        pub fn byte(x: i32) -> i32 { x }
+    }
+
+    macro_rules! mk_opt_list {
+        ($$( $$(flag $$f:ident)? item $$n:ident )*) => {
+            pub fn opt_sum() -> i32 {
+                let mut s: i32 = 0;
+                $$( $$( let _ = stringify!($$f); )? s += 1; )*
+                s
+            }
+        };
+    }
+
+    mk_opt_list!(flag alpha item one item two);
+
+    pub fn use_prelude_drop(v: i32) -> i32 {
+        drop(v);
+        Tree::<i32, !, !>::byte(v)
+    }
+
+    pub fn take_cstr(c: CStr) -> u64 {
+        c.len()
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("{ let _ = v }")
+    assert out.code.contains("Tree<i32, (), ()>.byte(v)")
+    assert out.code.contains("c: std.ffi.CStr")
+    assert out.code.contains("pub fn opt_sum()")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave60_drop_cstr_never_opt_macro", src)?
+    }
+}
