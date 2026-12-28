@@ -427,7 +427,15 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
                 let base_pat = replace_self_ty(strip_generic_args(lower_pat_path(praw, ctx.current_self_ty)), self_base)
                 let qual_p = strip_generic_args(qualify_dep_ident(ctx, base_pat))
                 let alias_p = resolve_alias_base(ctx, qual_p)
-                ctx.out.push_str(if !alias_p.is_empty() { strip_generic_args(alias_p) } else { qual_p })
+                if !alias_p.is_empty() {
+                    ctx.out.push_str(strip_generic_args(alias_p))
+                } else if ctx.reexport_map.get_view(qual_p) is .Some(re_p) {
+                    let re_s = strip_generic_args(re_p.to_owned())
+                    let re_alias = resolve_alias_base(ctx, re_s)
+                    ctx.out.push_str(if !re_alias.is_empty() { strip_generic_args(re_alias) } else { re_s })
+                } else {
+                    ctx.out.push_str(qual_p)
+                }
             }
             ctx.out.push_str(" { ")
             for i in 0..fields.len {
@@ -1311,6 +1319,10 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
             }
             let tail_view: view str = raw[(sep_pos + 3)..raw.len()]
             let assoc = tail_view.trim()
+            if ty_raw.contains("::") && assoc == "output" {
+                ctx.out.push_str("assert(false)")
+                return
+            }
             let mapped_base = strip_generic_args(mapped_ty)
             let assoc_clean = strip_r_hash_ident(escape_reserved_method(assoc))
             let mangled_key = if !is_simple_blood_ident(mapped_base) {
@@ -1418,6 +1430,14 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
                 let ma_head = resolve_alias_base(ctx, mkey)
                 if !ma_head.is_empty() {
                     ctx.out.push_str(ma_head)
+                    ctx.out.push_byte('.')
+                    ctx.out.push_str(escape_blood_ident(parts[2]))
+                    return
+                }
+                if ctx.reexport_map.get_view(mkey) is .Some(re_v) {
+                    let re_s = strip_generic_args(re_v.to_owned())
+                    let re_alias = resolve_alias_base(ctx, re_s)
+                    ctx.out.push_str(if !re_alias.is_empty() { strip_generic_args(re_alias) } else { re_s })
                     ctx.out.push_byte('.')
                     ctx.out.push_str(escape_blood_ident(parts[2]))
                     return

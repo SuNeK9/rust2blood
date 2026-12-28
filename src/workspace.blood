@@ -17,6 +17,7 @@ pub struct WorkspaceOptions {
     pub emit_docs: bool = true
     pub strict: bool = false
     pub jobs: u64 = 0
+    pub vendor_dir: str = ""
 }
 
 pub struct WorkspaceFileReport {
@@ -496,8 +497,132 @@ pub fn ws_parse_cargo_deps(cargo_toml: str) -> Vec<str> {
     deps
 }
 
-priv fn ws_discover_workspace_members(root_dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn ws_parse_cargo_pkg_name(cargo_txt: str) -> str {
+    let in_pkg = false
+    let lines = cargo_txt.lines()
+    for line in lines {
+        let t = line.trim()
+        if t.starts_with("[") {
+            in_pkg = t == "[package]"
+            continue
+        }
+        if in_pkg && t.starts_with("name") {
+            let eq = t.find("=") catch { NotFound => continue }
+            let rhs_v: view str = t[(eq + 1)..t.len()]
+            let rhs = rhs_v.trim()
+            if rhs.starts_with("\"") && rhs.len() >= 2 {
+                let inner_v: view str = rhs[1..rhs.len()]
+                let q2 = inner_v.find("\"") catch { NotFound => continue }
+                let nm_v: view str = inner_v[0..q2]
+                return ws_sanitize_unit_name(nm_v.to_owned())
+            }
+        }
+    }
+    ""
+}
+
+priv fn ws_parse_workspace_members_toml(cargo_txt: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let in_ws = false
+    let in_members = false
+    let lines = cargo_txt.lines()
+    for line in lines {
+        let t = line.trim()
+        if t.starts_with("[") && !in_members {
+            in_ws = t == "[workspace]"
+            continue
+        }
+        if !in_ws { continue }
+        let scan = ""
+        if !in_members && t.starts_with("members") {
+            let lb = t.find("[") catch { NotFound => continue }
+            let sv: view str = t[(lb + 1)..t.len()]
+            scan = sv.to_owned()
+            in_members = true
+        } else if in_members {
+            scan = t.clone()
+        } else {
+            continue
+        }
+        let n = scan.len()
+        let i: u64 = 0
+        while i < n {
+            let ch = scan.byte(i)
+            if ch == ']' {
+                in_members = false
+                break
+            }
+            if ch == '"' {
+                let j = i + 1
+                while j < n && scan.byte(j) != '"' { j += 1 }
+                if j > i + 1 && j < n {
+                    let mv: view str = scan[(i + 1)..j]
+                    let m = mv.to_owned().trim()
+                    if !m.is_empty() {
+                        out.push(m)
+                    }
+                }
+                i = j + 1
+                continue
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn ws_last_path_seg(p: str) -> str {
+    let sl: u64 = 0
+    for i in 0..p.len() {
+        if p.byte(i) == '/' { sl = i + 1 }
+    }
+    let v: view str = p[sl..p.len()]
+    v.to_owned()
+}
+
+priv fn ws_discover_workspace_members(root_dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let members: Vec<str> = []
+    let seen = Set.new<str>()
+    let root_cargo = std.path.join(root_dir, "Cargo.toml")
+    if std.sys.Fs.exists(root_cargo)? {
+        let content = std.sys.Fs.read_text(root_cargo)?
+        let patterns = ws_parse_workspace_members_toml(content)
+        for pi in 0..patterns.len() {
+            let pat = patterns[pi].clone()
+            if pat.ends_with("/*") && pat.len() > 2 {
+                let pfx_v: view str = pat[0..(pat.len() - 2)]
+                let pfx = pfx_v.to_owned()
+                let pdir = std.path.join(root_dir, pfx)
+                if std.sys.Fs.exists(pdir)? {
+                    let entries = std.sys.Fs.list(pdir)?
+                    for ei in 0..entries.len() {
+                        let name = entries[ei].name
+                        if name.starts_with(".") || name == "target" { continue }
+                        let rel = "${pfx}/${name}"
+                        let sub = std.path.join(root_dir, rel)
+                        if std.sys.Fs.exists(std.path.join(sub, "Cargo.toml"))? && std.sys.Fs.exists(std.path.join(sub, "src"))? {
+                            if !seen.contains(rel) {
+                                let _ = seen.insert(rel.clone())
+                                members.push(rel)
+                            }
+                        }
+                    }
+                }
+            } else {
+                let sub = std.path.join(root_dir, pat)
+                if std.sys.Fs.exists(std.path.join(sub, "Cargo.toml"))? && std.sys.Fs.exists(std.path.join(sub, "src"))? {
+                    if !seen.contains(pat) {
+                        let _ = seen.insert(pat.clone())
+                        members.push(pat)
+                    }
+                }
+            }
+        }
+        if !members.is_empty() {
+            ws_sort_strs(mut members)
+            return members
+        }
+    }
     if std.sys.Fs.exists(std.path.join(root_dir, "src"))? {
         return members
     }
@@ -1573,12 +1698,68 @@ pub fn run_workspace(
     let members = ws_discover_workspace_members(ws_root)?
     if !members.is_empty() {
         std.sys.Fs.make_dir_all(out_dir)?
+        let member_abs_paths: Vec<str> = []
         let member_set = Set.new<str>()
         let member_pkgs: Vec<str> = []
+        let member_raw_deps: Vec<Vec<str>> = []
         for i in 0..members.len() {
-            let pkg = ws_sanitize_unit_name(members[i])
+            let mabs = std.path.join(ws_root, members[i])
+            let cargo_txt = std.sys.Fs.read_text(std.path.join(mabs, "Cargo.toml"))?
+            let parsed_nm = ws_parse_cargo_pkg_name(cargo_txt)
+            let pkg = if !parsed_nm.is_empty() { parsed_nm } else { ws_sanitize_unit_name(ws_last_path_seg(members[i])) }
+            member_abs_paths.push(mabs)
             member_set.insert(pkg.clone())
             member_pkgs.push(pkg)
+            member_raw_deps.push(ws_parse_cargo_deps(cargo_txt))
+        }
+        // Discover referenced crates from `--vendor <dir>` (up to depth 2 transitive deps).
+        if !opts.vendor_dir.is_empty() && std.sys.Fs.exists(opts.vendor_dir)? {
+            let vendor_index = Map.new<str, str>()
+            let ventries = std.sys.Fs.list(opts.vendor_dir)?
+            for vi in 0..ventries.len() {
+                let vn = ventries[vi].name
+                if vn.starts_with(".") { continue }
+                let vabs = std.path.join(opts.vendor_dir, vn)
+                let vcargo = std.path.join(vabs, "Cargo.toml")
+                let vlib = std.path.join(std.path.join(vabs, "src"), "lib.rs")
+                if std.sys.Fs.exists(vcargo)? && std.sys.Fs.exists(vlib)? {
+                    let vtxt = std.sys.Fs.read_text(vcargo)?
+                    let vnm = ws_parse_cargo_pkg_name(vtxt)
+                    let key = if !vnm.is_empty() { vnm } else { ws_sanitize_unit_name(vn) }
+                    if !vendor_index.contains(key) {
+                        vendor_index.insert(key, vabs)
+                    }
+                }
+            }
+            let vq: Vec<str> = []
+            for i in 0..member_raw_deps.len() {
+                for di in 0..member_raw_deps[i].len() {
+                    vq.push(ws_sanitize_unit_name(member_raw_deps[i][di]))
+                }
+            }
+            for _ in 0..2 {
+                let next_vq: Vec<str> = []
+                for qi in 0..vq.len() {
+                    let dep_nm = vq[qi]
+                    if !member_set.contains(dep_nm) {
+                        if vendor_index.get_view(dep_nm) is .Some(vabs_v) {
+                            let vabs_s = vabs_v.to_owned()
+                            let vtxt = std.sys.Fs.read_text(std.path.join(vabs_s, "Cargo.toml"))?
+                            let vdeps = ws_parse_cargo_deps(vtxt)
+                            members.push(dep_nm.clone())
+                            member_abs_paths.push(vabs_s)
+                            member_set.insert(dep_nm.clone())
+                            member_pkgs.push(dep_nm.clone())
+                            for vdi in 0..vdeps.len() {
+                                next_vq.push(ws_sanitize_unit_name(vdeps[vdi]))
+                            }
+                            member_raw_deps.push(vdeps)
+                        }
+                    }
+                }
+                vq = next_vq
+                if vq.is_empty() { break }
+            }
         }
         // Pass 1: build workspace-wide symbol index, explicit `pub use` re-exports, and glob re-exports.
         let crate_defs = Map.new<str, Set<str>>()
@@ -1600,15 +1781,10 @@ pub fn run_workspace(
         let reexport_keys_by_crate = Map.new<str, Vec<str>>()
         // Stage 1: read sources on main thread, then flatten and LPT-schedule by byte size across pure std.sys.Threads workers.
         let flat_parse_jobs: Vec<FlatParseJob> = []
-        let member_raw_deps: Vec<Vec<str>> = []
         let member_file_counts: Vec<u64> = []
         let total_src_bytes: u64 = 0
         for i in 0..members.len() {
-            let mdir = members[i]
-            let mabs = std.path.join(ws_root, mdir)
-            let cargo_txt = std.sys.Fs.read_text(std.path.join(mabs, "Cargo.toml"))?
-            let raw_deps = ws_parse_cargo_deps(cargo_txt)
-            member_raw_deps.push(raw_deps)
+            let mabs = member_abs_paths[i]
             let (msrc_root, mrels) = ws_discover_rs_files(mabs)?
             let fcount: u64 = 0
             for fi in 0..mrels.len() {
@@ -2331,10 +2507,11 @@ pub fn run_workspace(
         }
 
         // Pass 1b: index items generated by macro_rules! calls (same-crate & dep #[macro_export]).
+        // Pass 1b: expand item-level `macro_rules!` / `pub macro` invocations and cache expanded source for Stage 3.
+        let crate_pre_macro_keys = Map.new<str, Vec<str>>()
+        let crate_pre_macro_vals = Map.new<str, Vec<str>>()
         for i in 0..members.len() {
-            let mdir = members[i]
             let mpkg = member_pkgs[i].clone()
-            let mabs = std.path.join(ws_root, mdir)
             let avail_macros = Map.new<str, MacroRuleDef>()
             if dep_graph.get_view(mpkg) is .Some(base_deps) {
                 for j in 0..base_deps.len() {
@@ -2369,6 +2546,9 @@ pub fn run_workspace(
             }
             let changed = false
             let new_macros: Vec<MacroRuleDef> = []
+            let cached_mkeys: Vec<str> = []
+            let cached_mvals: Vec<str> = []
+            let cached_seen = Set.new<str>()
             for fi in 0..parsed_by_idx[i].files.len() {
                 let ast = parsed_by_idx[i].files[fi].ast
                 if !ast.src.contains("!") {
@@ -2388,6 +2568,12 @@ pub fn run_workspace(
                             }
                             if found_mdef is .Some(mdef) {
                                 if expand_macro_call(mdef, args_src) is .Some(expanded) {
+                                    let ckey = "${mname}|${args_src}"
+                                    if !cached_seen.contains(ckey) {
+                                        let _ = cached_seen.insert(ckey.clone())
+                                        cached_mkeys.push(ckey)
+                                        cached_mvals.push(expanded.clone())
+                                    }
                                     let sub_ast = parse_rust(move expanded)
                                     if sub_ast.parse_errors.len() == 0 && sub_ast.root_items.len() > 0 {
                                         let tmp_ev = Map.new<str, Vec<str>>()
@@ -2434,6 +2620,10 @@ pub fn run_workspace(
                     merged_ms.push(ws_clone_macro_def(new_macros[mi]))
                 }
                 crate_macros.insert(mpkg.clone(), merged_ms)
+            }
+            if !cached_mkeys.is_empty() {
+                crate_pre_macro_keys.insert(mpkg.clone(), cached_mkeys)
+                crate_pre_macro_vals.insert(mpkg.clone(), cached_mvals)
             }
             if changed {
                 crate_defs.insert(mpkg.clone(), defs)
@@ -2807,6 +2997,14 @@ pub fn run_workspace(
             if crate_local_mods.get_view(mpkg) is .Some(slm) {
                 for li in 0..slm.len() { self_local_mods.push(slm[li].clone()) }
             }
+            let pm_keys: Vec<str> = []
+            if crate_pre_macro_keys.get_view(mpkg) is .Some(pks) {
+                for pi in 0..pks.len() { pm_keys.push(pks[pi].clone()) }
+            }
+            let pm_vals: Vec<str> = []
+            if crate_pre_macro_vals.get_view(mpkg) is .Some(pvs) {
+                for pi in 0..pvs.len() { pm_vals.push(pvs[pi].clone()) }
+            }
             let t_opts = TranspileOptions {
                 namespace_name: mpkg.clone(),
                 emit_tests: opts.emit_tests,
@@ -2825,6 +3023,8 @@ pub fn run_workspace(
                 mod_reexports: mod_reexports_list.clone(),
                 local_defs: self_local_defs,
                 local_mods: self_local_mods,
+                pre_macro_keys: pm_keys,
+                pre_macro_vals: pm_vals,
             }
             emit_opts_list.push(t_opts)
             emit_mouts.push(mout)

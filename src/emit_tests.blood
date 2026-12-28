@@ -3665,3 +3665,38 @@ test "emit and e2e blood check wave 57 generic trait default ufcs std lazylock c
         check_emitted_pkg("wave57_defaults_ufcs_std_param_bound", src)?
     }
 }
+
+test "emit and e2e blood check wave 58 impl assoc generic lift and ufcs output" {
+    let src = """
+    pub trait Vis<V> {
+        type Extra;
+        fn visit(&mut self, e: Self::Extra);
+    }
+
+    pub struct Boxed<T> { pub v: T }
+
+    impl<V, T: Vis<V>> Vis<V> for Boxed<T> {
+        type Extra = T::Extra;
+        fn visit(&mut self, e: Self::Extra) {
+            let _ = e;
+        }
+    }
+
+    pub trait MyTrait {
+        type Result;
+    }
+
+    pub fn ufcs_res<F: MyTrait>(_f: F) -> F::Result {
+        <F::Result as MyTrait>::output()
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("pub fn Boxed.visit<V, T: Vis<V>, Extra>")
+    assert !out.code.contains("MyTrait.output")
+    assert out.code.contains("assert(false)")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave58_impl_assoc_lift_ufcs_output", src)?
+    }
+}

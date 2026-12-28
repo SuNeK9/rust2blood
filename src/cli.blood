@@ -25,6 +25,7 @@ pub struct CliArgs {
     pub iters: u64 = 50
     pub compiler: str = "rustc"
     pub jobs: u64 = 0
+    pub vendor_dir: str = ""
     pub show_help: bool = false
     pub show_version: bool = false
     pub error: str = ""
@@ -63,6 +64,7 @@ pub fn cli_help_text() -> str {
     out.push_str("  --iters N         Iterations for bench command (default: 50)\n")
     out.push_str("  --compiler PATH   Rust compiler for --verify (default: rustc)\n")
     out.push_str("  -j, --jobs N      Worker threads for workspace mode (default: 0 = auto)\n")
+    out.push_str("  --vendor DIR      Vendor directory of dependency crates for workspace mode\n")
     out.to_str() catch { std.Malformed { .. } => "" }
 }
 
@@ -136,6 +138,13 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs {
                 }
             }
             parsed.jobs = jn
+        } else if a == "--vendor" {
+            if i + 1 >= args.len() {
+                parsed.error = "missing value for --vendor"
+                return parsed
+            }
+            i += 1
+            parsed.vendor_dir = args[i].clone()
         } else if a == "--count" {
             if i + 1 >= args.len() {
                 parsed.error = "missing value for --count"
@@ -450,6 +459,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.sys.Threads } {
             emit_docs: !cfg.no_docs,
             strict: cfg.strict,
             jobs: cfg.jobs,
+            vendor_dir: cfg.vendor_dir.clone(),
         }
         let report = run_workspace(cfg.src, cfg.out_dir, ws_opts) catch {
             std.sys.IoError { .. } => {

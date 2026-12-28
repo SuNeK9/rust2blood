@@ -1498,3 +1498,48 @@ test "e2e wave 57 local mod strip transitive glob reexport aliased variant lit a
         assert rep.check_ok
     }
 }
+
+test "e2e wave 58 cargo workspace globs vendor dir mod alias struct pat and parallel macro cache parity" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave58_ws_test"
+        let in_dir = "${base}/in"
+        let vendor_dir = "${base}/vendor"
+        let out_j1 = "${base}/out_j1"
+        let out_j4 = "${base}/out_j4"
+        let v_src = "${vendor_dir}/vendor_dep-0.1.0/src"
+        let core_src = "${in_dir}/crates/core_lib/src"
+        let app_src = "${in_dir}/crates/app/src"
+        std.sys.Fs.make_dir_all(v_src) catch { _ => {} }
+        std.sys.Fs.make_dir_all(core_src) catch { _ => {} }
+        std.sys.Fs.make_dir_all(app_src) catch { _ => {} }
+        std.sys.write_text("${vendor_dir}/vendor_dep-0.1.0/Cargo.toml", "[package]\nname = \"vendor_dep\"\nversion = \"0.1.0\"\n") catch { _ => {} }
+        std.sys.write_text("${v_src}/lib.rs", "pub fn vendor_val() -> i32 { 99 }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crates/core_lib/Cargo.toml", "[package]\nname = \"core_lib\"\nversion = \"0.1.0\"\n") catch { _ => {} }
+        std.sys.write_text("${core_src}/lib.rs", "pub enum Kind { Opaque { id: i32 }, Plain }\n#[macro_export]\nmacro_rules! mk_item { ($$N:ident) => { pub struct $$N { pub x: i32 } }; }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crates/app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ncore_lib = { path = \"../core_lib\" }\nvendor_dep = \"0.1.0\"\n") catch { _ => {} }
+        std.sys.write_text("${app_src}/lib.rs", "use core_lib as ty;\nuse vendor_dep::vendor_val;\ncore_lib::mk_item!(Generated);\npub fn run(k: ty::Kind, g: Generated) -> i32 {\n    let kv = match k { ty::Kind::Opaque { id } => id, _ => 0 };\n    kv + g.x + vendor_val()\n}\n") catch { _ => {} }
+
+        let rep1 = run_workspace(in_dir, out_j1, WorkspaceOptions {
+            namespace_name: "ws_root",
+            check: true,
+            jobs: 1,
+            vendor_dir: vendor_dir.clone(),
+        }) catch { _ => { assert false; return } }
+        let rep4 = run_workspace(in_dir, out_j4, WorkspaceOptions {
+            namespace_name: "ws_root",
+            check: true,
+            jobs: 4,
+            vendor_dir,
+        }) catch { _ => { assert false; return } }
+        assert rep1.check_ok
+        assert rep4.check_ok
+        assert rep1.total_blocked == 0
+        assert rep4.total_blocked == 0
+        let a1 = std.sys.Fs.read_text("${out_j1}/app/src/lib.blood") catch { _ => "" }
+        let a4 = std.sys.Fs.read_text("${out_j4}/app/src/lib.blood") catch { _ => "" }
+        assert a1 == a4
+        assert a4.contains("pub struct Generated")
+        assert a4.contains("vendor_dep.vendor_val()")
+    }
+}

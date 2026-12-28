@@ -18,6 +18,8 @@ pub struct TranspileOptions {
     pub mod_reexports: Vec<str> = []
     pub local_defs: Vec<str> = []
     pub local_mods: Vec<str> = []
+    pub pre_macro_keys: Vec<str> = []
+    pub pre_macro_vals: Vec<str> = []
 }
 
 priv struct GenericTypeAlias {
@@ -102,6 +104,8 @@ pub struct EmitCtx {
     pub trait_default_assocs: Map<str, str>
     pub fn_param_assoc_substs: Map<str, str>
     pub fn_param_bounds: Map<str, str>
+    pub impl_extra_generics: Vec<str>
+    pub pre_expanded_macros: Map<str, str>
     pub local_mod_set: Set<str>
     pub base_local_mod_set: Set<str>
     pub dirty_local_mods: bool
@@ -380,6 +384,13 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
     for li in 0..opts.local_mods.len() {
         let _ = base_lm.insert(opts.local_mods[li].clone())
     }
+    let pre_mac_map = Map.new<str, str>()
+    let pmk_len = opts.pre_macro_keys.len()
+    let pmv_len = opts.pre_macro_vals.len()
+    let pm_n = if pmk_len < pmv_len { pmk_len } else { pmv_len }
+    for pmi in 0..pm_n {
+        pre_mac_map.insert(opts.pre_macro_keys[pmi].clone(), opts.pre_macro_vals[pmi].clone())
+    }
     EmitCtx {
         out: std.bytes.Bytes.with_capacity(65536)
         indent: 0
@@ -435,6 +446,8 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         trait_default_assocs: Map.new<str, str>()
         fn_param_assoc_substs: Map.new<str, str>()
         fn_param_bounds: Map.new<str, str>()
+        impl_extra_generics: []
+        pre_expanded_macros: pre_mac_map
         local_mod_set: lm_set
         base_local_mod_set: base_lm
         dirty_local_mods: false
@@ -507,6 +520,7 @@ pub fn EmitCtx.reset_for_file(mut ctx: EmitCtx) {
     ctx.trait_default_assocs.clear()
     ctx.fn_param_assoc_substs.clear()
     ctx.fn_param_bounds.clear()
+    ctx.impl_extra_generics.clear()
     if ctx.dirty_local_mods {
         let s = Set.new<str>()
         for lm in ctx.base_local_mod_set.items() { let _ = s.insert(lm.clone()) }
@@ -2699,6 +2713,45 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
         }
     }
     let saved_assoc = std.mem.replace(mut ctx.impl_assoc_types, next_assoc)
+    let saved_extra_g = std.mem.replace(mut ctx.impl_extra_generics, [])
+    // Lift `type Assoc = P::Other;` where `P` is a generic param of `imp.generics` onto impl methods.
+    let imp_gnames = Set.new<str>()
+    for gi in 0..imp.generics.len {
+        let gidx = (imp.generics.start + gi).to_u64()
+        if gidx < ast.id_pool.len() {
+            let gid = ast.id_pool[gidx]
+            if gid.to_u64() < ast.generic_params.len() && !ast.generic_params[gid.to_u64()].is_const {
+                let _ = imp_gnames.insert(span_str(ast.src, ast.generic_params[gid.to_u64()].name))
+            }
+        }
+    }
+    for i in 0..imp.items.len {
+        let idx = (imp.items.start + i).to_u64()
+        if idx >= ast.id_pool.len() { continue }
+        let item_id = ast.id_pool[idx]
+        if item_id.to_u64() >= ast.items.len() { continue }
+        if ast.items[item_id.to_u64()].kind is .TypeAlias(ta_id) {
+            if ta_id.to_u64() < ast.type_aliases.len() {
+                let ta = ast.type_aliases[ta_id.to_u64()]
+                if ta.ty != NO_ID && ta.ty.to_u64() < ast.tys.len() && ast.tys[ta.ty.to_u64()].kind is .Path { path, args: _ } {
+                    let raw_rhs = span_str(ast.src, path)
+                    if raw_rhs.contains("::") {
+                        let ap = raw_rhs.split("::")
+                        if ap.len() == 2 && imp_gnames.contains(ap[0]) {
+                            let lifted = safe_trait_assoc_name(ap[1])
+                            let dup = false
+                            for ei in 0..ctx.impl_extra_generics.len() {
+                                if ctx.impl_extra_generics[ei] == lifted { dup = true; break }
+                            }
+                            if !dup && !lifted.is_empty() && !imp_gnames.contains(lifted) {
+                                ctx.impl_extra_generics.push(lifted)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     for i in 0..imp.items.len {
         let idx = imp.items.start + i
         if idx.to_u64() >= ast.id_pool.len() {
@@ -2729,6 +2782,7 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
     ctx.current_self_ty = saved_self
     ctx.is_foreign_impl = saved_foreign
     ctx.impl_assoc_types = saved_assoc
+    ctx.impl_extra_generics = saved_extra_g
 }
 
 priv fn trait_suffix_snake(trait_name: str) -> str {
@@ -3131,6 +3185,13 @@ priv fn emit_merged_generics(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, owner
         if !lclean.is_empty() && !seen.contains(lclean) {
             let _ = seen.insert(lclean.clone())
             items.push((lclean, ""))
+        }
+    }
+    for ei in 0..ctx.impl_extra_generics.len() {
+        let enm = ctx.impl_extra_generics[ei]
+        if !seen.contains(enm) {
+            let _ = seen.insert(enm.clone())
+            items.push((enm.clone(), ""))
         }
     }
     if items.is_empty() {
@@ -3748,7 +3809,13 @@ priv fn emit_item(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, item_id: u32, mu
                         .None
                     }
                     if found_def is .Some(mdef) {
-                        if expand_macro_call(mdef, args_src) is .Some(expanded) {
+                        let cache_key = "${mname}|${args_src}"
+                        let expanded_opt: Option<str> = if ctx.pre_expanded_macros.get_view(cache_key) is .Some(cached_src) {
+                            .Some(cached_src.to_owned())
+                        } else {
+                            expand_macro_call(mdef, args_src)
+                        }
+                        if expanded_opt is .Some(expanded) {
                             let sub_ast = parse_rust(move expanded)
                             if sub_ast.parse_errors.len() == 0 && sub_ast.root_items.len() > 0 {
                                 let sub_sema = analyze_ast(sub_ast)
