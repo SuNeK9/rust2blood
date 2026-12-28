@@ -1,5 +1,5 @@
 Package {
     name: "rust2blood"
-    version: "0.1.2"
+    version: "0.1.3"
     entry: "rust2blood.main"
 }

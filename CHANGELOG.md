@@ -2,6 +2,23 @@
 
 All notable changes to `rust2blood` are documented in this file.
 
+## [v0.1.3] - 2026-12-28
+
+### Added & Hardened
+- **General Rust module, import, alias & scoping upgrades (Waves 24–31):**
+  - Intra-crate `use crate::` / `super::` / `self::` re-export resolution, top-level crate `as` aliases (`use dep as alias;`), `use dep::submod::{self, A, B};` & `use crate::submod::{self, ...};` module-alias registration, parent/prelude module wildcard inheritance (`use super::*;`, `use super::prelude::*;`, `use crate::prelude::*;`), and `pub mod` propagation through `use dep::*;`.
+  - Cross-file & cross-crate enum variant imports (`use Enum::*;`, `use Enum::{V1, V2};`, `use Enum::V1;` in both expressions and patterns), plus explicit enum variant inheritance in prelude/parent modules.
+  - Truly recursive `EmitCtx.emit_type` preserving `alias::Type` / `dep::submod::Type` across `Ref`, `Slice`, `Array`, `Tuple`, `Path`, and turbofish arguments; strict cross-crate alias scoping (`<dep>.<Alias>` only, preventing short-name hijacking), orphaned `<pkg>.` stripping on alias expansion, file-local alias RHS resolution in workspace Pass 1, default type parameters on `type` aliases, and static alias path expansion (`Alias::new()`).
+  - Hoisted local nested `fn` items inside function bodies, destructuring `fn` parameter preambles (`let (a, b) = _arg_0`), and method-call receiver isolation (preventing module aliases from shadowing local variables in `.method()` calls).
+  - Standard Rust `std`/`core` lowerings: `std.ffi.Ptr<T>`/`std.ffi.MutPtr<T>`, `NonZero<T>` → `T`, `Hasher` → `std.hash.Hasher`, `std::io`/`std::fmt` `Error`/`Result`/`Write`, `std::env::var`/`var_os` → `std.sys.Env.var`, `std::fs` → `std.sys.Fs`, `std::path::PathBuf::from`/`Path::new`, `std::cmp::min`/`max` → `std.num.min`/`max`, `ControlFlow::Continue`/`Break` → `.Ok`/`.Err`, `Cow::Borrowed`/`Owned`, smart-pointer (`Arc`/`Rc`/`Box`/`Cell`/`RefCell`/`Mutex`/`RwLock`/`ManuallyDrop`/`MaybeUninit`/`Pin`) & collection constructors (`FxHashMap`/`FxIndexMap`/`IndexMap`/`HashMap`/`BTreeMap`/`*Set`/`ThinVec`/`SmallVec`), and stripping Rust-only stdlib trait bounds in generics.
+- **Fixed Issues #28–#30:**
+  - `#28`: Preserve `if` guards in `matches!(expr, pat if guard)` (fixing silent miscompilation, verified with live runtime `blood test`).
+  - `#29`: Lower `impl Into<T>`, `impl AsRef<T>`, and `impl Borrow<T>` parameters to `T` and simplify `.into()` on lowered params.
+  - `#30`: Mangle non-identifier and builtin-owner qualified call sites (`<[u8]>::method(...)`, `<str>::method(...)`, `<()>::method(...)`) identically to `#24`/`#26` definitions.
+- **Unified 79-crate `rust-lang/rust/compiler/` benchmark (`2,285` `.rs` files, `43 MB`):**
+  - `79 / 79` crates (`100.0%`) with `0` `syntax_error`, `0` `duplicate_definition`, `0` `reserved_copy`, `0` `unsupported_pattern`, and `0` `unclosed_delimiter`.
+  - Reduced workspace `unbound_name` by `55.7%` (`24,963` → `11,051`, `−13,912` errors) with `16.11s` full transpile and `7.55s` unified `blood check`.
+
 ## [v0.1.2] - 2026-12-28
 
 ### Added & Hardened
