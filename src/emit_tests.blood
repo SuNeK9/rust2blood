@@ -463,7 +463,7 @@ test "e2e blood check issue 5 impl const self and tuple ctor and enum variant St
     let out = transpile_source(src.clone(), TranspileOptions {})
     assert out.parse_errors.is_empty()
     assert out.code.contains("A { f0: 2 }")
-    assert out.code.contains("pub const STR: Kind = Kind.String { fmt: .None }")
+    assert out.code.contains("pub const Kind_STR: Kind = Kind.String { fmt: .None }")
     assert !out.code.contains("Self(2)")
     assert !out.code.contains("pub const STR: A")
     provide { std.sys.Host } {
@@ -514,5 +514,91 @@ test "e2e blood check issue 7 contextual keyword union" {
     assert out.translated_count == 2
     provide { std.sys.Host } {
         check_emitted_pkg("issue7_union_ident", src)?
+    }
+}
+
+test "e2e blood check issue 8 scoped associated consts" {
+    let src = """
+    pub struct A { pub x: f32 }
+    pub struct B { pub x: f32 }
+    impl A { pub const ZERO: Self = Self { x: 0.0 }; }
+    impl B { pub const ZERO: Self = Self { x: 0.0 }; }
+    pub fn get_zero_a() -> A { A::ZERO }
+    pub fn get_zero_b() -> B { B::ZERO }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("pub const A_ZERO: A = A { x: 0.0 }")
+    assert out.code.contains("pub const B_ZERO: B = B { x: 0.0 }")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue8_assoc_consts", src)?
+    }
+}
+
+test "e2e blood check issue 9 trait self receiver and assoc type" {
+    let src = """
+    pub trait Norm {
+        type Scalar;
+        fn norm(&self) -> Self::Scalar;
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("fn norm(val: Self) -> Scalar")
+    assert !out.code.contains("val: )")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue9_trait_self", src)?
+    }
+}
+
+test "e2e blood check issue 10 float trailing dot and int trailing underscore" {
+    let src = """
+    pub fn f() -> f32 { 0. }
+    pub fn g() -> u32 { 31_ }
+    pub fn h() -> f64 { 1.0_f64 + 2_f64 }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("0.0")
+    assert !out.code.contains("31_")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue10_literals", src)?
+    }
+}
+
+test "e2e blood check issue 11 debug_assert macros" {
+    let src = """
+    pub fn check_pos(x: i32) -> i32 {
+        debug_assert!(x >= 0);
+        debug_assert_eq!(x, x);
+        debug_assert_ne!(x, x + 1);
+        x + 1
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.translated_count == 1
+    assert out.blocked_count == 0
+    assert out.code.contains("assert(x >= 0)")
+    assert out.code.contains("x + 1")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue11_debug_assert", src)?
+    }
+}
+
+test "e2e blood check issue 12 qualified trait path expr" {
+    let src = """
+    pub trait Size { const N: usize; }
+    impl Size for f32 { const N: usize = 4; }
+    pub fn sz() -> usize { <f32 as Size>::N }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.translated_count == 1
+    assert out.blocked_count == 0
+    assert out.code.contains("pub const f32_N: u64 = 4")
+    assert out.code.contains("f32_N")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue12_qualified_path", src)?
     }
 }

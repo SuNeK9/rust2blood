@@ -149,6 +149,25 @@ pub fn Parser.parse_prefix_expr(mut p: Parser) -> u32 {
     if k is .Or || k is .OrOr || (k is .KwMove && (p.peek_kind_at(1) is .Or || p.peek_kind_at(1) is .OrOr)) {
         return p.parse_closure_expr(start)
     }
+    // Qualified trait path `<Type as Trait>::Item` or `<Type>::Item`
+    if k is .Lt {
+        let _ = p.bump()
+        let _ = p.parse_type()
+        if p.eat(.KwAs) {
+            let _ = p.parse_type()
+        }
+        p.expect(.Gt, "expected `>` in qualified path expression")
+        p.expect(.ColonColon, "expected `::` after `>` in qualified path expression")
+        let _ = p.parse_path_span()
+        let full_span = p.span_from(start)
+        let turbofish = if p.peek_kind() is .ColonColon && p.peek_kind_at(1) is .Lt {
+            let _ = p.bump()
+            p.parse_type_args()
+        } else {
+            empty_range()
+        }
+        return p.ast.push_expr(Expr { kind: .Path { path: full_span, turbofish }, span: p.span_from(start) })
+    }
     // Literals
     match k {
         .IntLit => {

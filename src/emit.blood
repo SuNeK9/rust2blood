@@ -41,6 +41,7 @@ pub struct EmitCtx {
     pub blocked_reason: str
     pub diagnostics: Vec<str>
     pub temp_counter: u64
+    pub assoc_consts: Set<str>
     pub opts: TranspileOptions
 }
 
@@ -58,6 +59,7 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         blocked_reason: ""
         diagnostics: []
         temp_counter: 0
+        assoc_consts: Set.new<str>()
         opts: TranspileOptions {
             namespace_name: opts.namespace_name.clone()
             emit_tests: opts.emit_tests
@@ -524,9 +526,19 @@ pub fn emit_const_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, c_id: u32) 
     }
     let cd = ast.consts[c_id.to_u64()]
     ctx.push_doc(ast, cd.doc)
-    let cname = escape_blood_ident(span_str(ast.src, cd.name))
+    let raw_name = span_str(ast.src, cd.name)
+    let cname = if !ctx.current_self_ty.is_empty() {
+        "${ctx.current_self_ty}_${raw_name}"
+    } else {
+        escape_blood_ident(raw_name)
+    }
     ctx.write_indent()
-    emit_vis(mut ctx, cd.vis)
+    if !ctx.current_self_ty.is_empty() && cd.vis is .Private {
+        // Associated constants in trait impls are accessible via the trait even without `pub`.
+        ctx.out.push_str("pub ")
+    } else {
+        emit_vis(mut ctx, cd.vis)
+    }
     ctx.out.push_str("const ")
     ctx.out.push_str(cname)
     if cd.ty != NO_ID {
@@ -549,11 +561,58 @@ pub fn emit_trait_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, t_id: u32) 
     let tr = ast.traits[t_id.to_u64()]
     ctx.push_doc(ast, tr.doc)
     let tname = escape_blood_ident(span_str(ast.src, tr.name))
+    // Collect associated type declarations so they become trait type parameters in Blood.
+    let assoc_types: Vec<str> = []
+    for i in 0..tr.items.len {
+        let idx = tr.items.start + i
+        if idx.to_u64() >= ast.id_pool.len() {
+            continue
+        }
+        let item_id = ast.id_pool[idx.to_u64()]
+        if item_id.to_u64() >= ast.items.len() {
+            continue
+        }
+        if ast.items[item_id.to_u64()].kind is .TypeAlias(ta_id) {
+            if ta_id.to_u64() < ast.type_aliases.len() {
+                assoc_types.push(escape_blood_ident(span_str(ast.src, ast.type_aliases[ta_id.to_u64()].name)))
+            }
+        }
+    }
     ctx.write_indent()
     emit_vis(mut ctx, tr.vis)
     ctx.out.push_str("trait ")
     ctx.out.push_str(tname)
-    emit_generics(mut ctx, ast, sema, tr.generics)
+    if tr.generics.len > 0 || !assoc_types.is_empty() {
+        ctx.out.push_byte('<')
+        let wrote: u64 = 0
+        for i in 0..tr.generics.len {
+            let idx = tr.generics.start + i
+            if idx.to_u64() >= ast.id_pool.len() {
+                continue
+            }
+            let gp_id = ast.id_pool[idx.to_u64()]
+            if gp_id.to_u64() >= ast.generic_params.len() {
+                continue
+            }
+            let gp = ast.generic_params[gp_id.to_u64()]
+            if gp.is_const {
+                continue
+            }
+            if wrote > 0 {
+                ctx.out.push_str(", ")
+            }
+            ctx.out.push_str(escape_blood_ident(span_str(ast.src, gp.name)))
+            wrote += 1
+        }
+        for at in assoc_types {
+            if wrote > 0 {
+                ctx.out.push_str(", ")
+            }
+            ctx.out.push_str(at)
+            wrote += 1
+        }
+        ctx.out.push_byte('>')
+    }
     ctx.out.push_str(" {\n")
     ctx.indent += 1
     for i in 0..tr.items.len {
@@ -586,13 +645,13 @@ priv fn emit_trait_method_sig(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id
     ctx.out.push_str(mname)
     emit_generics(mut ctx, ast, sema, fn_d.generics)
     ctx.out.push_byte('(')
-    emit_param_list(mut ctx, ast, sema, fn_d.params, "")
+    emit_param_list(mut ctx, ast, sema, fn_d.params, "Self")
     ctx.out.push_byte(')')
     if fn_d.ret_ty != NO_ID {
         ctx.out.push_str(" -> ")
         ctx.emit_type(ast, sema, fn_d.ret_ty)
     }
-    ctx.out.push_byte('\n')
+    ctx.out.push_str(";\n")
 }
 
 priv fn is_param_mut(ast: Ast, p: Param) -> bool {
@@ -1022,6 +1081,35 @@ pub fn escape_str_content(s: str) -> str {
 pub fn transpile_ast(ast: Ast, opts: TranspileOptions) -> TranspileOutput {
     let sema = analyze_ast(ast)
     let ctx = EmitCtx.new(opts)
+    // Pre-collect associated constants declared inside impl blocks so paths like `A::ZERO` or `<f32 as Size>::N` resolve to `A_ZERO` / `f32_N`.
+    for item_id in ast.root_items {
+        if item_id.to_u64() >= ast.items.len() {
+            continue
+        }
+        if ast.items[item_id.to_u64()].kind is .Impl(iid) {
+            if iid.to_u64() < ast.impls.len() {
+                let imp = ast.impls[iid.to_u64()]
+                let tty = if imp.target_ty != NO_ID { map_rust_type(ast, sema, imp.target_ty) } else { "" }
+                if !tty.is_empty() {
+                    for i in 0..imp.items.len {
+                        let idx = (imp.items.start + i).to_u64()
+                        if idx >= ast.id_pool.len() {
+                            continue
+                        }
+                        let sub_id = ast.id_pool[idx]
+                        if sub_id.to_u64() < ast.items.len() {
+                            if ast.items[sub_id.to_u64()].kind is .Const(cid) {
+                                if cid.to_u64() < ast.consts.len() {
+                                    let cname = span_str(ast.src, ast.consts[cid.to_u64()].name)
+                                    ctx.assoc_consts.insert("${tty}.${cname}")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     ctx.out.push_str("namespace ")
     ctx.out.push_str(ctx.opts.namespace_name)
     ctx.out.push_str("\n\n")

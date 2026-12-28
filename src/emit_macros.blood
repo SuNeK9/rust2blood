@@ -22,9 +22,12 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
             emit_format_macro(mut ctx, ast, sema, args)
             ctx.out.push_byte(')')
         }
-        "assert" => emit_assert_macro(mut ctx, ast, sema, args)
-        "assert_eq" => emit_assert_cmp_macro(mut ctx, ast, sema, args, "!=")
-        "assert_ne" => emit_assert_cmp_macro(mut ctx, ast, sema, args, "==")
+        "assert" | "debug_assert" => emit_assert_macro(mut ctx, ast, sema, args)
+        "assert_eq" | "debug_assert_eq" => emit_assert_cmp_macro(mut ctx, ast, sema, args, "!=")
+        "assert_ne" | "debug_assert_ne" => emit_assert_cmp_macro(mut ctx, ast, sema, args, "==")
+        "unimplemented" => {
+            ctx.out.push_str("assert(false) // unimplemented")
+        }
         "matches" => {
             if args.len >= 2 && (args.start + 1).to_u64() < ast.id_pool.len() {
                 emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])

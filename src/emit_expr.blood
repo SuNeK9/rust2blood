@@ -400,6 +400,9 @@ priv fn emit_int_lit(mut ctx: EmitCtx, raw: str) {
             break
         }
     }
+    while end > 0 && raw.byte(end - 1) == '_' {
+        end -= 1
+    }
     let body: view str = raw[0..end]
     ctx.out.push_str(body)
 }
@@ -411,8 +414,16 @@ priv fn emit_float_lit(mut ctx: EmitCtx, raw: str) {
     } else if raw.ends_with("f32") && raw.len() > 3 {
         end = raw.len() - 3
     }
+    while end > 0 && raw.byte(end - 1) == '_' {
+        end -= 1
+    }
     let body: view str = raw[0..end]
     ctx.out.push_str(body)
+    if end > 0 && raw.byte(end - 1) == '.' {
+        ctx.out.push_byte('0')
+    } else if !body.contains(".") && !body.contains("e") && !body.contains("E") {
+        ctx.out.push_str(".0")
+    }
 }
 
 priv fn emit_str_lit(mut ctx: EmitCtx, raw: str, is_raw: bool) {
@@ -477,9 +488,51 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
         "Option::None" => { ctx.out.push_str(".None"); return }
         _ => {}
     }
+    if raw.starts_with("<") && raw.contains(">::") {
+        let sep_pos = raw.find(">::") catch { NotFound => 0 }
+        if sep_pos > 1 && sep_pos + 3 < raw.len() {
+            let head_view: view str = raw[1..sep_pos]
+            let head = head_view.trim()
+            let as_pos = head.find(" as ") catch { NotFound => head.len() }
+            let ty_view: view str = head[0..as_pos]
+            let ty_raw = ty_view.trim()
+            let mapped_ty = if ty_raw == "Self" && !ctx.current_self_ty.is_empty() {
+                ctx.current_self_ty.clone()
+            } else {
+                map_primitive_or_path(ty_raw)
+            }
+            let tail_view: view str = raw[(sep_pos + 3)..raw.len()]
+            let assoc = tail_view.trim()
+            let assoc_key = "${mapped_ty}.${assoc}"
+            if ctx.assoc_consts.contains(assoc_key) {
+                ctx.out.push_str(mapped_ty)
+                ctx.out.push_byte('_')
+                ctx.out.push_str(assoc)
+            } else {
+                ctx.out.push_str(mapped_ty)
+                ctx.out.push_byte('.')
+                ctx.out.push_str(escape_blood_ident(assoc.replace("::", ".")))
+            }
+            return
+        }
+    }
     if raw.contains("::") {
         let converted = raw.replace("::", ".")
         let parts = converted.split(".")
+        if parts.len() == 2 {
+            let owner = if parts[0] == "Self" && !ctx.current_self_ty.is_empty() {
+                ctx.current_self_ty.clone()
+            } else {
+                map_primitive_or_path(parts[0])
+            }
+            let assoc_key = "${owner}.${parts[1]}"
+            if ctx.assoc_consts.contains(assoc_key) {
+                ctx.out.push_str(owner)
+                ctx.out.push_byte('_')
+                ctx.out.push_str(parts[1])
+                return
+            }
+        }
         for i in 0..parts.len() {
             if i > 0 {
                 ctx.out.push_byte('.')

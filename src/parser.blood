@@ -686,6 +686,23 @@ pub fn Parser.parse_type(mut p: Parser) -> u32 {
             span: p.span_from(start)
         })
     }
+    // Qualified trait path type `<T as Trait>::Item`
+    if k is .Lt {
+        let _ = p.bump()
+        let _ = p.parse_type()
+        if p.eat(.KwAs) {
+            let _ = p.parse_type()
+        }
+        p.expect(.Gt, "expected `>` in qualified path type")
+        p.expect(.ColonColon, "expected `::` after `>` in qualified path type")
+        let tail = p.parse_path_span()
+        let args = if p.peek_kind() is .Lt {
+            p.parse_type_args()
+        } else {
+            empty_range()
+        }
+        return p.ast.push_ty(Ty { kind: .Path { path: tail, args }, span: p.span_from(start) })
+    }
     // Path type with optional generic args (or Fn(A) -> R bound syntax)
     if k is .ColonColon || Parser.is_path_segment_tok(k) {
         let path = p.parse_path_span()
