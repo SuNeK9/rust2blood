@@ -1155,6 +1155,16 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
             let tail_view: view str = raw[(sep_pos + 3)..raw.len()]
             let assoc = tail_view.trim()
             let mapped_base = strip_generic_args(mapped_ty)
+            let assoc_clean = strip_r_hash_ident(escape_reserved_method(assoc))
+            let mangled_key = if !is_simple_blood_ident(mapped_base) {
+                "${mangle_owner_ident(mapped_base)}_${assoc_clean}"
+            } else {
+                "${mapped_base}_${assoc_clean}"
+            }
+            if !is_simple_blood_ident(mapped_base) || ctx.builtin_impl_members.contains(mangled_key) {
+                ctx.out.push_str(mangled_key)
+                return
+            }
             let assoc_key = "${mapped_base}.${assoc}"
             if ctx.assoc_consts.contains(assoc_key) {
                 ctx.out.push_str(mapped_base)
@@ -1559,6 +1569,41 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
         }
         "PathBuf::from" | "path::PathBuf::from" | "std::path::PathBuf::from" | "Path::new" | "path::Path::new" | "std::path::Path::new" => {
             emit_arg_list(mut ctx, ast, sema, args, "")
+            return
+        }
+        "fs::create_dir_all" | "std::fs::create_dir_all" => {
+            ctx.current_fn_uses_fs = true
+            ctx.out.push_str("std.sys.Fs.make_dir_all(")
+            emit_arg_list(mut ctx, ast, sema, args, "")
+            ctx.out.push_byte(')')
+            return
+        }
+        "fs::read_to_string" | "std::fs::read_to_string" => {
+            ctx.current_fn_uses_fs = true
+            ctx.out.push_str("std.sys.Fs.read_text(")
+            emit_arg_list(mut ctx, ast, sema, args, "")
+            ctx.out.push_byte(')')
+            return
+        }
+        "fs::read" | "std::fs::read" => {
+            ctx.current_fn_uses_fs = true
+            ctx.out.push_str("std.sys.Fs.read(")
+            emit_arg_list(mut ctx, ast, sema, args, "")
+            ctx.out.push_byte(')')
+            return
+        }
+        "fs::write" | "std::fs::write" => {
+            ctx.current_fn_uses_fs = true
+            ctx.out.push_str("std.sys.write_text(")
+            emit_arg_list(mut ctx, ast, sema, args, "")
+            ctx.out.push_byte(')')
+            return
+        }
+        "fs::exists" | "std::fs::exists" => {
+            ctx.current_fn_uses_fs = true
+            ctx.out.push_str("std.sys.Fs.exists(")
+            emit_arg_list(mut ctx, ast, sema, args, "")
+            ctx.out.push_byte(')')
             return
         }
         "String::new" | "std::string::String::new" => {

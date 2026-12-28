@@ -2466,3 +2466,81 @@ test "emit and e2e blood check wave 26 raw ptr env var pathbuf and alias static 
     assert out.code.contains("std.sys.Env.var(\"HOME\")")
     assert out.code.contains("MyStruct.new()")
 }
+
+test "emit and e2e blood check issue 30 non ident and builtin qualified calls" {
+    let src = """
+    pub trait MixedUnit {
+        fn check(src: &str) -> usize;
+    }
+    impl MixedUnit for [u8] {
+        fn check(src: &str) -> usize { src.len() }
+    }
+    impl MixedUnit for str {
+        fn check(src: &str) -> usize { src.len() }
+    }
+    impl MixedUnit for () {
+        fn check(src: &str) -> usize { src.len() }
+    }
+    pub fn run_slice(s: &str) -> usize {
+        <[u8]>::check(s)
+    }
+    pub fn run_str(s: &str) -> usize {
+        <str>::check(s)
+    }
+    pub fn run_unit(s: &str) -> usize {
+        <()>::check(s)
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("slice_u8_check(s)")
+    assert out.code.contains("str_check(s)")
+    assert out.code.contains("unit_check(s)")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue_30_mangled_calls", src)?
+    }
+}
+
+test "emit and e2e runtime blood test wave 27 destructured params and std fs" {
+    let src = """
+    pub struct Point { pub x: i32, pub y: i32 }
+
+    pub fn sum_pair((a, b): (i32, i32)) -> i32 {
+        a + b
+    }
+
+    pub fn sum_point(Point { x, y }: Point) -> i32 {
+        x + y
+    }
+
+    pub fn fs_ops(p: &str, c: &str) {
+        let _ = std::fs::create_dir_all(p);
+        let _ = std::fs::write(p, c);
+    }
+
+    #[test]
+    fn verify_destructured_params() {
+        assert_eq!(sum_pair((3, 4)), 7);
+        assert_eq!(sum_point(Point { x: 10, y: 20 }), 30);
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions { namespace_name: "e2e", emit_tests: true })
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("let (a, b) = _arg_")
+    assert out.code.contains("let Point { x, y } = _arg_")
+    assert out.code.contains("std.sys.Fs.make_dir_all(p)")
+    assert out.code.contains("std.sys.write_text(p, c)")
+    assert out.code.contains("needs { std.sys.Fs }")
+    provide { std.sys.Host } {
+        let dir = "/tmp/r2b_e2e_wave27_destruct"
+        let src_dir = "${dir}/src"
+        std.sys.Fs.make_dir_all(src_dir)?
+        std.sys.write_text("${dir}/package.blood", "Package {\n    name: \"e2e\"\n    version: \"0.1.0\"\n}\n")?
+        std.sys.write_text("${src_dir}/lib.blood", out.code)?
+        let cmd = std.sys.command("blood")
+        cmd.args = ["test"]
+        cmd.cwd = dir
+        let res = std.sys.Process.run(cmd) catch { _ => { assert false; return } }
+        assert res.stdout.contains("passed=1")
+    }
+}
