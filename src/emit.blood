@@ -574,6 +574,28 @@ pub fn EmitCtx.emit_type(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty_id: u3
                     return
                 }
             }
+            if args.len > 0 && (raw_path == "Cow" || raw_path.ends_with("::Cow")) {
+                let last_aid = NO_ID
+                for ai in 0..args.len {
+                    let aidx = (args.start + ai).to_u64()
+                    if aidx < ast.id_pool.len() {
+                        let aid = ast.id_pool[aidx]
+                        if aid != NO_ID && aid.to_u64() < ast.tys.len() {
+                            last_aid = aid
+                        }
+                    }
+                }
+                if last_aid != NO_ID {
+                    if ast.tys[last_aid.to_u64()].kind is .Slice { elem } {
+                        ctx.out.push_str("Vec<")
+                        ctx.emit_type(ast, sema, elem)
+                        ctx.out.push_byte('>')
+                    } else {
+                        ctx.emit_type(ast, sema, last_aid)
+                    }
+                    return
+                }
+            }
             if !raw_path.contains("::") && args.len == 0 {
                 let qself = "${ctx.opts.namespace_name}.${escape_blood_ident(raw_path)}"
                 if ctx.non_generic_aliases.get_view(qself) is .Some(ng_rhs) {
@@ -3527,7 +3549,26 @@ priv fn register_use_dep_imports(mut ctx: EmitCtx, sema: SemaResult, use_path: s
         return
     }
     let rest_v: view str = t[(sep + 2)..t.len()]
-    parse_use_tree_into(mut ctx, sema, "", rest_v.trim(), root)
+    let rest = rest_v.trim()
+    // Follow module re-exports: `pub use dep_b::submod;` -> `use dep_a::submod::Item;`.
+    for _ in 0..3 {
+        let s2 = rest.find("::") catch { NotFound => rest.len() }
+        if s2 < rest.len() {
+            let seg1_v: view str = rest[0..s2]
+            let seg1 = seg1_v.trim()
+            let mr_key = "${root}.${seg1}"
+            if ctx.mod_reexport_map.get_view(mr_key) is .Some(target_crate) {
+                if target_crate != root {
+                    root = target_crate.to_owned()
+                    let next_v: view str = rest[(s2 + 2)..rest.len()]
+                    rest = next_v.trim()
+                    continue
+                }
+            }
+        }
+        break
+    }
+    parse_use_tree_into(mut ctx, sema, "", rest, root)
 }
 
 pub fn qualify_dep_ident(ctx: EmitCtx, raw: str) -> str {

@@ -131,7 +131,7 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
                 ctx.out.push_str(default_expr_for_blood_type(dty))
                 record_pat_local(mut ctx, ast, sema, pat, ty, init)
             }
-            if else_br != NO_ID {
+            if else_br != NO_ID && !is_unwrapped_cow_pat(ast, pat) {
                 ctx.out.push_str(" else {\n")
                 ctx.indent += 1
                 emit_block_contents(mut ctx, ast, sema, else_br)
@@ -610,13 +610,35 @@ pub fn emit_expr(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32) {
             emit_macro_call(mut ctx, ast, sema, span_str(ast.src, name), body_start, body_end, args)
         }
         .StructLit { path, fields, rest } => emit_struct_lit(mut ctx, ast, sema, path, fields, rest)
-        .Block { stmts: _, tail: _, is_unsafe: _ } => {
-            ctx.out.push_str("{\n")
-            ctx.indent += 1
-            emit_block_contents(mut ctx, ast, sema, expr_id)
-            ctx.indent -= 1
-            ctx.write_indent()
-            ctx.out.push_byte('}')
+        .Block { stmts, tail, is_unsafe: _ } => {
+            if block_has_direct_break(ast, expr_id) {
+                ctx.out.push_str("loop {\n")
+                ctx.indent += 1
+                for si in 0..stmts.len {
+                    let sidx = (stmts.start + si).to_u64()
+                    if sidx < ast.id_pool.len() {
+                        emit_stmt(mut ctx, ast, sema, ast.id_pool[sidx])
+                    }
+                }
+                ctx.write_indent()
+                if tail != NO_ID {
+                    ctx.out.push_str("break ")
+                    emit_expr(mut ctx, ast, sema, tail)
+                    ctx.out.push_byte('\n')
+                } else {
+                    ctx.out.push_str("break\n")
+                }
+                ctx.indent -= 1
+                ctx.write_indent()
+                ctx.out.push_byte('}')
+            } else {
+                ctx.out.push_str("{\n")
+                ctx.indent += 1
+                emit_block_contents(mut ctx, ast, sema, expr_id)
+                ctx.indent -= 1
+                ctx.write_indent()
+                ctx.out.push_byte('}')
+            }
         }
         .If { cond, then_br, else_br } => emit_if(mut ctx, ast, sema, cond, then_br, else_br)
         .IfLet { pat, scrutinee, then_br, else_br } => emit_if_let(mut ctx, ast, sema, pat, scrutinee, then_br, else_br)
@@ -1327,7 +1349,7 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
             ctx.out.push_str(renamed)
         } else if ctx.wildcard_enum_variants.get_view(raw) is .Some(qname) {
             ctx.out.push_str(qname)
-        } else if ctx.dep_imports.get_view(raw) is .Some(qname) {
+        } else if !ctx.locals.contains_str(raw) && ctx.dep_imports.get_view(raw) is .Some(qname) {
             ctx.out.push_str(qname)
         } else {
             ctx.out.push_str(escape_blood_ident(raw))
@@ -1796,25 +1818,23 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
             }
         }
     }
-    // Lower closure-field calls `(obj.field)(args)` / `(tup.0)(args)` -> `{ let _cb = obj.field; _cb(args) }`.
-    let field_callee = NO_ID
+    // Lower indirect calls `(obj.field)(args)`, `f(a)(b)`, `(arr[0])(x)` -> `{ let _cb_N = callee; _cb_N(args) }`.
+    let indirect_callee = NO_ID
     if callee != NO_ID && callee.to_u64() < ast.exprs.len() {
         let ck = ast.exprs[callee.to_u64()].kind
-        if ck is .Field { .. } {
-            field_callee = callee
+        if ck is .Field { .. } || ck is .Call { .. } || ck is .MethodCall { .. } || ck is .Index { .. } {
+            indirect_callee = callee
         } else if ck is .Paren { inner } {
-            if inner != NO_ID && inner.to_u64() < ast.exprs.len() && ast.exprs[inner.to_u64()].kind is .Field { .. } {
-                field_callee = inner
-            }
+            indirect_callee = inner
         }
     }
-    if field_callee != NO_ID {
+    if indirect_callee != NO_ID {
         let cb_name = "_cb_${ctx.temp_counter}"
         ctx.temp_counter += 1
         ctx.out.push_str("{ let ")
         ctx.out.push_str(cb_name)
         ctx.out.push_str(" = ")
-        emit_expr(mut ctx, ast, sema, field_callee)
+        emit_expr(mut ctx, ast, sema, indirect_callee)
         ctx.out.push_str("; ")
         ctx.out.push_str(cb_name)
         ctx.out.push_byte('(')
@@ -2214,10 +2234,22 @@ priv fn emit_struct_lit(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, path: Span
         let converted = praw.replace("::", ".")
         let parts = converted.split(".")
         if parts.len() >= 1 && (parts[0].replace("-", "_") == ctx.opts.namespace_name || parts[0] == "crate" || ctx.dep_crates.contains(parts[0].replace("-", "_"))) {
-            ctx.out.push_str(collapse_dep_crate_path(ctx, converted))
+            let flat_s = collapse_dep_crate_path(ctx, converted)
+            let alias_head = resolve_alias_base(ctx, flat_s)
+            if !alias_head.is_empty() {
+                ctx.out.push_str(alias_head)
+            } else {
+                ctx.out.push_str(flat_s)
+            }
         } else if parts.len() >= 2 && ctx.dep_mod_aliases.get_view(parts[0]) is .Some(dcrate) {
             let rest_path = "${dcrate}.${converted[(parts[0].len() + 1)..converted.len()]}"
-            ctx.out.push_str(collapse_dep_crate_path(ctx, rest_path))
+            let flat_s = collapse_dep_crate_path(ctx, rest_path)
+            let alias_head = resolve_alias_base(ctx, flat_s)
+            if !alias_head.is_empty() {
+                ctx.out.push_str(alias_head)
+            } else {
+                ctx.out.push_str(flat_s)
+            }
         } else {
             for i in 0..parts.len() {
                 if i > 0 {
@@ -2421,13 +2453,79 @@ priv fn emit_loop(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, body: u32) {
     ctx.out.push_byte('}')
 }
 
+priv fn is_unwrapped_cow_pat(ast: Ast, pat_id: u32) -> bool {
+    if pat_id == NO_ID || pat_id.to_u64() >= ast.pats.len() {
+        return false
+    }
+    if ast.pats[pat_id.to_u64()].kind is .TupleStruct { path, elems } {
+        let praw = strip_generic_args(span_str(ast.src, path))
+        if praw == "Cow::Borrowed" || praw == "Cow::Owned" || praw == "std::borrow::Cow::Borrowed" || praw == "std::borrow::Cow::Owned" || praw == "alloc::borrow::Cow::Borrowed" || praw == "alloc::borrow::Cow::Owned" {
+            return elems.len == 1
+        }
+    }
+    false
+}
+
+priv fn expr_has_direct_break(ast: Ast, expr_id: u32) -> bool {
+    if expr_id == NO_ID || expr_id.to_u64() >= ast.exprs.len() {
+        return false
+    }
+    match ast.exprs[expr_id.to_u64()].kind {
+        .Break { label: _, val: _ } => true
+        .Loop { .. } | .While { .. } | .WhileLet { .. } | .For { .. } | .Closure { .. } => false
+        .Block { stmts, tail, is_unsafe: _ } => {
+            for si in 0..stmts.len {
+                let sidx = (stmts.start + si).to_u64()
+                if sidx < ast.id_pool.len() {
+                    let sid = ast.id_pool[sidx]
+                    if sid.to_u64() < ast.stmts.len() {
+                        match ast.stmts[sid.to_u64()].kind {
+                            .Expr { expr, has_semi: _ } => {
+                                if expr_has_direct_break(ast, expr) { return true }
+                            }
+                            .Let { pat: _, ty: _, init, else_br } => {
+                                if expr_has_direct_break(ast, init) || expr_has_direct_break(ast, else_br) { return true }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            expr_has_direct_break(ast, tail)
+        }
+        .If { cond: _, then_br, else_br } => {
+            expr_has_direct_break(ast, then_br) || expr_has_direct_break(ast, else_br)
+        }
+        .IfLet { pat: _, scrutinee: _, then_br, else_br } => {
+            expr_has_direct_break(ast, then_br) || expr_has_direct_break(ast, else_br)
+        }
+        .Match { scrutinee: _, arms } => {
+            for ai in 0..arms.len {
+                let aidx = (arms.start + ai).to_u64()
+                if aidx < ast.id_pool.len() {
+                    let aid = ast.id_pool[aidx]
+                    if aid.to_u64() < ast.arms.len() {
+                        if expr_has_direct_break(ast, ast.arms[aid.to_u64()].body) { return true }
+                    }
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn block_has_direct_break(ast: Ast, block_id: u32) -> bool {
+    expr_has_direct_break(ast, block_id)
+}
+
 priv fn pat_has_variant_or_tuple_struct(ast: Ast, pat_id: u32) -> bool {
     if pat_id == NO_ID || pat_id.to_u64() >= ast.pats.len() {
         return false
     }
     match ast.pats[pat_id.to_u64()].kind {
         .TupleStruct { path: _, elems: _ } => true
-        .Tuple { elems } => {
+        .Tuple { elems } | .Or { alts: elems } | .Slice { elems } => {
             for i in 0..elems.len {
                 let idx = (elems.start + i).to_u64()
                 if idx < ast.id_pool.len() && pat_has_variant_or_tuple_struct(ast, ast.id_pool[idx]) {

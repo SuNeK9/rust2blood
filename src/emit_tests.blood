@@ -2952,3 +2952,53 @@ test "emit and e2e blood check wave 37 self bound empty enum for pat closure fie
         check_emitted_pkg("wave37_self_empty_for_cb_cow", src)?
     }
 }
+
+test "emit and e2e blood check wave 38 let else cow for tuple variant labeled block and chained call" {
+    let src = """
+    use std::borrow::Cow;
+
+    pub fn cow_let_else(val: Cow<'_, str>) -> Cow<'_, str> {
+        let Cow::Borrowed(s) = val else { return "" };
+        s
+    }
+
+    pub fn cow_slice(xs: Cow<'_, [i32]>) -> usize {
+        xs.len()
+    }
+
+    pub enum Clause { Outlives(i32, i32) }
+    pub fn walk_clauses(pairs: Vec<(Clause, u32)>) -> i32 {
+        let mut s = 0;
+        for (Clause::Outlives(a, _), _tag) in pairs {
+            s += a;
+        }
+        s
+    }
+
+    pub fn labeled_blk(cond: bool) -> Option<i32> {
+        'blk: {
+            if cond {
+                break 'blk None;
+            }
+            Some(1)
+        }
+    }
+
+    pub fn make_cb(_x: i32) -> fn(i32) -> i32 {
+        |y| y + 1
+    }
+    pub fn chained() -> i32 {
+        make_cb(1)(2)
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert !out.code.contains("else {\n        return")
+    assert out.code.contains("xs: Vec<i32>")
+    assert out.code.contains("else { continue }")
+    assert out.code.contains("loop {")
+    assert out.code.contains("let _cb_")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave38_zero_non_unbound_blockers", src)?
+    }
+}
