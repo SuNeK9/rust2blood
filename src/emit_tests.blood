@@ -3059,3 +3059,35 @@ test "emit and e2e blood check wave 39b extern fn with attr parens" {
         check_emitted_pkg("wave39b_extern_attr_parens", src)?
     }
 }
+
+test "emit and e2e blood check wave 40 f16 f128 size_of align_of and for variant" {
+    let src = """
+    use std::mem::size_of;
+
+    pub fn floats(a: f16, b: f128) -> (f32, f64) {
+        (a, b)
+    }
+
+    pub fn sizes() -> (u64, u64) {
+        (size_of::<u64>(), std::mem::align_of::<u64>())
+    }
+
+    pub enum Clause { Outlives(i32, i32) }
+    pub fn walk(items: Vec<(Clause, u32)>) -> i32 {
+        let mut s = 0;
+        for (Clause::Outlives(a, _), _tag) in items {
+            s += a;
+        }
+        s
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("(a: f32, b: f64)")
+    assert out.code.contains("std.mem.size_of<u64>()")
+    assert out.code.contains("std.mem.align_of<u64>()")
+    assert out.code.contains("else { continue }")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave40_floats_sizeof_for_variant", src)?
+    }
+}

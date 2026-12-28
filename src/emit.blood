@@ -16,6 +16,7 @@ pub struct TranspileOptions {
     pub macro_defs: Vec<MacroRuleDef> = []
     pub known_trait_assocs: Vec<str> = []
     pub mod_reexports: Vec<str> = []
+    pub local_defs: Vec<str> = []
 }
 
 priv struct GenericTypeAlias {
@@ -95,6 +96,7 @@ pub struct EmitCtx {
     pub macro_expand_depth: u32
     pub trait_assocs_map: Map<str, Vec<str>>
     pub mod_reexport_map: Map<str, str>
+    pub local_def_set: Set<str>
     pub opts: TranspileOptions
 }
 
@@ -162,8 +164,21 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
     }
     let pre_imp_map = Map.new<str, str>()
     let pre_imp_vec: Vec<str> = []
+    let init_dep_mod_aliases = Map.new<str, str>()
     for i in 0..opts.prelude_imports.len() {
         let entry = opts.prelude_imports[i]
+        if entry.starts_with("__MOD_ALIAS__:") {
+            let plen: u64 = 14
+            let body_v: view str = entry[plen..entry.len()]
+            let body_s = body_v.to_owned()
+            let eq = body_s.find("=") catch { NotFound => body_s.len() }
+            if eq > 0 && eq + 1 < body_s.len() {
+                let ak_v: view str = body_s[0..eq]
+                let av_v: view str = body_s[(eq + 1)..body_s.len()]
+                init_dep_mod_aliases.insert(ak_v.to_owned(), av_v.to_owned())
+            }
+            continue
+        }
         let eq = entry.find("=") catch { NotFound => entry.len() }
         if eq > 0 && eq + 1 < entry.len() {
             let k_v: view str = entry[0..eq]
@@ -310,6 +325,10 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
             mod_rx_map.insert(k_v.to_owned(), v_v.to_owned())
         }
     }
+    let local_def_set = Set.new<str>()
+    for li in 0..opts.local_defs.len() {
+        let _ = local_def_set.insert(opts.local_defs[li].clone())
+    }
     EmitCtx {
         out: std.bytes.Bytes.with_capacity(4096)
         indent: 0
@@ -334,7 +353,7 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         wildcard_enum_variants: Map.new<str, str>()
         dep_crates: dep_set
         dep_imports: Map.new<str, str>()
-        dep_mod_aliases: Map.new<str, str>()
+        dep_mod_aliases: init_dep_mod_aliases
         local_mod_aliases: Set.new<str>()
         reexport_map: rx_map
         dep_export_lists: exp_lists
@@ -360,6 +379,7 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         macro_expand_depth: 0
         trait_assocs_map: ta_map
         mod_reexport_map: mod_rx_map
+        local_def_set
         opts: TranspileOptions {
             namespace_name: opts.namespace_name.clone()
             emit_tests: opts.emit_tests
@@ -3628,8 +3648,12 @@ priv fn register_use_dep_imports(mut ctx: EmitCtx, sema: SemaResult, use_path: s
                     }
                     break
                 }
-                parse_use_tree_into(mut ctx, sema, "", tail, target_root)
-                return
+                let leaf_check = strip_self_prefix(tail)
+                let is_local_hit = !leaf_check.is_empty() && !leaf_check.contains("{") && !leaf_check.contains("*") && ctx.local_def_set.contains(leaf_check)
+                if !is_local_hit {
+                    parse_use_tree_into(mut ctx, sema, "", tail, target_root)
+                    return
+                }
             }
         }
         parse_use_tree_into(mut ctx, sema, "", rest_c, ctx.opts.namespace_name)

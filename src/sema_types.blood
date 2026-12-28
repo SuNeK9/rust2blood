@@ -223,6 +223,8 @@ pub fn map_rust_prim(name: str) -> Option<str> {
         "u128" => .Some("u64")
         "f32" => .Some("f32")
         "f64" => .Some("f64")
+        "f16" => .Some("f32")
+        "f128" => .Some("f64")
         "bool" => .Some("bool")
         "char" => .Some("u32")
         "str" => .Some("str")

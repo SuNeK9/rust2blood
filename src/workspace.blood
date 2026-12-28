@@ -1238,6 +1238,7 @@ priv fn run_single_crate_into(
     macro_defs: Vec<MacroRuleDef>,
     known_trait_assocs: Vec<str>,
     mod_reexports: Vec<str>,
+    local_defs: Vec<str>,
     opts: WorkspaceOptions,
     mut reports: Vec<WorkspaceFileReport>,
     file_prefix: str,
@@ -1286,6 +1287,7 @@ priv fn run_single_crate_into(
             macro_defs: ws_clone_macro_defs(macro_defs),
             known_trait_assocs: known_trait_assocs.clone(),
             mod_reexports: mod_reexports.clone(),
+            local_defs: local_defs.clone(),
         }
         let result = transpile_source(move src, t_opts)
         let deduped = dedup_workspace_code(result.code, unit, mut seen_fns, mut seen_types, mut seen_consts)
@@ -1419,7 +1421,10 @@ pub fn run_workspace(
                             let root = lv.trim().replace("-", "_")
                             let alias = rv.trim()
                             if root != mpkg && member_set.contains(root) && !alias.is_empty() && alias != "_" {
-                                file_mod_aliases.insert(alias, root)
+                                file_mod_aliases.insert(alias.clone(), root.clone())
+                                if is_prelude {
+                                    pre_imp_list.push("__MOD_ALIAS__:${alias}=${root}")
+                                }
                             }
                         }
                     } else {
@@ -2060,7 +2065,11 @@ pub fn run_workspace(
                 }
             }
             let mout = std.path.join(out_dir, mpkg)
-            let (mf, mt, mb) = run_single_crate_into(mabs, mout, mpkg.clone(), sibling_deps, rx_list, exp_list, ta_list, ev_list, pre_imps, pre_vars, pm_list, m_defs, ta_assoc_list, mod_reexports_list.clone(), opts, mut reports, mpkg)?
+            let self_local_defs: Vec<str> = []
+            if crate_def_lists.get_view(mpkg) is .Some(sdl) {
+                for di in 0..sdl.len() { self_local_defs.push(sdl[di].clone()) }
+            }
+            let (mf, mt, mb) = run_single_crate_into(mabs, mout, mpkg.clone(), sibling_deps, rx_list, exp_list, ta_list, ev_list, pre_imps, pre_vars, pm_list, m_defs, ta_assoc_list, mod_reexports_list.clone(), self_local_defs, opts, mut reports, mpkg)?
             total_files += mf
             total_translated += mt
             total_blocked += mb
@@ -2096,8 +2105,9 @@ pub fn run_workspace(
     let empty_md: Vec<MacroRuleDef> = []
     let empty_tassocs: Vec<str> = []
     let empty_mrx: Vec<str> = []
+    let empty_ld: Vec<str> = []
     let reports: Vec<WorkspaceFileReport> = []
-    let (total_files, total_translated, total_blocked) = run_single_crate_into(input_path, out_dir, opts.namespace_name.clone(), empty_deps, empty_rx, empty_exp, empty_ta, empty_ev, empty_pi, empty_pv, empty_pm, empty_md, empty_tassocs, empty_mrx, opts, mut reports, "")?
+    let (total_files, total_translated, total_blocked) = run_single_crate_into(input_path, out_dir, opts.namespace_name.clone(), empty_deps, empty_rx, empty_exp, empty_ta, empty_ev, empty_pi, empty_pv, empty_pm, empty_md, empty_tassocs, empty_mrx, empty_ld, opts, mut reports, "")?
 
     let check_ok: bool = true
     let check_output: str = ""

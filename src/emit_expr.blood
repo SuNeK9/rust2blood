@@ -1187,9 +1187,12 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
         }
         "isize::MAX" => { ctx.out.push_str("std.i64.MAX"); return }
         "isize::MIN" => { ctx.out.push_str("std.i64.MIN"); return }
-        "f64::INFINITY" => { ctx.out.push_str("(1.0 / 0.0)"); return }
-        "f64::NEG_INFINITY" => { ctx.out.push_str("(-1.0 / 0.0)"); return }
-        "f64::NAN" => { ctx.out.push_str("(0.0 / 0.0)"); return }
+        "f64::INFINITY" | "f128::INFINITY" => { ctx.out.push_str("(1.0 / 0.0)"); return }
+        "f64::NEG_INFINITY" | "f128::NEG_INFINITY" => { ctx.out.push_str("(-1.0 / 0.0)"); return }
+        "f64::NAN" | "f128::NAN" => { ctx.out.push_str("(0.0 / 0.0)"); return }
+        "f16::INFINITY" => { ctx.out.push_str("(1.0f32 / 0.0f32)"); return }
+        "f16::NEG_INFINITY" => { ctx.out.push_str("(-1.0f32 / 0.0f32)"); return }
+        "f16::NAN" => { ctx.out.push_str("(0.0f32 / 0.0f32)"); return }
         "char::UNICODE_VERSION" => { ctx.out.push_str("(16, 0, 0)"); return }
         "PhantomData" => { ctx.out.push_str("()"); return }
         "None" => { ctx.out.push_str(".None"); return }
@@ -1678,6 +1681,25 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
             ctx.out.push_byte(')')
             return
         }
+        "mem::size_of" | "std::mem::size_of" | "core::mem::size_of" | "size_of"
+        | "mem::align_of" | "std::mem::align_of" | "core::mem::align_of" | "align_of" => {
+            let is_size = raw_callee.ends_with("size_of")
+            let is_bare = raw_callee == "size_of" || raw_callee == "align_of"
+            if !is_bare || !sema.fn_sigs.contains_str(raw_callee) {
+                ctx.out.push_str(if is_size { "std.mem.size_of" } else { "std.mem.align_of" })
+                if callee != NO_ID && callee.to_u64() < ast.exprs.len() {
+                    if ast.exprs[callee.to_u64()].kind is .Path { path: _, turbofish } {
+                        if turbofish.len > 0 && turbofish.start.to_u64() < ast.id_pool.len() {
+                            ctx.out.push_byte('<')
+                            ctx.emit_type(ast, sema, ast.id_pool[turbofish.start.to_u64()])
+                            ctx.out.push_byte('>')
+                        }
+                    }
+                }
+                ctx.out.push_str("()")
+                return
+            }
+        }
         "iter::once" | "std::iter::once" | "core::iter::once" => {
             ctx.out.push_byte('[')
             emit_arg_list(mut ctx, ast, sema, args, "")
@@ -1842,6 +1864,17 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
         let off: u64 = if raw_callee.starts_with("i128::") { 6 } else { 7 }
         let m_v: view str = raw_callee[off..raw_callee.len()]
         ctx.out.push_str("std.i64.")
+        ctx.out.push_str(escape_blood_ident(m_v.to_owned()))
+        ctx.out.push_byte('(')
+        emit_arg_list(mut ctx, ast, sema, args, "")
+        ctx.out.push_byte(')')
+        return
+    }
+    if raw_callee.starts_with("f16::") || raw_callee.starts_with("f128::") {
+        let is_16 = raw_callee.starts_with("f16::")
+        let off: u64 = if is_16 { 5 } else { 6 }
+        let m_v: view str = raw_callee[off..raw_callee.len()]
+        ctx.out.push_str(if is_16 { "std.f32." } else { "std.f64." })
         ctx.out.push_str(escape_blood_ident(m_v.to_owned()))
         ctx.out.push_byte('(')
         emit_arg_list(mut ctx, ast, sema, args, "")
@@ -2585,6 +2618,7 @@ priv fn pat_has_variant_or_tuple_struct(ast: Ast, pat_id: u32) -> bool {
     }
     match ast.pats[pat_id.to_u64()].kind {
         .TupleStruct { path: _, elems: _ } => true
+        .Path { path } => span_str(ast.src, path).contains("::")
         .Tuple { elems } | .Or { alts: elems } | .Slice { elems } => {
             for i in 0..elems.len {
                 let idx = (elems.start + i).to_u64()
