@@ -421,7 +421,18 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
                         ctx.out.push_str(strip_generic_args(re_flat.to_owned()))
                     } else if fparts.len() == 2 && (ctx.dep_mod_aliases.contains_str(parts[0]) || ctx.local_mod_set.contains(parts[0])) && !sema.structs.contains_str(flat_p) {
                         let resolved_v = false
-                        if ctx.wildcard_enum_variants.contains_str(fparts[1]) {
+                        let is_dcrate_exported = false
+                        if ctx.dep_mod_aliases.get_view(parts[0]) is .Some(dcrate_chk) {
+                            if ctx.dep_export_lists.get_view(dcrate_chk) is .Some(exps) {
+                                for ei in 0..exps.len() {
+                                    if exps[ei] == fparts[1] {
+                                        is_dcrate_exported = true
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        if !is_dcrate_exported && ctx.wildcard_enum_variants.contains_str(fparts[1]) {
                             ctx.out.push_byte('.')
                             ctx.out.push_str(fparts[1])
                             resolved_v = true
@@ -430,7 +441,7 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
                             if ctx.reexport_map.get_view(dkey) is .Some(re_v) {
                                 ctx.out.push_str(strip_generic_args(re_v.to_owned()))
                                 resolved_v = true
-                            } else {
+                            } else if !is_dcrate_exported {
                                 let dpfx = "${dcrate}."
                                 for (ek, evs) in ctx.enum_variants_map.entries() {
                                     if ek.starts_with(dpfx) {
@@ -3213,6 +3224,13 @@ priv fn pat_has_variant_or_tuple_struct(ast: Ast, pat_id: u32) -> bool {
 
 priv fn emit_for(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat: u32, iter: u32, body: u32) {
     let desugar = pat_has_variant_or_tuple_struct(ast, pat)
+    let pbuf = std.bytes.Bytes.with_capacity(32)
+    let saved_out = std.mem.replace(mut ctx.out, pbuf)
+    emit_pat(mut ctx, ast, sema, pat)
+    let rendered_pat = std.mem.replace(mut ctx.out, saved_out).to_str() catch { std.Malformed => "" }
+    if !desugar && (rendered_pat.starts_with(".") || rendered_pat.contains("(.") || rendered_pat.contains(" .")) {
+        desugar = true
+    }
     let tmp_name = if desugar {
         let tn = "_for_item_${ctx.temp_counter}"
         ctx.temp_counter += 1
@@ -3224,7 +3242,7 @@ priv fn emit_for(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat: u32, iter: u
     if desugar {
         ctx.out.push_str(tmp_name)
     } else {
-        emit_pat(mut ctx, ast, sema, pat)
+        ctx.out.push_str(rendered_pat)
     }
     ctx.out.push_str(" in ")
     if iter.to_u64() < ast.exprs.len() {
