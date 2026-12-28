@@ -2271,3 +2271,32 @@ test "e2e blood check wave 22 merged generics assoc types self slice and into li
         check_emitted_pkg("wave22_check_fixes", src)?
     }
 }
+
+test "emit and e2e blood check wave 23 assoc generic guard and local const" {
+    let src = """
+    pub trait Visitor {
+        type Result;
+        fn visit(&self) -> Result<(), str>;
+    }
+    pub struct Node { pub id: u32 }
+    impl Visitor for Node {
+        type Result = ControlFlow<u32>;
+        fn visit(&self) -> Result<(), str> {
+            Ok(())
+        }
+    }
+
+    pub fn local_const_check() -> u32 {
+        const FLAG: bool = false;
+        if !FLAG { 1 } else { 0 }
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("-> Result<(), str>")
+    assert !out.code.contains("><(), str>")
+    assert out.code.contains("let FLAG: bool = false")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave23_assoc_local_const", src)?
+    }
+}

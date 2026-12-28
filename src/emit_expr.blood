@@ -137,7 +137,36 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
             emit_expr(mut ctx, ast, sema, expr)
             ctx.out.push_byte('\n')
         }
-        .Item { item: _ } => {
+        .Item { item } => {
+            if item != NO_ID && item.to_u64() < ast.items.len() {
+                if ast.items[item.to_u64()].kind is .Const(cid) {
+                    if cid.to_u64() < ast.consts.len() {
+                        let cd = ast.consts[cid.to_u64()]
+                        let raw_name = span_str(ast.src, cd.name)
+                        let lname = if raw_name == "_" {
+                            "_"
+                        } else {
+                            escape_blood_ident(raw_name)
+                        }
+                        ctx.write_indent()
+                        ctx.out.push_str("let ")
+                        ctx.out.push_str(lname)
+                        if cd.ty != NO_ID {
+                            ctx.out.push_str(": ")
+                            ctx.emit_type(ast, sema, cd.ty)
+                        }
+                        ctx.out.push_str(" = ")
+                        if cd.value != NO_ID {
+                            emit_expr(mut ctx, ast, sema, cd.value)
+                        } else {
+                            let dty = if cd.ty != NO_ID { map_rust_type(ast, sema, cd.ty) } else { "" }
+                            ctx.out.push_str(default_expr_for_blood_type(dty))
+                        }
+                        ctx.out.push_byte('\n')
+                        return
+                    }
+                }
+            }
             ctx.push_line("// local item omitted")
         }
     }

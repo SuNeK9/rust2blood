@@ -369,7 +369,12 @@ priv fn subst_impl_assoc_types(ctx: EmitCtx, raw: str) -> str {
             }
             let tok_v: view str = raw[i..j]
             let tok = tok_v.to_owned()
-            if !prev_dot {
+            let k = j
+            while k < n && (raw.byte(k) == ' ' || raw.byte(k) == '\t') {
+                k += 1
+            }
+            let next_lt = k < n && raw.byte(k) == '<'
+            if !prev_dot && !next_lt {
                 if ctx.impl_assoc_types.get_view(tok) is .Some(target) {
                     out.push_str(target)
                     i = j
@@ -476,7 +481,7 @@ pub fn emit_generics(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, range: IdRang
                 let first_bound = strip_lifetime_bounds(btrim)
                 if !first_bound.is_empty() {
                     ctx.out.push_str(": ")
-                    ctx.out.push_str(first_bound)
+                    ctx.out.push_str(qualify_dep_ident(ctx, first_bound))
                 }
             }
         }
@@ -1757,7 +1762,7 @@ priv fn emit_merged_generics(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, owner
         ctx.out.push_str(ename)
         if !bound.is_empty() {
             ctx.out.push_str(": ")
-            ctx.out.push_str(bound)
+            ctx.out.push_str(qualify_dep_ident(ctx, bound))
         }
     }
     ctx.out.push_byte('>')
