@@ -190,20 +190,8 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
             }
         }
         .Lit { expr } => emit_expr(mut ctx, ast, sema, expr)
-        .Range { lo, hi, inclusive } => {
-            if lo != NO_ID {
-                emit_expr(mut ctx, ast, sema, lo)
-            }
-            if inclusive {
-                ctx.out.push_str("..=")
-            } else {
-                ctx.out.push_str("..")
-            }
-            if hi != NO_ID {
-                emit_expr(mut ctx, ast, sema, hi)
-            } else {
-                ctx.out.push_str("std.u64.MAX")
-            }
+        .Range { lo: _, hi: _, inclusive: _ } => {
+            ctx.out.push_byte('_')
         }
         .Tuple { elems } => {
             ctx.out.push_byte('(')
@@ -269,7 +257,12 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
         }
         .Struct { path, fields, has_rest } => {
             let praw = span_str(ast.src, path)
-            ctx.out.push_str(strip_generic_args(lower_pat_path(praw, ctx.current_self_ty)))
+            let pclean = strip_generic_args(praw)
+            if pclean.contains("::") {
+                ctx.out.push_str(pclean.replace("::", "."))
+            } else {
+                ctx.out.push_str(strip_generic_args(lower_pat_path(praw, ctx.current_self_ty)))
+            }
             ctx.out.push_str(" { ")
             for i in 0..fields.len {
                 if i > 0 {
@@ -769,6 +762,51 @@ priv fn emit_str_lit(mut ctx: EmitCtx, raw: str, is_raw: bool) {
     }
 }
 
+priv fn clean_turbofish_str(s: str) -> str {
+    let lt = s.find("<") catch { NotFound => s.len() }
+    if lt >= s.len() {
+        return s.clone()
+    }
+    let gt = s.len()
+    let found_gt = false
+    let i = s.len()
+    while i > lt {
+        i -= 1
+        if s.byte(i) == '>' {
+            gt = i
+            found_gt = true
+            break
+        }
+    }
+    if !found_gt || gt <= lt {
+        return s.clone()
+    }
+    let head: view str = s[0..lt]
+    let args: view str = s[(lt + 1)..gt]
+    let tail: view str = s[(gt + 1)..s.len()]
+    let atrim = args.trim()
+    // Omit turbofish containing `_` wildcard type argument
+    if atrim == "_" || atrim.contains(", _") || atrim.contains("_,") || atrim.contains(" _ ") {
+        return "${head}${tail}"
+    }
+    // Strip `&` / `&mut` inside turbofish args
+    let cleaned = atrim.replace("&mut ", "").replace("&", "")
+    // Lower `[T; NON_LIT]` inside turbofish args to `Vec<T>`
+    if cleaned.starts_with("[") && cleaned.ends_with("]") && cleaned.contains(";") {
+        let inner: view str = cleaned[1..(cleaned.len() - 1)]
+        let semi = inner.find(";") catch { NotFound => inner.len() }
+        if semi < inner.len() {
+            let elem: view str = inner[0..semi]
+            let len_s: view str = inner[(semi + 1)..inner.len()]
+            let lt_s = len_s.trim()
+            if !is_all_digits(lt_s) {
+                return "${head}<Vec<${elem.trim()}>>${tail}"
+            }
+        }
+    }
+    "${head}<${cleaned}>${tail}"
+}
+
 priv fn emit_path(mut ctx: EmitCtx, raw: str) {
     if raw == "self" {
         ctx.out.push_str("val")
@@ -864,8 +902,13 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
     }
     if raw.contains("::") {
         let no_lt = strip_lifetimes_in_bound(raw)
-        let converted = no_lt.replace("::<", "<").replace("::", ".")
+        let converted = clean_turbofish_str(no_lt.replace("::<", "<").replace("::", "."))
         let parts = converted.split(".")
+        if parts.len() == 2 && parts[0] == "_" {
+            ctx.out.push_str("Default.")
+            ctx.out.push_str(escape_blood_ident(parts[1]))
+            return
+        }
         if parts.len() == 2 {
             let owner = if parts[0] == "Self" && !ctx.current_self_ty.is_empty() {
                 ctx.current_self_ty.clone()

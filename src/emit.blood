@@ -379,7 +379,7 @@ priv fn strip_lifetime_bounds(bounds: str) -> str {
         let mapped = match ntrim {
             "PartialEq" => "Eq"
             "Display" => "Show"
-            _ => ntrim.replace("::", ".")
+            _ => ntrim.replace("::", ".").replace("<String>", "<str>").replace(", String>", ", str>").replace("<String,", "<str,")
         }
         if seen.contains(mapped) {
             continue
@@ -1208,6 +1208,14 @@ priv fn extract_fn_bound_sig(bounds: str) -> str {
     let parts = bounds.split("+")
     for p in parts {
         let t = p.trim()
+        // Strip leading `for<'tcx> ` HRTB binder before checking Fn*/FnMut/FnOnce
+        if t.starts_with("for<") || t.starts_with("for <") {
+            let gt = t.find(">") catch { NotFound => t.len() }
+            if gt < t.len() {
+                let after: view str = t[(gt + 1)..t.len()]
+                t = after.trim()
+            }
+        }
         let lp = t.find("(") catch { NotFound => t.len() }
         if lp >= t.len() {
             continue
@@ -1481,7 +1489,8 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
                     && ft_t != "i8" && ft_t != "i16" && ft_t != "i32" && ft_t != "i64"
                     && ft_t != "u8" && ft_t != "u16" && ft_t != "u32" && ft_t != "u64"
                     && ft_t != "f32" && ft_t != "f64"
-                    && !ft_t.starts_with("(") && !ft_t.starts_with("[") {
+                    && !ft_t.starts_with("(") && !ft_t.starts_with("[")
+                    && !ft_t.contains("<") && !ft_t.contains(">") {
                     valid_fails.push(ft_t)
                 }
             }

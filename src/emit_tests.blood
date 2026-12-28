@@ -1485,3 +1485,90 @@ test "e2e blood check wave 10 multi_fn struct_pat_gen default_underscore iter_ne
         check_emitted_pkg("wave10_check_fixes", src)?
     }
 }
+
+test "emit wave 11 impl iter lifetimes macro fallback hrtb fn turbofish fails string bound nested range" {
+    let src = """
+    pub fn iter_lt_prefix(m: &Map<i32, u32>) -> impl '_ + DoubleEndedIterator<Item = (&i32, &u32)> {
+        []
+    }
+
+    pub fn into_iter_lt(bounds: impl IntoIterator<Item = &'b hir::GenericBound<'b>>) {
+        let _ = bounds;
+    }
+
+    pub fn iter_binder() -> impl Iterator<Item = ty::Binder<I, ty::ClauseKind<I>>> {
+        []
+    }
+
+    pub const ATTRS: (i32, (), i32) = (1, unknown_macro!(Word), 2);
+
+    pub fn hrtb_fn<T, F: for<'tcx> FnOnce(TyCtxt<'tcx>) -> T>(f: F) -> T {
+        f(x)
+    }
+
+    pub fn turbofish_clean() {
+        let _a = Rc::<[u64; CHUNK_WORDS]>::new();
+        let _b = IndexVec::<u32, _>::new();
+        let _c = SmallVec::<[&str; 2]>::new();
+        let _d = _::default();
+    }
+
+    pub fn generic_fail() -> Result<str, Option<str>> {
+        Ok("")
+    }
+
+    pub fn into_string<S: Into<String>>(s: S) -> S { s }
+
+    pub fn nested_range(p: (Option<i32>, i32)) -> i32 {
+        match p {
+            (Some(1..), 2) => 1,
+            _ => 0,
+        }
+    }
+
+    pub fn struct_pat_colon(x: ty::RawHandleField) {
+        let ty::RawHandleField { a } = x;
+        let _ = a;
+    }
+    """
+    let out = transpile_source(src, TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("-> Vec<(i32, u32)>")
+    assert out.code.contains("bounds: Vec<GenericBound>")
+    assert out.code.contains("-> Vec<Binder<I, ClauseKind<I>>>")
+    assert !out.code.contains("ClauseKind<I>>>>")
+    assert out.code.contains("(1, (), 2)")
+    assert out.code.contains("pub fn hrtb_fn<T>(f: (TyCtxt) -> T) -> T")
+    assert out.code.contains("Rc<Vec<u64>>.new()")
+    assert out.code.contains("IndexVec.new()")
+    assert out.code.contains("SmallVec<[str; 2]>.new()")
+    assert out.code.contains("Default.default()")
+    assert !out.code.contains("fails { Option<str> }")
+    assert out.code.contains("Into<str>")
+    assert out.code.contains("(.Some(_), 2)")
+    assert out.code.contains("let ty.RawHandleField { a } = x")
+}
+
+test "e2e blood check wave 11 iter_lt hrtb_fn macro_fallback into_str" {
+    let src = """
+    pub const ATTRS: (i32, (), i32) = (1, unknown_macro!(Word), 2);
+
+    pub fn hrtb_fn<T, F: for<'tcx> FnOnce(i32) -> T>(x: i32, f: F) -> T {
+        f(x)
+    }
+
+    pub fn nested_range(p: (Option<i32>, i32)) -> i32 {
+        match p {
+            (Some(1..), 2) => 1,
+            _ => 0,
+        }
+    }
+
+    pub fn iter_lt() -> impl '_ + DoubleEndedIterator<Item = (&i32, &u32)> {
+        []
+    }
+    """
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave11_check_fixes", src)?
+    }
+}

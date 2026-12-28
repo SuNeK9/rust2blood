@@ -76,7 +76,10 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
                 ctx.mark_unsupported("malformed write! macro")
             }
         }
-        _ => ctx.mark_unsupported("unsupported macro: ${name}!")
+        _ => {
+            ctx.mark_unsupported("unsupported macro: ${name}!")
+            ctx.out.push_str("()")
+        }
     }
 }
 

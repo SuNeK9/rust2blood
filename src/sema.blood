@@ -350,6 +350,56 @@ priv fn map_simple_rust_item_ty(raw: str) -> str {
                 buf.push_byte(')')
                 return buf.to_str() catch { std.Malformed => "()" }
             }
+            if t.contains("<") {
+                let lt = t.find("<") catch { NotFound => t.len() }
+                let head: view str = t[0..lt]
+                let rest: view str = t[(lt + 1)..t.len()]
+                let gt_end = rest.len()
+                while gt_end > 0 && (rest.byte(gt_end - 1) == ' ' || rest.byte(gt_end - 1) == '\t' || rest.byte(gt_end - 1) == '\n') {
+                    gt_end -= 1
+                }
+                if gt_end > 0 && rest.byte(gt_end - 1) == '>' {
+                    gt_end -= 1
+                }
+                let inner: view str = rest[0..gt_end]
+                let buf = std.bytes.Bytes.with_capacity(t.len())
+                let hname = last_path_segment(head.trim())
+                buf.push_str(escape_blood_ident(hname))
+                buf.push_byte('<')
+                let seg_start: u64 = 0
+                let angle: u64 = 0
+                let paren: u64 = 0
+                let count: u64 = 0
+                for i in 0..inner.len() {
+                    let b = inner.byte(i)
+                    if b == '<' { angle += 1 }
+                    else if b == '>' && angle > 0 { angle -= 1 }
+                    else if b == '(' { paren += 1 }
+                    else if b == ')' && paren > 0 { paren -= 1 }
+                    else if b == ',' && angle == 0 && paren == 0 {
+                        let part: view str = inner[seg_start..i]
+                        let pt = part.trim()
+                        if !pt.is_empty() && !pt.starts_with("'") {
+                            if count > 0 { buf.push_str(", ") }
+                            buf.push_str(map_simple_rust_item_ty(pt))
+                            count += 1
+                        }
+                        seg_start = i + 1
+                    }
+                }
+                let tail: view str = inner[seg_start..inner.len()]
+                let tt = tail.trim()
+                if !tt.is_empty() && !tt.starts_with("'") {
+                    if count > 0 { buf.push_str(", ") }
+                    buf.push_str(map_simple_rust_item_ty(tt))
+                    count += 1
+                }
+                if count == 0 {
+                    return escape_blood_ident(hname)
+                }
+                buf.push_byte('>')
+                return buf.to_str() catch { std.Malformed => escape_blood_ident(hname) }
+            }
             if t.contains("::") {
                 let seg = last_path_segment(t)
                 return escape_blood_ident(seg)
@@ -403,6 +453,16 @@ priv fn extract_assoc_item_type(raw: str) -> str {
 
 priv fn trait_obj_name(raw: str) -> str {
     let trimmed = raw.trim()
+    // Strip leading lifetime bounds such as `'_ + ` or `'tcx + `
+    while trimmed.starts_with("'") {
+        let plus = trimmed.find("+") catch { NotFound => trimmed.len() }
+        if plus < trimmed.len() {
+            let after: view str = trimmed[(plus + 1)..trimmed.len()]
+            trimmed = after.trim()
+        } else {
+            return "()"
+        }
+    }
     let cut = trimmed.len()
     for i in 0..trimmed.len() {
         let b = trimmed.byte(i)
