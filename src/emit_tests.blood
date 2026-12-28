@@ -3290,3 +3290,33 @@ test "emit and e2e blood check wave 46b iter item real parse and const generic a
         check_emitted_pkg("wave46b_iter_item_const_generics", src)?
     }
 }
+
+test "emit and e2e blood check wave 49 fnptr qual all default alias and prelude result guard" {
+    let src = """
+    pub struct Ctx { pub id: i32 }
+    pub struct MyInner { pub x: i32 }
+
+    pub fn take_fp(f: fn(Ctx, dep::MySpan) -> Result<i32, str>) -> fn(Ctx, dep::MySpan) -> Result<i32, str> {
+        f
+    }
+
+    pub fn take_default(w: dep_b::DefaultWrap) -> i32 {
+        w.v.x
+    }
+
+    pub fn keep_result(x: i32) -> Result<i32, str> {
+        Ok(x)
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {
+        dep_crates: ["dep", "dep_b"],
+        dep_exports: ["dep.Result", "dep.MySpan"],
+        dep_type_aliases: ["dep_b.DefaultWrap|T=MyInner|dep.Wrap<T>"],
+        prelude_imports: ["Result=dep.Result"],
+    })
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("fn(Ctx, dep.MySpan) -> Result<i32, str>")
+    assert out.code.contains("w: dep.Wrap<MyInner>")
+    assert out.code.contains("-> Result<i32, str>")
+    assert !out.code.contains("dep.Result<")
+}

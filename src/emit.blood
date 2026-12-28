@@ -778,6 +778,27 @@ priv fn EmitCtx.emit_type_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty
             ctx.out.push_byte(')')
             return
         }
+        .FnPtr { params, ret, is_fn_ptr } => {
+            if is_fn_ptr {
+                ctx.out.push_str("fn(")
+            } else {
+                ctx.out.push_byte('(')
+            }
+            for pi in 0..params.len {
+                if pi > 0 { ctx.out.push_str(", ") }
+                let pidx = (params.start + pi).to_u64()
+                if pidx < ast.id_pool.len() {
+                    ctx.emit_type(ast, sema, ast.id_pool[pidx])
+                }
+            }
+            ctx.out.push_str(") -> ")
+            if ret != NO_ID {
+                ctx.emit_type(ast, sema, ret)
+            } else {
+                ctx.out.push_str("()")
+            }
+            return
+        }
         .TraitObj { is_dyn: _, bound } => {
             let bstr = span_str(ast.src, bound)
             if is_any_trait_bound(bstr) {
@@ -843,7 +864,28 @@ priv fn EmitCtx.emit_type_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty
                                 ctx.emit_type(ast, sema, elem)
                                 ctx.out.push_byte('>')
                             }
-                            .TraitObj { is_dyn: _, bound } => {
+                            .FnPtr { params, ret, is_fn_ptr } => {
+            if is_fn_ptr {
+                ctx.out.push_str("fn(")
+            } else {
+                ctx.out.push_byte('(')
+            }
+            for pi in 0..params.len {
+                if pi > 0 { ctx.out.push_str(", ") }
+                let pidx = (params.start + pi).to_u64()
+                if pidx < ast.id_pool.len() {
+                    ctx.emit_type(ast, sema, ast.id_pool[pidx])
+                }
+            }
+            ctx.out.push_str(") -> ")
+            if ret != NO_ID {
+                ctx.emit_type(ast, sema, ret)
+            } else {
+                ctx.out.push_str("()")
+            }
+            return
+        }
+        .TraitObj { is_dyn: _, bound } => {
                                 if is_any_trait_bound(span_str(ast.src, bound)) {
                                     ctx.out.push_str("std.ffi.Ptr<u8>")
                                 } else {
@@ -951,7 +993,12 @@ priv fn EmitCtx.emit_type_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty
                         "HashSet" | "FxHashSet" | "FxIndexSet" | "IndexSet" | "BTreeSet" => "Set"
                         _ => base_name
                     }
-                    let qbase = if ctx.dep_imports.get_view(mapped_base) is .Some(qimp) { qimp.to_owned() } else { mapped_base }
+                    let is_prelude_arity = (mapped_base == "Result" && args.len == 2)
+                        || (mapped_base == "Option" && args.len == 1)
+                        || (mapped_base == "Vec" && args.len == 1)
+                        || (mapped_base == "Map" && args.len == 2)
+                        || (mapped_base == "Set" && args.len == 1)
+                    let qbase = if !is_prelude_arity && ctx.dep_imports.get_view(mapped_base) is .Some(qimp) { qimp.to_owned() } else { mapped_base }
                     let abuf = std.bytes.Bytes.with_capacity(64)
                     let saved = std.mem.replace(mut ctx.out, abuf)
                     let emitted_a: u64 = 0
@@ -4806,7 +4853,7 @@ priv fn normalize_qualified_std_collections(raw: str) -> str {
 }
 
 priv fn expand_qualified_non_generic_aliases(ctx: EmitCtx, raw: str) -> str {
-    if (ctx.non_generic_aliases.is_empty() && ctx.reexport_map.is_empty()) || !raw.contains(".") {
+    if (ctx.non_generic_aliases.is_empty() && ctx.generic_aliases.is_empty() && ctx.reexport_map.is_empty()) || !raw.contains(".") {
         return raw.clone()
     }
     let cur = raw.clone()
@@ -4839,6 +4886,26 @@ priv fn expand_qualified_non_generic_aliases(ctx: EmitCtx, raw: str) -> str {
                                 i = k
                                 changed = true
                                 continue
+                            }
+                        } else if ctx.generic_aliases.get_view(key) is .Some(ga) {
+                            let all_default = !ga.params.is_empty() && ga.defaults.len() == ga.params.len()
+                            for di in 0..ga.defaults.len() {
+                                if ga.defaults[di].is_empty() {
+                                    all_default = false
+                                    break
+                                }
+                            }
+                            if all_default {
+                                let exp = ga.rhs.clone()
+                                for di in 0..ga.params.len() {
+                                    exp = subst_ident_word(exp, ga.params[di], ga.defaults[di])
+                                }
+                                if !exp.is_empty() && exp.trim() != key && strip_generic_args(exp).trim() != key {
+                                    out.push_str(exp)
+                                    i = k
+                                    changed = true
+                                    continue
+                                }
                             }
                         } else if ctx.reexport_map.get_view(key) is .Some(re_v) {
                             let re_s = re_v.to_owned()

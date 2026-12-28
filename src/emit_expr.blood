@@ -398,6 +398,8 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
                         } else {
                             ctx.out.push_str("${strip_generic_args(qimp_s)}.${fparts[1]}")
                         }
+                    } else if fparts.len() == 2 && ctx.dep_crates.contains(fparts[0]) && ctx.reexport_map.get_view(flat_p) is .Some(re_flat) {
+                        ctx.out.push_str(strip_generic_args(re_flat.to_owned()))
                     } else {
                         ctx.out.push_str(flat_p)
                     }

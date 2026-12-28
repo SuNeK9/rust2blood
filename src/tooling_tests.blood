@@ -1255,3 +1255,44 @@ test "e2e wave 48 threads denied inline fallback" {
         assert rep.total_files == 2
     }
 }
+
+test "e2e wave 49 cross crate enum glob pat trait glob reexport and parallel parity" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave49_ws_test"
+        let in_dir = "${base}/in"
+        let out_j1 = "${base}/out_j1"
+        let out_j4 = "${base}/out_j4"
+        let a_src = "${in_dir}/crate_a/src"
+        let b_src = "${in_dir}/crate_b/src"
+        let c_src = "${in_dir}/crate_c/src"
+        std.sys.Fs.make_dir_all(a_src) catch { _ => {} }
+        std.sys.Fs.make_dir_all(b_src) catch { _ => {} }
+        std.sys.Fs.make_dir_all(c_src) catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[workspace]\nmembers = [\"crate_a\", \"crate_b\", \"crate_c\"]\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_a/Cargo.toml", "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\n") catch { _ => {} }
+        std.sys.write_text("${a_src}/lib.rs", "pub enum MyKind { Opaque { def_id: i32 }, Other }\npub struct VisRes {}\nimpl VisRes { pub fn out() -> i32 { 42 } }\npub struct CustomRes<T> { pub v: T }\npub type DefaultBox<T = i32> = CustomRes<T>;\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_b/Cargo.toml", "[package]\nname = \"crate_b\"\nversion = \"0.1.0\"\n[dependencies]\ncrate_a = { path = \"../crate_a\" }\n") catch { _ => {} }
+        std.sys.write_text("${b_src}/lib.rs", "pub use crate_a::MyKind::*;\npub use crate_a::*;\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_c/Cargo.toml", "[package]\nname = \"crate_c\"\nversion = \"0.1.0\"\n[dependencies]\ncrate_a = { path = \"../crate_a\" }\ncrate_b = { path = \"../crate_b\" }\n") catch { _ => {} }
+        std.sys.write_text("${c_src}/lib.rs", "use crate_b::*;\npub fn read_kind(k: crate_a::MyKind) -> i32 { match k { crate_b::Opaque { def_id } => def_id, _ => 0 } }\npub fn use_vr() -> i32 { crate_b::VisRes::out() }\npub fn use_def(x: crate_b::DefaultBox) -> i32 { x.v }\npub fn use_res(x: i32) -> Result<i32, str> { Ok(x) }\n") catch { _ => {} }
+
+        let rep1 = run_workspace(in_dir, out_j1, WorkspaceOptions {
+            namespace_name: "ws_root",
+            check: true,
+            jobs: 1,
+        }) catch { _ => { assert false; return } }
+        let rep4 = run_workspace(in_dir, out_j4, WorkspaceOptions {
+            namespace_name: "ws_root",
+            check: true,
+            jobs: 4,
+        }) catch { _ => { assert false; return } }
+        assert rep1.check_ok
+        assert rep4.check_ok
+        let c1 = std.sys.Fs.read_text("${out_j1}/crate_c/src/lib.blood") catch { _ => "" }
+        let c4 = std.sys.Fs.read_text("${out_j4}/crate_c/src/lib.blood") catch { _ => "" }
+        assert c1 == c4
+        assert c4.contains("crate_a.VisRes.out()")
+        assert c4.contains("x: crate_a.CustomRes<i32>")
+        assert c4.contains("-> Result<i32, str>")
+    }
+}

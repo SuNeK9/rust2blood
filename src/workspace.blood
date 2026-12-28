@@ -40,6 +40,18 @@ pub struct WorkspaceReport {
     pub check_output: str
 }
 
+priv fn ws_write_text_fast(path: str, move text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.text.into_bytes(move text)
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    std.sys.Fs.write_all(fd, bytes.view_of()) catch {
+        err => {
+            std.sys.Fs.close_quiet(move fd)
+            fail err
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+}
+
 priv fn ws_bytes_str(move b: std.bytes.Bytes) -> str {
     b.to_str() catch { std.Malformed { .. } => "" }
 }
@@ -673,6 +685,13 @@ priv fn ws_collect_index_item(
                             let rest_v: view str = up[(sep + 2)..up.len()]
                             let rest = rest_v.trim()
                             if rest == "*" || rest.ends_with("::*") {
+                                if rest.ends_with("::*") {
+                                    let pv: view str = rest[0..(rest.len() - 3)]
+                                    let ename = escape_blood_ident(strip_self_prefix(pv.trim()))
+                                    if !ename.is_empty() && ename.byte(0) >= 'A' && ename.byte(0) <= 'Z' {
+                                        reexports.insert("__ENUM_GLOB__:${root}.${ename}", ename.clone())
+                                    }
+                                }
                                 if !ws_contains(globs, root) {
                                     globs.push(root)
                                 }
@@ -1330,7 +1349,7 @@ priv fn ws_effective_jobs(jobs: u64, member_count: u64) -> u64 {
     if member_count <= 1 || jobs == 1 {
         return 1
     }
-    let want = if jobs == 0 { 8 } else { jobs }
+    let want = if jobs == 0 { 12 } else { jobs }
     if want > member_count { member_count } else { want }
 }
 
@@ -2029,6 +2048,59 @@ pub fn run_workspace(
             reexport_keys_by_crate.insert(mpkg.clone(), rx_keys)
         }
 
+        // Resolve cross-crate `pub use dep::Enum::*;` globs now that all crates' enums are indexed.
+        let global_enum_ev = Map.new<str, Vec<str>>()
+        for i in 0..members.len() {
+            let mpkg = member_pkgs[i]
+            if crate_enum_variants.get_view(mpkg) is .Some(ev_list) {
+                for ei in 0..ev_list.len() {
+                    let entry = ev_list[ei]
+                    let eq = entry.find("=") catch { NotFound => entry.len() }
+                    if eq > 0 && eq + 1 < entry.len() {
+                        let kv: view str = entry[0..eq]
+                        let vv: view str = entry[(eq + 1)..entry.len()]
+                        let parts = vv.to_owned().split(",")
+                        let vs: Vec<str> = []
+                        for pi in 0..parts.len() {
+                            let p = parts[pi].trim()
+                            if !p.is_empty() { vs.push(p) }
+                        }
+                        global_enum_ev.insert(kv.to_owned(), vs)
+                    }
+                }
+            }
+        }
+        for i in 0..members.len() {
+            let mpkg = member_pkgs[i].clone()
+            if reexport_keys_by_crate.get_view(mpkg) is .Some(rks) {
+                let extra_keys: Vec<str> = []
+                for ri in 0..rks.len() {
+                    let rk = rks[ri]
+                    if rk.starts_with("__ENUM_GLOB__:") {
+                        let plen: u64 = 14
+                        let ekey_v: view str = rk[plen..rk.len()]
+                        let ekey = ekey_v.to_owned()
+                        if !ekey.starts_with("${mpkg}.") {
+                            if global_enum_ev.get_view(ekey) is .Some(evs) {
+                                for vi in 0..evs.len() {
+                                    let vn = evs[vi]
+                                    let vk = "${mpkg}.${vn}"
+                                    crate_reexports.insert(vk.clone(), "${ekey}.${vn}")
+                                    extra_keys.push(vk)
+                                }
+                            }
+                        }
+                    }
+                }
+                if !extra_keys.is_empty() {
+                    let merged: Vec<str> = []
+                    for ri in 0..rks.len() { merged.push(rks[ri].clone()) }
+                    for ei in 0..extra_keys.len() { merged.push(extra_keys[ei].clone()) }
+                    reexport_keys_by_crate.insert(mpkg, merged)
+                }
+            }
+        }
+
         // Pass 1a: safe 2-pass cross-crate non-generic alias RHS expansion.
         let global_ng_aliases = Map.new<str, str>()
         for i in 0..members.len() {
@@ -2300,7 +2372,8 @@ pub fn run_workspace(
                             for gli in 0..glist.len() {
                                 let gsym = glist[gli]
                                 let self_has = if crate_defs.get_view(mpkg) is .Some(sdefs) { sdefs.contains(gsym) } else { false }
-                                if !self_has {
+                                let is_prelude_name = gsym == "Result" || gsym == "Option" || gsym == "Vec" || gsym == "Map" || gsym == "Set"
+                                if !self_has && !is_prelude_name {
                                     pre_imps.push("${gsym}=${gcrate}.${gsym}")
                                 }
                             }
@@ -2352,7 +2425,8 @@ pub fn run_workspace(
                             let gsym = glist[gli]
                             if ws_is_upper_ident(gsym) {
                                 let self_has = if crate_defs.get_view(mpkg) is .Some(sdefs) { sdefs.contains(gsym) } else { false }
-                                if !self_has {
+                                let is_prelude_name = gsym == "Result" || gsym == "Option" || gsym == "Vec" || gsym == "Map" || gsym == "Set"
+                                if !self_has && !is_prelude_name {
                                     if ws_resolve_reexport(mpkg, gsym.clone(), crate_defs, crate_reexports, crate_globs, 0) is .Some(target) {
                                         let k = "${mpkg}.${gsym}"
                                         if target != k {
@@ -2623,7 +2697,7 @@ pub fn run_workspace(
                 let out_src = std.path.join(mout, "src")
                 std.sys.Fs.make_dir_all(out_src)?
                 Vec.drain_with(move er.emitted_files, { move ef =>
-                    std.sys.write_text(ef.blood_abs, ef.code)?
+                    ws_write_text_fast(ef.blood_abs, move ef.code)?
                 })
                 total_files += er.file_count
                 total_translated += er.translated
@@ -2652,11 +2726,11 @@ pub fn run_workspace(
                         }
                     }
                 }
-                std.sys.write_text(std.path.join(mout, "package.blood"), ws_emit_package_blood(mpkg, dep_crates_for_pkg))?
+                ws_write_text_fast(std.path.join(mout, "package.blood"), ws_emit_package_blood(mpkg, dep_crates_for_pkg))?
             }
             eu_i += 1
         })
-        std.sys.write_text(std.path.join(out_dir, "workspace.blood"), ws_emit_workspace_blood(member_pkgs))?
+        ws_write_text_fast(std.path.join(out_dir, "workspace.blood"), ws_emit_workspace_blood(member_pkgs))?
         let check_ok = true
         let check_output = ""
         if opts.check {
