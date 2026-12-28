@@ -1281,6 +1281,14 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
         "_::default" | "<_>::default" => { ctx.out.push_str("Default.default"); return }
         _ => {}
     }
+    if raw.starts_with("Ordering::") || raw.starts_with("atomic::Ordering::")
+        || raw.starts_with("std::sync::atomic::Ordering::") || raw.starts_with("core::sync::atomic::Ordering::")
+    {
+        let variant = strip_self_prefix(raw)
+        ctx.out.push_str("std.sync.Ordering.")
+        ctx.out.push_str(variant)
+        return
+    }
     if raw.starts_with("<") && raw.contains(">::") {
         let sep_pos = raw.find(">::") catch { NotFound => 0 }
         if sep_pos > 1 && sep_pos + 3 < raw.len() {
@@ -1319,10 +1327,6 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
             }
             let tail_view: view str = raw[(sep_pos + 3)..raw.len()]
             let assoc = tail_view.trim()
-            if ty_raw.contains("::") && assoc == "output" {
-                ctx.out.push_str("assert(false)")
-                return
-            }
             let mapped_base = strip_generic_args(mapped_ty)
             let assoc_clean = strip_r_hash_ident(escape_reserved_method(assoc))
             let mangled_key = if !is_simple_blood_ident(mapped_base) {
@@ -1920,6 +1924,40 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
             ctx.out.push_str("std.num.max(")
             emit_arg_list(mut ctx, ast, sema, args, "")
             ctx.out.push_byte(')')
+            return
+        }
+        "mem::drop" | "std::mem::drop" | "core::mem::drop"
+        | "mem::forget" | "std::mem::forget" | "core::mem::forget" => {
+            if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                ctx.out.push_str("{ let _ = ")
+                emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
+                ctx.out.push_str(" }")
+                return
+            }
+            ctx.out.push_str("()")
+            return
+        }
+        "ptr::null" | "std::ptr::null" | "core::ptr::null" => {
+            ctx.out.push_str("std.ffi.Ptr.null()")
+            return
+        }
+        "ptr::null_mut" | "std::ptr::null_mut" | "core::ptr::null_mut" => {
+            ctx.out.push_str("std.ffi.MutPtr.null()")
+            return
+        }
+        "ptr::eq" | "std::ptr::eq" | "core::ptr::eq"
+        | "ptr::addr_eq" | "std::ptr::addr_eq" | "core::ptr::addr_eq" => {
+            if args.len == 2 && (args.start + 1).to_u64() < ast.id_pool.len() {
+                ctx.out.push_byte('(')
+                emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
+                ctx.out.push_str(" == ")
+                emit_expr(mut ctx, ast, sema, ast.id_pool[(args.start + 1).to_u64()])
+                ctx.out.push_byte(')')
+                return
+            }
+        }
+        "ptr::drop_in_place" | "std::ptr::drop_in_place" | "core::ptr::drop_in_place" => {
+            ctx.out.push_str("()")
             return
         }
         "mem::swap" | "std::mem::swap" | "core::mem::swap" => {

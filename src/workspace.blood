@@ -1452,8 +1452,28 @@ priv struct ParsedFileData {
     rel: str
     unit: str
     pub_mods: Vec<str>
+    local_mods: Vec<str>
     ast: Ast
     sema: SemaResult
+}
+
+priv struct Pass1bCall {
+    member_idx: u64
+    call_idx: u64
+    mpkg: str
+    mname: str
+    args_src: str
+    mdef: MacroRuleDef
+}
+
+priv struct Pass1bResult {
+    member_idx: u64
+    call_idx: u64
+    cache_key: str
+    expanded: str
+    new_defs: Vec<str>
+    new_evs: Vec<str>
+    new_macros: Vec<MacroRuleDef>
 }
 
 priv struct FlatParseJob {
@@ -1518,6 +1538,29 @@ priv fn ws_parse_file_bucket(move jobs: Vec<FlatParseJob>) -> Vec<FlatParseResul
         let pmods = ws_extract_pub_mod_decls(job.src)
         let ast = parse_rust(move job.src)
         let sema = analyze_ast(ast)
+        let lmods: Vec<str> = []
+        let lseen = Set.new<str>()
+        let sl: u64 = 0
+        for ri in 0..job.rel.len() {
+            if job.rel.byte(ri) == '/' { sl = ri + 1 }
+        }
+        let rel_base_v: view str = job.rel[sl..job.rel.len()]
+        let rel_base = rel_base_v.to_owned()
+        if rel_base.ends_with(".rs") && rel_base.len() > 3 {
+            let sv: view str = rel_base[0..(rel_base.len() - 3)]
+            let stem = sv.to_owned()
+            if !stem.is_empty() && stem != "lib" && stem != "main" && stem != "mod" && !lseen.contains(stem) {
+                let _ = lseen.insert(stem.clone())
+                lmods.push(stem)
+            }
+        }
+        for mi in 0..ast.mods.len() {
+            let mnm = escape_blood_ident(span_str(ast.src, ast.mods[mi].name))
+            if !mnm.is_empty() && !lseen.contains(mnm) {
+                let _ = lseen.insert(mnm.clone())
+                lmods.push(mnm)
+            }
+        }
         out.push(FlatParseResult {
             member_idx: job.member_idx,
             file_idx: job.file_idx,
@@ -1525,10 +1568,63 @@ priv fn ws_parse_file_bucket(move jobs: Vec<FlatParseJob>) -> Vec<FlatParseResul
                 rel: move job.rel,
                 unit: move job.unit,
                 pub_mods: pmods,
+                local_mods: lmods,
                 ast,
                 sema,
             },
         })
+    })
+    out
+}
+
+priv fn ws_pass1b_bucket(move jobs: Vec<Pass1bCall>) -> Vec<Pass1bResult> {
+    let out: Vec<Pass1bResult> = []
+    Vec.drain_with(move jobs, { move job =>
+        if expand_macro_call(job.mdef, job.args_src) is .Some(expanded) {
+            let ckey = "${job.mname}|${job.args_src}"
+            let new_defs: Vec<str> = []
+            let new_evs: Vec<str> = []
+            let new_macros: Vec<MacroRuleDef> = []
+            let exp_copy = expanded.clone()
+            let sub_ast = parse_rust(move exp_copy)
+            if sub_ast.parse_errors.len() == 0 && sub_ast.root_items.len() > 0 {
+                let tmp_defs = Set.new<str>()
+                let tmp_ev = Map.new<str, Vec<str>>()
+                let tmp_rx = Map.new<str, str>()
+                let tmp_gl: Vec<str> = []
+                let empty_ms = Set.new<str>()
+                for si in 0..sub_ast.root_items.len() {
+                    let sid = sub_ast.root_items[si]
+                    ws_collect_index_item(sub_ast, sid, empty_ms, job.mpkg, mut tmp_defs, mut new_defs, mut tmp_ev, mut tmp_rx, mut tmp_gl)
+                    if sid.to_u64() < sub_ast.items.len() {
+                        let sp_sub = sub_ast.items[sid.to_u64()].span
+                        let sraw = span_str(sub_ast.src, sp_sub)
+                        if sraw.contains("macro_rules!") || sraw.contains("macro ") {
+                            if parse_macro_rules_def(sub_ast.src, sp_sub, job.mpkg, false) is .Some(nmd) {
+                                new_macros.push(nmd)
+                            }
+                        }
+                    }
+                }
+                for (ek, ev) in tmp_ev.entries() {
+                    let vbuf = std.bytes.Bytes.with_capacity(32)
+                    for vi in 0..ev.len() {
+                        if vi > 0 { vbuf.push_byte(',') }
+                        vbuf.push_str(ev[vi])
+                    }
+                    new_evs.push("${ek}=${ws_bytes_str(move vbuf)}")
+                }
+            }
+            out.push(Pass1bResult {
+                member_idx: job.member_idx,
+                call_idx: job.call_idx,
+                cache_key: ckey,
+                expanded,
+                new_defs,
+                new_evs,
+                new_macros,
+            })
+        }
     })
     out
 }
@@ -2247,29 +2343,12 @@ pub fn run_workspace(
             let lm_list: Vec<str> = []
             let lm_seen = Set.new<str>()
             for fi in 0..parsed_by_idx[i].files.len() {
-                let rel = parsed_by_idx[i].files[fi].rel
-                let sl: u64 = 0
-                for ri in 0..rel.len() {
-                    if rel.byte(ri) == '/' { sl = ri + 1 }
-                }
-                let rel_base_v: view str = rel[sl..rel.len()]
-                let rel_base = rel_base_v.to_owned()
-                let stem = if rel_base.ends_with(".rs") && rel_base.len() > 3 {
-                    let sv: view str = rel_base[0..(rel_base.len() - 3)]
-                    sv.to_owned()
-                } else {
-                    ""
-                }
-                if !stem.is_empty() && stem != "lib" && stem != "main" && stem != "mod" && !lm_seen.contains(stem) {
-                    let _ = lm_seen.insert(stem.clone())
-                    lm_list.push(stem)
-                }
-                let ast = parsed_by_idx[i].files[fi].ast
-                for mi in 0..ast.mods.len() {
-                    let mnm = escape_blood_ident(span_str(ast.src, ast.mods[mi].name))
-                    if !mnm.is_empty() && !lm_seen.contains(mnm) {
+                let flm = parsed_by_idx[i].files[fi].local_mods
+                for li in 0..flm.len() {
+                    let mnm = flm[li]
+                    if !lm_seen.contains(mnm) {
                         let _ = lm_seen.insert(mnm.clone())
-                        lm_list.push(mnm)
+                        lm_list.push(mnm.clone())
                     }
                 }
             }
@@ -2506,10 +2585,11 @@ pub fn run_workspace(
             }
         }
 
-        // Pass 1b: index items generated by macro_rules! calls (same-crate & dep #[macro_export]).
-        // Pass 1b: expand item-level `macro_rules!` / `pub macro` invocations and cache expanded source for Stage 3.
+        // Pass 1b: expand item-level `macro_rules!` / `pub macro` invocations in parallel and cache for Stage 3.
         let crate_pre_macro_keys = Map.new<str, Vec<str>>()
         let crate_pre_macro_vals = Map.new<str, Vec<str>>()
+        let p1b_calls: Vec<Pass1bCall> = []
+        let next_call_idx: u64 = 0
         for i in 0..members.len() {
             let mpkg = member_pkgs[i].clone()
             let avail_macros = Map.new<str, MacroRuleDef>()
@@ -2532,23 +2612,6 @@ pub fn run_workspace(
             if avail_macros.is_empty() {
                 continue
             }
-            let defs = Set.new<str>()
-            let def_list: Vec<str> = []
-            if crate_def_lists.get_view(mpkg) is .Some(dl) {
-                for di in 0..dl.len() {
-                    let _ = defs.insert(dl[di].clone())
-                    def_list.push(dl[di].clone())
-                }
-            }
-            let ev_list: Vec<str> = []
-            if crate_enum_variants.get_view(mpkg) is .Some(ev) {
-                for ei in 0..ev.len() { ev_list.push(ev[ei].clone()) }
-            }
-            let changed = false
-            let new_macros: Vec<MacroRuleDef> = []
-            let cached_mkeys: Vec<str> = []
-            let cached_mvals: Vec<str> = []
-            let cached_seen = Set.new<str>()
             for fi in 0..parsed_by_idx[i].files.len() {
                 let ast = parsed_by_idx[i].files[fi].ast
                 if !ast.src.contains("!") {
@@ -2567,46 +2630,114 @@ pub fn run_workspace(
                                 .None
                             }
                             if found_mdef is .Some(mdef) {
-                                if expand_macro_call(mdef, args_src) is .Some(expanded) {
-                                    let ckey = "${mname}|${args_src}"
-                                    if !cached_seen.contains(ckey) {
-                                        let _ = cached_seen.insert(ckey.clone())
-                                        cached_mkeys.push(ckey)
-                                        cached_mvals.push(expanded.clone())
-                                    }
-                                    let sub_ast = parse_rust(move expanded)
-                                    if sub_ast.parse_errors.len() == 0 && sub_ast.root_items.len() > 0 {
-                                        let tmp_ev = Map.new<str, Vec<str>>()
-                                        let tmp_rx = Map.new<str, str>()
-                                        let tmp_gl: Vec<str> = []
-                                        for si in 0..sub_ast.root_items.len() {
-                                            let sid = sub_ast.root_items[si]
-                                            ws_collect_index_item(sub_ast, sid, member_set, mpkg, mut defs, mut def_list, mut tmp_ev, mut tmp_rx, mut tmp_gl)
-                                            if sid.to_u64() < sub_ast.items.len() {
-                                                let sp_sub = sub_ast.items[sid.to_u64()].span
-                                                let sraw = span_str(sub_ast.src, sp_sub)
-                                                if sraw.contains("macro_rules!") || sraw.contains("macro ") {
-                                                    if parse_macro_rules_def(sub_ast.src, sp_sub, mpkg, false) is .Some(nmd) {
-                                                        avail_macros.insert(nmd.name.clone(), ws_clone_macro_def(nmd))
-                                                        new_macros.push(nmd)
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        for (ek, ev) in tmp_ev.entries() {
-                                            let vbuf = std.bytes.Bytes.with_capacity(32)
-                                            for vi in 0..ev.len() {
-                                                if vi > 0 { vbuf.push_byte(',') }
-                                                vbuf.push_str(ev[vi])
-                                            }
-                                            ev_list.push("${ek}=${ws_bytes_str(move vbuf)}")
-                                        }
-                                        changed = true
-                                    }
-                                }
+                                p1b_calls.push(Pass1bCall {
+                                    member_idx: i,
+                                    call_idx: next_call_idx,
+                                    mpkg: mpkg.clone(),
+                                    mname,
+                                    args_src,
+                                    mdef,
+                                })
+                                next_call_idx += 1
                             }
                         }
                     }
+                }
+            }
+        }
+        let p1b_all_results: Vec<Pass1bResult> = []
+        if !p1b_calls.is_empty() {
+            let p1b_workers = ws_effective_jobs(opts.jobs, p1b_calls.len())
+            if p1b_workers <= 1 {
+                let r = ws_pass1b_bucket(move p1b_calls)
+                Vec.drain_with(move r, { move item => p1b_all_results.push(move item) })
+            } else {
+                let p1b_buckets: Vec<Vec<Pass1bCall>> = []
+                for _ in 0..p1b_workers { p1b_buckets.push([]) }
+                let b_rr: u64 = 0
+                Vec.drain_with(move p1b_calls, { move call =>
+                    p1b_buckets[b_rr % p1b_workers].push(move call)
+                    b_rr += 1
+                })
+                let p1b_handles: Vec<std.sys.Thread<Vec<Pass1bResult>>> = Vec.new_linear<std.sys.Thread<Vec<Pass1bResult>>>()
+                Vec.drain_with(move p1b_buckets, { move b =>
+                    if !b.is_empty() {
+                        match std.sys.Thread.spawn(move b, std.sys.Thread.Options {}, { move bucket => ws_pass1b_bucket(move bucket) }) {
+                            .Ok(h) => p1b_handles.push(move h)
+                            .Err(spawn_err) => {
+                                let res = ws_pass1b_bucket(move spawn_err.arg)
+                                Vec.drain_with(move res, { move item => p1b_all_results.push(move item) })
+                            }
+                        }
+                    }
+                })
+                Vec.drain_with(move p1b_handles, { move h =>
+                    let res = std.sys.Thread.join(move h)
+                    Vec.drain_with(move res, { move item => p1b_all_results.push(move item) })
+                })
+            }
+        }
+        // Reassemble results into exact deterministic `call_idx` order (O(N), zero sorting).
+        let p1b_slots: Vec<Option<Pass1bResult>> = []
+        for _ in 0..next_call_idx { p1b_slots.push(.None) }
+        Vec.drain_with(move p1b_all_results, { move r =>
+            if r.call_idx < p1b_slots.len() {
+                p1b_slots[r.call_idx] = .Some(move r)
+            }
+        })
+        let p1b_by_member: Vec<Vec<Pass1bResult>> = []
+        for _ in 0..members.len() { p1b_by_member.push([]) }
+        Vec.drain_with(move p1b_slots, { move slot =>
+            if slot is .Some(r) {
+                if r.member_idx < p1b_by_member.len() {
+                    p1b_by_member[r.member_idx].push(move r)
+                }
+            }
+        })
+        for i in 0..members.len() {
+            if p1b_by_member[i].is_empty() {
+                continue
+            }
+            let mres = std.mem.take(mut p1b_by_member[i])
+            let mpkg = member_pkgs[i].clone()
+            let defs = Set.new<str>()
+            let def_list: Vec<str> = []
+            if crate_def_lists.get_view(mpkg) is .Some(dl) {
+                for di in 0..dl.len() {
+                    let _ = defs.insert(dl[di].clone())
+                    def_list.push(dl[di].clone())
+                }
+            }
+            let ev_list: Vec<str> = []
+            if crate_enum_variants.get_view(mpkg) is .Some(ev) {
+                for ei in 0..ev.len() { ev_list.push(ev[ei].clone()) }
+            }
+            let new_macros: Vec<MacroRuleDef> = []
+            let cached_mkeys: Vec<str> = []
+            let cached_mvals: Vec<str> = []
+            let cached_seen = Set.new<str>()
+            let changed = false
+            for ri in 0..mres.len() {
+                let ckey = mres[ri].cache_key.clone()
+                if !cached_seen.contains(ckey) {
+                    let _ = cached_seen.insert(ckey.clone())
+                    cached_mkeys.push(ckey)
+                    cached_mvals.push(mres[ri].expanded.clone())
+                }
+                for di in 0..mres[ri].new_defs.len() {
+                    let dn = mres[ri].new_defs[di]
+                    if !defs.contains(dn) {
+                        let _ = defs.insert(dn.clone())
+                        def_list.push(dn.clone())
+                        changed = true
+                    }
+                }
+                for ei in 0..mres[ri].new_evs.len() {
+                    ev_list.push(mres[ri].new_evs[ei].clone())
+                    changed = true
+                }
+                for mi in 0..mres[ri].new_macros.len() {
+                    new_macros.push(ws_clone_macro_def(mres[ri].new_macros[mi]))
                 }
             }
             if !new_macros.is_empty() {

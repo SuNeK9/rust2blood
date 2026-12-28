@@ -879,6 +879,14 @@ priv fn EmitCtx.emit_type_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty
         }
         .Path { path, args } => {
             let raw_path = strip_rel_mod_prefix(span_str(ast.src, path))
+            if raw_path == "Ordering" || raw_path == "atomic::Ordering"
+                || raw_path == "std::sync::atomic::Ordering" || raw_path == "core::sync::atomic::Ordering"
+            {
+                if !ctx.local_def_set.contains("Ordering") && !sema.enums.contains_str("Ordering") && !sema.structs.contains_str("Ordering") {
+                    ctx.out.push_str("std.sync.Ordering")
+                    return
+                }
+            }
             if args.len == 0 && !ctx.fn_param_assoc_substs.is_empty() {
                 if ctx.fn_param_assoc_substs.get_view(raw_path) is .Some(mapped_assoc) {
                     ctx.out.push_str(mapped_assoc)
