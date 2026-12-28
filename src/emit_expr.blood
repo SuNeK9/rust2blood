@@ -1244,8 +1244,8 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
                 let rest_path = "${dcrate}.${converted[(parts[0].len() + 1)..converted.len()]}"
                 ctx.out.push_str(collapse_dep_crate_path(ctx, rest_path))
                 return
-            } else if i == 0 && ctx.local_mod_aliases.contains(parts[0]) && parts.len() >= 2 && !parts[1].is_empty() && parts[1].byte(0) >= 'A' && parts[1].byte(0) <= 'Z' {
-                // Skip local submodule prefix before capitalized type/enum/const.
+            } else if i == 0 && ctx.local_mod_aliases.contains(parts[0]) && !ctx.locals.contains_str(parts[0]) && parts.len() >= 2 && !parts[1].is_empty() {
+                // Skip local submodule prefix before imported type/enum/const/fn.
                 let tail_v: view str = converted[(parts[0].len() + 1)..converted.len()]
                 ctx.out.push_str(tail_v)
                 return
@@ -1757,6 +1757,13 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
             if ctx.dep_mod_aliases.get_view(rstr) is .Some(dcrate) {
                 let qkey = "${dcrate}.${escape_blood_ident(mraw)}"
                 ctx.out.push_str(resolve_reexport_key(ctx, qkey))
+                ctx.out.push_byte('(')
+                emit_arg_list(mut ctx, ast, sema, args, "")
+                ctx.out.push_byte(')')
+                return
+            }
+            if ctx.local_mod_aliases.contains(rstr) && !ctx.locals.contains_str(rstr) {
+                ctx.out.push_str(escape_blood_ident(mraw))
                 ctx.out.push_byte('(')
                 emit_arg_list(mut ctx, ast, sema, args, "")
                 ctx.out.push_byte(')')

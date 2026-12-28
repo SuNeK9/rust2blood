@@ -957,6 +957,33 @@ priv fn strip_assoc_in_bound(raw: str) -> str {
     raw.clone()
 }
 
+priv fn is_rust_only_std_bound(t: str) -> bool {
+    if t == "Send" || t == "Sync" || t == "Sized" || t == "?Sized" || t == "Unpin"
+        || t == "RefUnwindSafe" || t == "UnwindSafe" || t == "Any" || t == "DerefMut"
+        || t == "IntoIterator" || t == "Iterator" || t == "Debug" || t == "Display"
+        || t == "Default" || t == "Clone" || t == "ToString" || t == "ToOwned"
+        || t == "From" || t == "Into" || t == "TryFrom" || t == "TryInto"
+        || t == "Read" || t == "BufRead" || t == "Seek" || t == "Extend"
+        || t == "FromIterator" || t == "ExactSizeIterator" || t == "DoubleEndedIterator"
+        || t == "Drop" || t == "Error" || t == "Write" || t == "Index" || t == "IndexMut"
+    {
+        return true
+    }
+    let lt = t.find("<") catch { NotFound => t.len() }
+    if lt < t.len() {
+        let head_v: view str = t[0..lt]
+        let head = head_v.trim()
+        if head == "Borrow" || head == "BorrowMut" || head == "AsRef" || head == "AsMut"
+            || head == "Deref" || head == "IntoIterator" || head == "Iterator"
+            || head == "From" || head == "Into" || head == "TryFrom" || head == "TryInto"
+            || head == "Extend" || head == "FromIterator" || head == "Index" || head == "IndexMut"
+        {
+            return true
+        }
+    }
+    false
+}
+
 priv fn strip_lifetime_bounds(bounds: str) -> str {
     let parts = bounds.split("+")
     let out = std.bytes.Bytes.with_capacity(bounds.len())
@@ -964,12 +991,7 @@ priv fn strip_lifetime_bounds(bounds: str) -> str {
     let count: u64 = 0
     for p in parts {
         let t = p.trim()
-        if t.is_empty() || t.starts_with("'") || t == "Send" || t == "Sync" || t == "Sized" || t == "?Sized" || t == "Unpin" || t == "Debug" || t == "RefUnwindSafe" || t == "UnwindSafe"
-            || t == "Any" || t == "DerefMut"
-            || t.starts_with("Borrow<") || t.starts_with("BorrowMut<")
-            || t.starts_with("AsRef<") || t.starts_with("AsMut<")
-            || t.starts_with("Deref<")
-        {
+        if t.is_empty() || t.starts_with("'") || is_rust_only_std_bound(t) {
             continue
         }
         let cleaned = strip_lifetimes_in_bound(t)
@@ -2824,7 +2846,19 @@ priv fn parse_use_tree_into(mut ctx: EmitCtx, sema: SemaResult, prefix: str, tre
     } else {
         ""
     }
-    if orig_part == "self" || orig_part == "*" || orig_part.ends_with("::*") {
+    if orig_part == "self" {
+        let parent_seg = if !prefix.is_empty() { strip_self_prefix(prefix) } else { "" }
+        let mod_alias = if !alias_part.is_empty() && alias_part != "_" { alias_part.clone() } else { parent_seg }
+        if !mod_alias.is_empty() && mod_alias.byte(0) >= 'a' && mod_alias.byte(0) <= 'z' && !is_local_symbol(sema, mod_alias) {
+            if is_self_ns {
+                let _ = ctx.local_mod_aliases.insert(mod_alias)
+            } else {
+                ctx.dep_mod_aliases.insert(mod_alias, root_crate.clone())
+            }
+        }
+        return
+    }
+    if orig_part == "*" || orig_part.ends_with("::*") {
         return
     }
     let full = if prefix.is_empty() { orig_part.clone() } else { "${prefix}::${orig_part}" }

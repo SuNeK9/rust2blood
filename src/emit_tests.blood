@@ -2583,3 +2583,30 @@ test "emit and e2e blood check wave 29 std io fmt borrow" {
         check_emitted_pkg("wave29_std_io_fmt_borrow", src)?
     }
 }
+
+test "emit and e2e blood check wave 30 strip rust only std bounds" {
+    let src = """
+    pub fn pass_item<T: Clone + Debug + Eq>(x: T) -> T {
+        x
+    }
+
+    pub fn consume_iter<T: Clone, I: IntoIterator<Item = T>>(it: I) -> I {
+        it
+    }
+
+    pub fn write_all<W: Write + Default>(w: W) -> W {
+        w
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("pub fn pass_item<T: Eq>")
+    assert !out.code.contains("Clone")
+    assert !out.code.contains("Debug")
+    assert !out.code.contains("IntoIterator")
+    assert !out.code.contains("Write")
+    assert !out.code.contains("Default")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave30_strip_rust_std_bounds", src)?
+    }
+}

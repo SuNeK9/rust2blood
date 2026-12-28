@@ -701,12 +701,29 @@ priv fn ws_collect_index_item(
 }
 
 priv fn ws_collect_pub_use_syms(tree: str, owner_crate: str, target_crate: str, mut reexports: Map<str, str>, mut globs: Vec<str>) {
+    ws_collect_pub_use_syms_prefixed(tree, "", owner_crate, target_crate, mut reexports, mut globs)
+}
+
+priv fn ws_collect_pub_use_syms_prefixed(tree: str, prefix: str, owner_crate: str, target_crate: str, mut reexports: Map<str, str>, mut globs: Vec<str>) {
     let t = tree.trim()
     if t.is_empty() || t == "*" {
         return
     }
     let lb = t.find("{") catch { NotFound => t.len() }
     if lb < t.len() {
+        let head_v: view str = t[0..lb]
+        let head = head_v.trim()
+        if head.ends_with("::") {
+            let hv: view str = head[0..(head.len() - 2)]
+            head = hv.trim()
+        }
+        let next_prefix = if prefix.is_empty() {
+            head.clone()
+        } else if head.is_empty() {
+            prefix.clone()
+        } else {
+            "${prefix}::${head}"
+        }
         let rb = t.len()
         let depth: u64 = 0
         for i in lb..t.len() {
@@ -728,13 +745,13 @@ priv fn ws_collect_pub_use_syms(tree: str, owner_crate: str, target_crate: str, 
                 else if b == '}' && sub_depth > 0 { sub_depth -= 1 }
                 else if b == ',' && sub_depth == 0 {
                     let part_v: view str = inner[start..i]
-                    ws_collect_pub_use_syms(part_v.trim(), owner_crate, target_crate, mut reexports, mut globs)
+                    ws_collect_pub_use_syms_prefixed(part_v.trim(), next_prefix, owner_crate, target_crate, mut reexports, mut globs)
                     start = i + 1
                 }
             }
             if start < inner.len() {
                 let tail_v: view str = inner[start..inner.len()]
-                ws_collect_pub_use_syms(tail_v.trim(), owner_crate, target_crate, mut reexports, mut globs)
+                ws_collect_pub_use_syms_prefixed(tail_v.trim(), next_prefix, owner_crate, target_crate, mut reexports, mut globs)
             }
         }
         return
@@ -752,7 +769,15 @@ priv fn ws_collect_pub_use_syms(tree: str, owner_crate: str, target_crate: str, 
     } else {
         ""
     }
-    if orig_part == "self" || orig_part == "*" || orig_part.ends_with("::*") {
+    if orig_part == "self" {
+        let parent_seg = if !prefix.is_empty() { strip_self_prefix(prefix) } else { "" }
+        let mod_alias = if !alias_part.is_empty() && alias_part != "_" { alias_part.clone() } else { parent_seg }
+        if !mod_alias.is_empty() && mod_alias.byte(0) >= 'a' && mod_alias.byte(0) <= 'z' {
+            reexports.insert("${owner_crate}.${escape_blood_ident(mod_alias)}", "${target_crate}.${escape_blood_ident(mod_alias)}")
+        }
+        return
+    }
+    if orig_part == "*" || orig_part.ends_with("::*") {
         return
     }
     let orig_name = strip_self_prefix(orig_part)
