@@ -1182,6 +1182,7 @@ priv fn scan_expr(ast: Ast, expr_id: u32, mut facts: BodyFacts) {
             scan_expr(ast, body, mut facts)
         }
         .Return { val } => scan_expr(ast, val, mut facts)
+        .Yeet { val } => scan_expr(ast, val, mut facts)
         .Break { label: _, val } => scan_expr(ast, val, mut facts)
         .Continue { label: _ } => ()
         .FloatLit { span: _ } => ()
@@ -2035,6 +2036,7 @@ priv fn infer_expr_depth(
         }
         .Range { lo: _, hi: _, inclusive: _ } => "Range"
         .Return { val: _ } => "()"
+        .Yeet { val: _ } => "()"
         .Break { label: _, val: _ } => "()"
         .Continue { label: _ } => "()"
         _ => ""

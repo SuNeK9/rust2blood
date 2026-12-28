@@ -735,6 +735,23 @@ priv fn ws_collect_index_item(
                         defs.insert(nm)
                     }
                 }
+                let nt_consts = extract_newtype_index_consts(raw)
+                for ci in 0..nt_consts.len() {
+                    let entry = nt_consts[ci]
+                    let p1 = entry.find("|") catch { NotFound => entry.len() }
+                    if p1 + 1 < entry.len() {
+                        let rest_v: view str = entry[(p1 + 1)..entry.len()]
+                        let p2 = rest_v.find("|") catch { NotFound => rest_v.len() }
+                        if p2 > 0 {
+                            let cname_v: view str = rest_v[0..p2]
+                            let cnm = escape_blood_ident(cname_v.to_owned())
+                            if !defs.contains(cnm) {
+                                def_list.push(cnm.clone())
+                                defs.insert(cnm)
+                            }
+                        }
+                    }
+                }
             } else if raw.contains("bitflags!") {
                 let bf_names = extract_bitflags_names(raw)
                 for bi in 0..bf_names.len() {
@@ -2125,6 +2142,31 @@ pub fn run_workspace(
                 }
             }
         }
+        let global_alias_head = Map.new<str, str>()
+        for i in 0..members.len() {
+            let mpkg = member_pkgs[i]
+            if crate_aliases.get_view(mpkg) is .Some(alist) {
+                for ai in 0..alist.len() {
+                    let entry = alist[ai]
+                    let p1 = entry.find("|") catch { NotFound => entry.len() }
+                    if p1 > 0 && p1 + 1 < entry.len() {
+                        let rest_v: view str = entry[(p1 + 1)..entry.len()]
+                        let p2 = rest_v.find("|") catch { NotFound => rest_v.len() }
+                        if p2 < rest_v.len() && p2 + 1 < rest_v.len() {
+                            let k_v: view str = entry[0..p1]
+                            let rhs_v: view str = rest_v[(p2 + 1)..rest_v.len()]
+                            let lt = rhs_v.find("<") catch { NotFound => rhs_v.len() }
+                            let head_v: view str = rhs_v[0..lt]
+                            let head = head_v.to_owned().trim()
+                            let k = k_v.to_owned()
+                            if !head.is_empty() && head != k {
+                                global_alias_head.insert(k, head)
+                            }
+                        }
+                    }
+                }
+            }
+        }
         for i in 0..members.len() {
             let mpkg = member_pkgs[i].clone()
             if reexport_keys_by_crate.get_view(mpkg) is .Some(rks) {
@@ -2135,13 +2177,40 @@ pub fn run_workspace(
                         let plen: u64 = 14
                         let ekey_v: view str = rk[plen..rk.len()]
                         let ekey = ekey_v.to_owned()
+                        let matched = false
                         if !ekey.starts_with("${mpkg}.") {
                             if global_enum_ev.get_view(ekey) is .Some(evs) {
+                                matched = true
                                 for vi in 0..evs.len() {
                                     let vn = evs[vi]
                                     let vk = "${mpkg}.${vn}"
                                     crate_reexports.insert(vk.clone(), "${ekey}.${vn}")
                                     extra_keys.push(vk)
+                                }
+                            }
+                        }
+                        if !matched {
+                            let resolved = ekey.clone()
+                            let hops: u32 = 0
+                            while hops < 4 && !global_enum_ev.contains(resolved) {
+                                if global_alias_head.get_view(resolved) is .Some(next_h) {
+                                    if next_h == resolved || next_h.is_empty() {
+                                        break
+                                    }
+                                    resolved = next_h.to_owned()
+                                    hops += 1
+                                } else {
+                                    break
+                                }
+                            }
+                            if resolved != ekey {
+                                if global_enum_ev.get_view(resolved) is .Some(evs) {
+                                    for vi in 0..evs.len() {
+                                        let vn = evs[vi]
+                                        let vk = "${mpkg}.${vn}"
+                                        crate_reexports.insert(vk.clone(), "${resolved}.${vn}")
+                                        extra_keys.push(vk)
+                                    }
                                 }
                             }
                         }

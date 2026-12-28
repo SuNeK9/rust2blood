@@ -769,6 +769,20 @@ pub fn emit_expr(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32) {
                 emit_expr(mut ctx, ast, sema, val)
             }
         }
+        .Yeet { val } => {
+            if ctx.return_as_break {
+                ctx.out.push_str("break")
+            } else {
+                ctx.out.push_str("return")
+            }
+            if val != NO_ID {
+                ctx.out.push_str(" .Err(")
+                emit_expr(mut ctx, ast, sema, val)
+                ctx.out.push_byte(')')
+            } else {
+                ctx.out.push_str(" .None")
+            }
+        }
         .Break { label: _, val } => {
             ctx.out.push_str("break")
             if val != NO_ID {
@@ -1016,30 +1030,26 @@ priv fn escape_all_dollars(s: str) -> str {
 }
 
 priv fn escape_blood_dollar(s: str) -> str {
-    let has_di = false
+    let has_d = false
     let n = s.len()
     for i in 0..n {
-        if s.byte(i) == '$' && i + 1 < n && s.byte(i + 1) == '{' {
-            has_di = true
+        if s.byte(i) == '$' {
+            has_d = true
             break
         }
     }
-    if !has_di {
+    if !has_d {
         return s.clone()
     }
     let out = std.bytes.Bytes.with_capacity(n + 8)
-    let i: u64 = 0
-    while i < n {
+    for i in 0..n {
         let b = s.byte(i)
-        if b == '$' && i + 1 < n && s.byte(i + 1) == '{' {
+        if b == '$' {
             out.push_byte('$')
             out.push_byte('$')
-            out.push_byte('{')
-            i += 2
-            continue
+        } else {
+            out.push_byte(b)
         }
-        out.push_byte(b)
-        i += 1
     }
     out.to_str() catch { std.Malformed => s.clone() }
 }
@@ -3252,6 +3262,7 @@ priv fn emit_match(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, scrutinee: u32,
             ast.exprs[arm.body.to_u64()].kind is .Continue { .. }
             || ast.exprs[arm.body.to_u64()].kind is .Break { .. }
             || ast.exprs[arm.body.to_u64()].kind is .Return { .. }
+            || ast.exprs[arm.body.to_u64()].kind is .Yeet { .. }
         )
         if wrap_jump {
             ctx.out.push_str("{ ")

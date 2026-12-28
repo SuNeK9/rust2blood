@@ -3399,3 +3399,55 @@ test "emit and e2e blood check wave 52 format dollar let else underscore method 
         check_emitted_pkg("wave52_fmt_loc_local_mac_bitflags", src)?
     }
 }
+
+test "emit and e2e blood check wave 53 plain str dollar map underscore do yeet and newtype const" {
+    let src = """
+    newtype_index! {
+        pub struct MyIdx {
+            const ZERO_IDX = 0;
+            const FIRST_IDX = 1;
+            const DEBUG_FORMAT = "MyIdx({})";
+        }
+    }
+
+    pub fn objc_sym() -> &'static str {
+        "OBJC_CLASSLIST_REFERENCES_$$_"
+    }
+
+    pub fn map_strs(xs: Vec<i32>) -> Vec<String> {
+        xs.iter().map(<_>::to_string).collect()
+    }
+
+    pub fn try_yeet(cond: bool) -> Result<i32, i32> {
+        if cond {
+            do yeet 42;
+        }
+        Ok(1)
+    }
+
+    pub fn opt_yeet(cond: bool) -> Option<i32> {
+        if cond {
+            do yeet;
+        }
+        Some(1)
+    }
+
+    pub fn first_idx() -> MyIdx {
+        FIRST_IDX
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("\"OBJC_CLASSLIST_REFERENCES_$$$$_\"")
+    assert out.code.contains("std.text.show(")
+    assert !out.code.contains("_.to_string(")
+    assert out.code.contains("return .Err(42)")
+    assert out.code.contains("return .None")
+    assert out.code.contains("pub const ZERO_IDX: MyIdx = MyIdx { raw: 0 }")
+    assert out.code.contains("pub const FIRST_IDX: MyIdx = MyIdx { raw: 1 }")
+    assert !out.code.contains("pub const DEBUG_FORMAT:")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave53_str_dollar_map_yeet_newtype_const", src)?
+    }
+}

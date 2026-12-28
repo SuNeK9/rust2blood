@@ -378,6 +378,17 @@ pub fn Parser.parse_prefix_expr(mut p: Parser) -> u32 {
         }
         return p.ast.push_expr(Expr { kind: .Unsupported { reason: p.span_from(start) }, span: p.span_from(start) })
     }
+    // Nightly Rust `do yeet [expr]` error-return expression
+    if k is .Ident && p.tok_text_view(p.peek()) == "do" && p.peek_kind_at(1) is .Ident && p.tok_text_view(p.peek_at(1)) == "yeet" {
+        let _ = p.bump()
+        let _ = p.bump()
+        let pk = p.peek_kind()
+        let val = NO_ID
+        if Parser.can_start_expr(pk) && !(pk is .Semi) && !(pk is .RBrace) && !(pk is .Comma) && !(pk is .RParen) && !(pk is .RBracket) {
+            val = p.parse_expr(0)
+        }
+        return p.ast.push_expr(Expr { kind: .Yeet { val }, span: p.span_from(start) })
+    }
     // Path / mid-path turbofish / macro call / struct literal
     if k is .ColonColon || Parser.is_path_segment_tok(k) {
         let path = p.parse_path_span()

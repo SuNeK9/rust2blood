@@ -724,10 +724,29 @@ priv fn map_rust_num_prefix(raw: str) -> str {
 }
 
 priv fn emit_unary_fn_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, fn_expr: u32, arg_var: str) {
+    let tmp_buf = std.bytes.Bytes.with_capacity(64)
+    let saved = std.mem.replace(mut ctx.out, tmp_buf)
     emit_expr(mut ctx, ast, sema, fn_expr)
-    ctx.out.push_byte('(')
-    ctx.out.push_str(arg_var)
-    ctx.out.push_byte(')')
+    let rendered = std.mem.replace(mut ctx.out, saved).to_str() catch { std.Malformed => "" }
+    if rendered.starts_with("_.") && rendered.len() > 2 {
+        let method_v: view str = rendered[2..rendered.len()]
+        if method_v == "to_string" {
+            ctx.out.push_str("std.text.show(")
+            ctx.out.push_str(arg_var)
+            ctx.out.push_byte(')')
+        } else {
+            ctx.out.push_byte('(')
+            ctx.out.push_str(arg_var)
+            ctx.out.push_str(").")
+            ctx.out.push_str(method_v)
+            ctx.out.push_str("()")
+        }
+    } else {
+        ctx.out.push_str(rendered)
+        ctx.out.push_byte('(')
+        ctx.out.push_str(arg_var)
+        ctx.out.push_byte(')')
+    }
 }
 
 priv fn emit_binary_fn_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, fn_expr: u32, lhs_var: str, rhs_var: str) {

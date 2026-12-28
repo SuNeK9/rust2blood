@@ -3632,6 +3632,10 @@ priv fn emit_item(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, item_id: u32, mu
                 for ni in 0..nt_names.len() {
                     emit_newtype_index_struct(mut ctx, nt_names[ni])
                 }
+                let nt_consts = extract_newtype_index_consts(full_raw)
+                for ci in 0..nt_consts.len() {
+                    emit_newtype_index_const(mut ctx, nt_consts[ci])
+                }
                 return
             }
             if full_raw.contains("bitflags!") {
@@ -4661,6 +4665,150 @@ pub fn extract_newtype_index_names(raw: str) -> Vec<str> {
         i += 1
     }
     names
+}
+
+pub fn extract_newtype_index_consts(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen = Set.new<str>()
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        if i + 6 < n && raw.byte(i) == 's' && raw.byte(i + 1) == 't' && raw.byte(i + 2) == 'r'
+            && raw.byte(i + 3) == 'u' && raw.byte(i + 4) == 'c' && raw.byte(i + 5) == 't'
+            && !is_ident_byte(raw.byte(i + 6))
+        {
+            let prev_ok = i == 0 || !is_ident_byte(raw.byte(i - 1))
+            if prev_ok {
+                let j = i + 6
+                while j < n && (raw.byte(j) == ' ' || raw.byte(j) == '\t' || raw.byte(j) == '\n' || raw.byte(j) == '\r') {
+                    j += 1
+                }
+                let s_start = j
+                while j < n && is_ident_byte(raw.byte(j)) {
+                    j += 1
+                }
+                if j == s_start {
+                    i = j + 1
+                    continue
+                }
+                let sname_v: view str = raw[s_start..j]
+                let sname = sname_v.to_owned()
+                while j < n && (raw.byte(j) == ' ' || raw.byte(j) == '\t' || raw.byte(j) == '\n' || raw.byte(j) == '\r') {
+                    j += 1
+                }
+                if j < n && raw.byte(j) == '{' {
+                    let body_start = j + 1
+                    let depth: u32 = 1
+                    let k = body_start
+                    let in_str = false
+                    while k < n && depth > 0 {
+                        let ch = raw.byte(k)
+                        if in_str {
+                            if ch == '\\' && k + 1 < n {
+                                k += 2
+                                continue
+                            }
+                            if ch == '"' {
+                                in_str = false
+                            }
+                        } else if ch == '"' {
+                            in_str = true
+                        } else if ch == '/' && k + 1 < n && raw.byte(k + 1) == '/' {
+                            while k < n && raw.byte(k) != '\n' {
+                                k += 1
+                            }
+                            continue
+                        } else if ch == '{' {
+                            depth += 1
+                        } else if ch == '}' {
+                            depth -= 1
+                            if depth == 0 {
+                                break
+                            }
+                        }
+                        k += 1
+                    }
+                    let body_end = k
+                    let p = body_start
+                    while p < body_end {
+                        if p + 5 < body_end && raw.byte(p) == 'c' && raw.byte(p + 1) == 'o'
+                            && raw.byte(p + 2) == 'n' && raw.byte(p + 3) == 's' && raw.byte(p + 4) == 't'
+                            && !is_ident_byte(raw.byte(p + 5))
+                        {
+                            let cprev_ok = p == body_start || !is_ident_byte(raw.byte(p - 1))
+                            if cprev_ok {
+                                let q = p + 5
+                                while q < body_end && (raw.byte(q) == ' ' || raw.byte(q) == '\t' || raw.byte(q) == '\n' || raw.byte(q) == '\r') {
+                                    q += 1
+                                }
+                                let cn_start = q
+                                while q < body_end && is_ident_byte(raw.byte(q)) {
+                                    q += 1
+                                }
+                                let cn_end = q
+                                while q < body_end && (raw.byte(q) == ' ' || raw.byte(q) == '\t' || raw.byte(q) == '\n' || raw.byte(q) == '\r') {
+                                    q += 1
+                                }
+                                // Skip optional `: Type` annotation
+                                if q < body_end && raw.byte(q) == ':' {
+                                    q += 1
+                                    while q < body_end && raw.byte(q) != '=' && raw.byte(q) != ';' {
+                                        q += 1
+                                    }
+                                }
+                                if cn_end > cn_start && q < body_end && raw.byte(q) == '=' {
+                                    q += 1
+                                    let val_start = q
+                                    while q < body_end && raw.byte(q) != ';' {
+                                        q += 1
+                                    }
+                                    let val_v: view str = raw[val_start..q]
+                                    let val_s = val_v.to_owned().trim()
+                                    if !val_s.is_empty() && !val_s.starts_with("\"") && !val_s.starts_with("r\"") && !val_s.starts_with("r#") {
+                                        let cname_v: view str = raw[cn_start..cn_end]
+                                        let cname = cname_v.to_owned()
+                                        if !seen.contains(cname) {
+                                            seen.insert(cname.clone())
+                                            out.push("${sname}|${cname}|${val_s}")
+                                        }
+                                    }
+                                    p = q + 1
+                                    continue
+                                }
+                            }
+                        }
+                        p += 1
+                    }
+                    i = body_end + 1
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn emit_newtype_index_const(mut ctx: EmitCtx, entry: str) {
+    let p1 = entry.find("|") catch { NotFound => entry.len() }
+    if p1 == 0 || p1 + 1 >= entry.len() {
+        return
+    }
+    let sname_v: view str = entry[0..p1]
+    let rest_v: view str = entry[(p1 + 1)..entry.len()]
+    let p2 = rest_v.find("|") catch { NotFound => rest_v.len() }
+    if p2 == 0 || p2 + 1 >= rest_v.len() {
+        return
+    }
+    let cname_v: view str = rest_v[0..p2]
+    let val_v: view str = rest_v[(p2 + 1)..rest_v.len()]
+    let bsname = escape_blood_ident(sname_v.to_owned())
+    let bcname = escape_blood_ident(cname_v.to_owned())
+    if ctx.emitted_consts.contains(bcname) || ctx.emitted_types.contains(bcname) || ctx.emitted_fns.contains(bcname) {
+        return
+    }
+    ctx.emitted_consts.insert(bcname.clone())
+    ctx.push_line("pub const ${bcname}: ${bsname} = ${bsname} { raw: ${val_v} }\n")
 }
 
 priv fn emit_newtype_index_struct(mut ctx: EmitCtx, name: str) {

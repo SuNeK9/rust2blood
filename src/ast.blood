@@ -389,6 +389,9 @@ pub enum ExprKind {
     Return {
         val: u32
     }
+    Yeet {
+        val: u32
+    }
     Break {
         label: Span
         val: u32
