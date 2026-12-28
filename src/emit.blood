@@ -3907,7 +3907,15 @@ priv fn collect_ctx_items(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, item_id:
         .Impl(iid) => {
             if iid.to_u64() < ast.impls.len() {
                 let imp = ast.impls[iid.to_u64()]
-                let tty = if imp.target_ty != NO_ID { strip_generic_args(map_rust_type(ast, sema, imp.target_ty)) } else { "" }
+                let tty = if imp.target_ty != NO_ID {
+                    let tbuf = std.bytes.Bytes.with_capacity(64)
+                    let saved_t = std.mem.replace(mut ctx.out, tbuf)
+                    ctx.emit_type(ast, sema, imp.target_ty)
+                    let raw_t = std.mem.replace(mut ctx.out, saved_t).to_str() catch { std.Malformed => "" }
+                    strip_generic_args(raw_t)
+                } else {
+                    ""
+                }
                 if !tty.is_empty() {
                     let is_special = !is_simple_blood_ident(tty) || is_builtin_prelude_owner(tty)
                     let m_owner = if is_simple_blood_ident(tty) { tty.clone() } else { mangle_owner_ident(tty) }

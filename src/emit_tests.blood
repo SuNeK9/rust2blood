@@ -3814,3 +3814,35 @@ test "emit and e2e blood check wave 61 same file inline mod dup tests and assoc 
         check_emitted_pkg("wave61_inline_mod_dup_tests_assoc", src)?
     }
 }
+
+test "emit and e2e blood check issue 31 trait impl calls on str slice u8 and cstr" {
+    let src = """
+    trait Sealed {
+        fn check_raw(&self) -> usize;
+    }
+    impl Sealed for str {
+        fn check_raw(&self) -> usize { self.len() }
+    }
+    impl Sealed for [u8] {
+        fn check_raw(&self) -> usize { self.len() }
+    }
+    impl Sealed for std::ffi::CStr {
+        fn check_raw(&self) -> usize { 0 }
+    }
+    pub fn a(s: &str) -> usize { str::check_raw(s) }
+    pub fn b(b: &[u8]) -> usize { <[u8]>::check_raw(b) }
+    pub fn c(c: &std::ffi::CStr) -> usize { std::ffi::CStr::check_raw(c) }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("pub fn str_check_raw(")
+    assert out.code.contains("pub fn slice_u8_check_raw(")
+    assert out.code.contains("pub fn std_ffi_CStr_check_raw(")
+    assert out.code.contains("str_check_raw(s)")
+    assert out.code.contains("slice_u8_check_raw(b)")
+    assert out.code.contains("std_ffi_CStr_check_raw(c)")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue_31_primitive_slice_cstr_trait_impl", src)?
+    }
+}

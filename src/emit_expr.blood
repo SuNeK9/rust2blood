@@ -1409,6 +1409,34 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
         let no_lt = strip_lifetimes_in_bound(raw)
         let converted = qualify_dep_ident(ctx, replace_self_ty(clean_turbofish_str(no_lt.replace("::<", "<").replace("::", ".")), ctx.current_self_ty))
         let parts = converted.split(".")
+        if parts.len() >= 2 && !ctx.builtin_impl_members.is_empty() {
+            let last_p = parts[parts.len() - 1]
+            let meth_clean = strip_r_hash_ident(escape_reserved_method(last_p))
+            let owner_len = if converted.len() > last_p.len() + 1 { converted.len() - last_p.len() - 1 } else { 0 }
+            let owner_dot_v: view str = converted[0..owner_len]
+            let owner_dot = owner_dot_v.to_owned()
+            let owner_mangled = if is_simple_blood_ident(owner_dot) {
+                owner_dot.clone()
+            } else {
+                mangle_owner_ident(owner_dot)
+            }
+            let cand1 = "${owner_mangled}_${meth_clean}"
+            if ctx.builtin_impl_members.contains(cand1) {
+                ctx.out.push_str(cand1)
+                return
+            }
+            let owner_leaf = parts[parts.len() - 2]
+            if owner_leaf == "CStr" && ctx.builtin_impl_members.contains("std_ffi_CStr_${meth_clean}") {
+                ctx.out.push_str("std_ffi_CStr_${meth_clean}")
+                return
+            }
+            let mapped_leaf = map_primitive_or_path(owner_leaf)
+            let cand2 = "${mangle_owner_ident(mapped_leaf)}_${meth_clean}"
+            if ctx.builtin_impl_members.contains(cand2) {
+                ctx.out.push_str(cand2)
+                return
+            }
+        }
         if parts.len() == 2 && parts[0] == "_" {
             ctx.out.push_str("Default.")
             ctx.out.push_str(escape_blood_ident(parts[1]))
