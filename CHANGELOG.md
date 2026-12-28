@@ -2,6 +2,27 @@
 
 All notable changes to `rust2blood` are documented in this file.
 
+## [v0.1.6] - 2026-12-28
+
+### Added & Hardened
+- **Single-pass in-memory pipeline, reusable `EmitCtx`, native `std.sys.Threads` parallelism & zero-copy writes (Waves 48–50):**
+  - **Single-pass parse & sema store (`ParsedFileData`):** reads, lexes, parses, and analyzes every workspace `.rs` file once in RAM instead of 4× across Passes 0.5, 1, 1b, and 2.
+  - **Reusable per-crate `EmitCtx` (`transpile_parsed_with_ctx` + `EmitCtx.reset_for_file`):** builds crate lookup maps once per crate (or slice) with dirty-bit restoration of `base_dep_mod_aliases`, `base_generic_aliases`, `base_non_generic_aliases`, `base_macro_defs`, and `base_trait_assocs_map`, plus a reusable `64 KiB` `Bytes` buffer (zero per-file leakage).
+  - **Native `std.sys.Threads` file-level LPT parallelism (`-j N` / `--jobs N`, auto up to `12` workers):** flattens Stage 1 parse+sema jobs by source byte length (`FlatParseJob`) and chunks large crates in Stage 3 into contiguous byte-balanced slices (`SliceEmitJob`), with zero-clone `Vec.drain_with` reassembly in deterministic `(member_idx, file_idx)` order, sequential per-crate `dedup_workspace_code` (`100%` bit-identical `-j 1 == -j 12`), and graceful inline fallback on `Threads.Denied`.
+  - **Zero-copy direct file writes (`ws_write_text_fast`):** uses `std.text.into_bytes` + `Fs.open(.Truncate)` + `Fs.write_all` + `Fs.close_quiet`, eliminating per-file atomic temp+`fsync`+rename stalls on real disk.
+  - **O(1) hot-loop improvements:** replaced O(N²) `ws_contains` on `pub_mod_list` with `pub_mod_seen: Set<str>` and pre-sized `dedup_workspace_code` to `code.len() + 64`.
+- **Cross-crate type & pattern accuracy (Wave 49):**
+  - Recursive `ctx.emit_type` on `TyKind.FnPtr` params and return type (preserving `fn(...)` vs `(...)` via `is_fn_ptr`).
+  - Zero-arg all-default generic type alias expansion inside `expand_qualified_non_generic_aliases`.
+  - Blood prelude builtin guard (`Result`/`Option`/`Vec`/`Map`/`Set` at prelude arity) preventing dep glob imports from hijacking builtins.
+  - Cross-crate `pub use dep::Enum::*;` glob resolution and 2-segment `reexport_map` forwarding in `PatKind.Struct`.
+- **Verified 79-crate `rust-lang/rust/compiler/` benchmark (`2,285` `.rs` files, `43 MB`, 12-core Linux host, zero `rustc`-specific code):**
+  - **Real-disk transpile (`--no-tests`):** **`22.4 s` → `1.09 s` (`20.5×` speedup, `1.08 s` on tmpfs, `~40 MB/s`)**; single-threaded (`-j 1`): **`22.4 s` → `2.78 s` (`8.1×` speedup)**; **`-j 1` vs `-j 12` verified `100%` bit-identical (`diff -rq`)**.
+  - **Unified `blood check --all-errors`:** **`6.9 s`** across all 79 crates (`1,651` non-test `.blood` files, `25,682` translated items).
+  - **`79 / 79` crates (`100.0%`):** `0` `syntax_error`, `0` `duplicate_definition`, `0` `unsupported_type`, `0` `unsupported_pattern`, `0` `region_escape_loop_control`, and `0` `priv`-qualified cross-file errors.
+  - **`unbound_name`:** `24,963` → **`7,962` (`−68.1%` total, first time under `8,000`)**; `not_built_yet`: `39`; `type_argument`: `73`; total diagnostics: **`8,074`**.
+  - **Test suite:** **`164 / 164`** passing (`blood check --all-errors`: `ok: check`).
+
 ## [v0.1.5] - 2026-12-28
 
 ### Added & Hardened
