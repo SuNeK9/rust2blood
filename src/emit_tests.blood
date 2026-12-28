@@ -1317,3 +1317,93 @@ test "e2e blood check wave 8b deferred let const_ cfg windows and fn bound" {
         check_emitted_pkg("wave8b_codegen_fixes", src)?
     }
 }
+
+test "emit wave 9 fails filter discard assign compound call nested lt dedup bounds std map wildcard enum" {
+    let src = """
+    pub enum TokenKind {
+        Whitespace,
+        Ident,
+    }
+    use TokenKind::*;
+
+    pub fn ret_unit_err() -> Result<i32, ()> {
+        Ok(1)
+    }
+
+    pub fn ret_str_err() -> Result<i32, str> {
+        Ok(1)
+    }
+
+    pub fn discard_assign(x: i32) {
+        _ = x + 1;
+    }
+
+    pub fn compound_call() {
+        s.lock() -= 1;
+    }
+
+    pub fn nested_lt(bounds: Vec<GenericBound<'b>>) -> ExitCode {
+        let _ = bounds;
+        let _s = String::new();
+        let _u = u128::from(5u64);
+        0
+    }
+
+    pub fn dedup_bounds<T: PartialEq + Eq>(x: T) -> T { x }
+
+    pub fn nested_slice_and_at(v: Option<(i32, i32, u8)>, items: &[i32]) -> bool {
+        let _ = if let Some((r, _, c @ (b'a' | b'b'))) = v { (r, c) } else { (0, 0) };
+        if let [item] = items { let _ = item; true } else { false }
+    }
+
+    pub fn use_wildcard_enum() -> TokenKind {
+        Whitespace
+    }
+    """
+    let out = transpile_source(src, TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert !out.code.contains("fails { () }")
+    assert !out.code.contains("fails { str }")
+    assert out.code.contains("let _ = x + 1")
+    assert out.code.contains("let _place_")
+    assert !out.code.contains("GenericBound<'b>")
+    assert out.code.contains("-> i32")
+    assert out.code.contains("(5).to_u64()")
+    assert !out.code.contains("Eq + Eq")
+    assert out.code.contains("T: Eq")
+    assert !out.code.contains(" @ ")
+    assert out.code.contains("items.len() == 1")
+    assert out.code.contains("TokenKind.Whitespace")
+}
+
+test "e2e blood check wave 9 exit code discard assign wildcard enum and dedup bounds" {
+    let src = """
+    pub enum Tok {
+        Space,
+        Word,
+    }
+    use Tok::*;
+
+    pub fn discard_val(x: i32) -> i32 {
+        _ = x + 1;
+        x
+    }
+
+    pub fn mk_tok() -> Tok {
+        Space
+    }
+
+    pub fn make_exit() -> ExitCode {
+        0
+    }
+
+    pub fn dedup_eq<T: PartialEq + Eq>(x: T) -> T { x }
+
+    pub fn check_single(items: &[i32]) -> bool {
+        if let [_item] = items { true } else { false }
+    }
+    """
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave9_check_fixes", src)?
+    }
+}

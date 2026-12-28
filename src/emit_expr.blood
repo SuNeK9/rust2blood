@@ -186,7 +186,6 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
                 ctx.out.push_str(escape_blood_ident(raw))
             }
             if subpat != NO_ID {
-                ctx.out.push_str(" @ ")
                 emit_pat(mut ctx, ast, sema, subpat)
             }
         }
@@ -315,18 +314,8 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
                 }
             }
         }
-        .Slice { elems } => {
-            ctx.out.push_byte('[')
-            for i in 0..elems.len {
-                if i > 0 {
-                    ctx.out.push_str(", ")
-                }
-                let idx = elems.start + i
-                if idx.to_u64() < ast.id_pool.len() {
-                    emit_pat(mut ctx, ast, sema, ast.id_pool[idx.to_u64()])
-                }
-            }
-            ctx.out.push_byte(']')
+        .Slice { elems: _ } => {
+            ctx.out.push_byte('_')
         }
         .Ref { is_mut: _, inner } => emit_pat(mut ctx, ast, sema, inner)
     }
@@ -462,9 +451,35 @@ pub fn emit_expr(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32) {
         .If { cond, then_br, else_br } => emit_if(mut ctx, ast, sema, cond, then_br, else_br)
         .IfLet { pat, scrutinee, then_br, else_br } => emit_if_let(mut ctx, ast, sema, pat, scrutinee, then_br, else_br)
         .IsPat { pat, scrutinee } => {
-            emit_expr(mut ctx, ast, sema, scrutinee)
-            ctx.out.push_str(" is ")
-            emit_pat(mut ctx, ast, sema, pat)
+            if pat != NO_ID && pat.to_u64() < ast.pats.len() && ast.pats[pat.to_u64()].kind is .Slice { elems } {
+                let has_rest = false
+                let fixed_len: u64 = 0
+                for j in 0..elems.len {
+                    let eidx = (elems.start + j).to_u64()
+                    if eidx < ast.id_pool.len() {
+                        let epid = ast.id_pool[eidx]
+                        if epid.to_u64() < ast.pats.len() && ast.pats[epid.to_u64()].kind is .Rest {
+                            has_rest = true
+                        } else {
+                            fixed_len += 1
+                        }
+                    }
+                }
+                ctx.out.push_byte('(')
+                emit_expr(mut ctx, ast, sema, scrutinee)
+                ctx.out.push_str(".len() ")
+                if has_rest {
+                    ctx.out.push_str(">= ")
+                } else {
+                    ctx.out.push_str("== ")
+                }
+                ctx.out.push_u64(fixed_len)
+                ctx.out.push_byte(')')
+            } else {
+                emit_expr(mut ctx, ast, sema, scrutinee)
+                ctx.out.push_str(" is ")
+                emit_pat(mut ctx, ast, sema, pat)
+            }
         }
         .While { label: _, cond, body } => emit_while(mut ctx, ast, sema, cond, body)
         .WhileLet { label: _, pat, scrutinee, body } => emit_while_let(mut ctx, ast, sema, pat, scrutinee, body)
@@ -691,7 +706,7 @@ priv fn emit_float_lit(mut ctx: EmitCtx, raw: str) {
     }
 }
 
-priv fn strip_str_continuations(raw: str) -> str {
+pub fn strip_str_continuations(raw: str) -> str {
     if !raw.contains("\\") {
         return raw.clone()
     }
@@ -872,7 +887,11 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
             }
         }
     } else {
-        ctx.out.push_str(escape_blood_ident(raw))
+        if ctx.wildcard_enum_variants.get_view(raw) is .Some(qname) {
+            ctx.out.push_str(qname)
+        } else {
+            ctx.out.push_str(escape_blood_ident(raw))
+        }
     }
 }
 
@@ -893,7 +912,14 @@ priv fn emit_unary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: UnOp, opera
 }
 
 priv fn emit_binary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: BinOp, lhs: u32, rhs: u32) {
-    emit_expr(mut ctx, ast, sema, lhs)
+    // Lower `_ = expr` to `let _ = expr` (Blood rejects bare `_ = expr`)
+    if op is .Assign && lhs != NO_ID && lhs.to_u64() < ast.exprs.len() {
+        if ast.exprs[lhs.to_u64()].kind is .Path { path, turbofish: _ } && span_str(ast.src, path) == "_" {
+            ctx.out.push_str("let _ = ")
+            emit_expr(mut ctx, ast, sema, rhs)
+            return
+        }
+    }
     let op_str = match op {
         .Add => " + "
         .Sub => " - "
@@ -925,6 +951,36 @@ priv fn emit_binary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: BinOp, lhs
         .ShlAssign => " <<= "
         .ShrAssign => " >>= "
     }
+    let is_compound = match op {
+        .AddAssign | .SubAssign | .MulAssign | .DivAssign | .RemAssign
+        | .BitAndAssign | .BitOrAssign | .BitXorAssign | .ShlAssign | .ShrAssign => true
+        _ => false
+    }
+    // Lower compound assignment on call result (`x.lock() -= 1`) via a local binding
+    if is_compound && lhs != NO_ID && lhs.to_u64() < ast.exprs.len() {
+        let lk = ast.exprs[lhs.to_u64()].kind
+        if lk is .Call { .. } || lk is .MethodCall { .. } {
+            let tmp = ctx.fresh_tmp("place")
+            ctx.out.push_str("{\n")
+            ctx.indent += 1
+            ctx.write_indent()
+            ctx.out.push_str("let ")
+            ctx.out.push_str(tmp)
+            ctx.out.push_str(" = ")
+            emit_expr(mut ctx, ast, sema, lhs)
+            ctx.out.push_byte('\n')
+            ctx.write_indent()
+            ctx.out.push_str(tmp)
+            ctx.out.push_str(op_str)
+            emit_expr(mut ctx, ast, sema, rhs)
+            ctx.out.push_byte('\n')
+            ctx.indent -= 1
+            ctx.write_indent()
+            ctx.out.push_byte('}')
+            return
+        }
+    }
+    emit_expr(mut ctx, ast, sema, lhs)
     ctx.out.push_str(op_str)
     emit_expr(mut ctx, ast, sema, rhs)
 }
@@ -1107,6 +1163,26 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
         }
         "iter::empty" | "std::iter::empty" | "core::iter::empty" => {
             ctx.out.push_str("[]")
+            return
+        }
+        "String::new" | "std::string::String::new" => {
+            ctx.out.push_str("\"\"")
+            return
+        }
+        "String::with_capacity" | "std::string::String::with_capacity" => {
+            ctx.out.push_str("std.text.Builder.new()")
+            return
+        }
+        "u128::from" => {
+            ctx.out.push_byte('(')
+            emit_arg_list(mut ctx, ast, sema, args, "")
+            ctx.out.push_str(").to_u64()")
+            return
+        }
+        "i128::from" => {
+            ctx.out.push_byte('(')
+            emit_arg_list(mut ctx, ast, sema, args, "")
+            ctx.out.push_str(").to_i64()")
             return
         }
         _ => {}
@@ -1566,6 +1642,62 @@ priv fn emit_if(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, cond: u32, then_br
 
 priv fn emit_if_let(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat: u32, scrutinee: u32, then_br: u32, else_br: u32) {
     ctx.out.push_str("if ")
+    if pat != NO_ID && pat.to_u64() < ast.pats.len() && ast.pats[pat.to_u64()].kind is .Slice { elems } {
+        let has_rest = false
+        let fixed: Vec<u32> = []
+        for j in 0..elems.len {
+            let eidx = (elems.start + j).to_u64()
+            if eidx < ast.id_pool.len() {
+                let epid = ast.id_pool[eidx]
+                if epid.to_u64() < ast.pats.len() && ast.pats[epid.to_u64()].kind is .Rest {
+                    has_rest = true
+                } else {
+                    fixed.push(epid)
+                }
+            }
+        }
+        emit_expr(mut ctx, ast, sema, scrutinee)
+        ctx.out.push_str(".len() ")
+        if has_rest {
+            ctx.out.push_str(">= ")
+        } else {
+            ctx.out.push_str("== ")
+        }
+        ctx.out.push_u64(fixed.len())
+        ctx.out.push_str(" {\n")
+        ctx.indent += 1
+        for fi in 0..fixed.len() {
+            let fpid = fixed[fi]
+            if fpid.to_u64() < ast.pats.len() {
+                if ast.pats[fpid.to_u64()].kind is .Ident { is_mut: _, is_ref: _, name, subpat: NO_ID } {
+                    let nm = span_str(ast.src, name)
+                    if nm != "_" {
+                        ctx.write_indent()
+                        ctx.out.push_str("let ")
+                        ctx.out.push_str(escape_blood_ident(nm))
+                        ctx.out.push_str(" = ")
+                        emit_expr(mut ctx, ast, sema, scrutinee)
+                        ctx.out.push_byte('[')
+                        ctx.out.push_u64(fi)
+                        ctx.out.push_str("]\n")
+                    }
+                }
+            }
+        }
+        emit_block_contents(mut ctx, ast, sema, then_br)
+        ctx.indent -= 1
+        ctx.write_indent()
+        ctx.out.push_byte('}')
+        if else_br != NO_ID {
+            ctx.out.push_str(" else {\n")
+            ctx.indent += 1
+            emit_block_contents(mut ctx, ast, sema, else_br)
+            ctx.indent -= 1
+            ctx.write_indent()
+            ctx.out.push_byte('}')
+        }
+        return
+    }
     emit_expr(mut ctx, ast, sema, scrutinee)
     ctx.out.push_str(" is ")
     emit_pat(mut ctx, ast, sema, pat)

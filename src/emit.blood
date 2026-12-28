@@ -45,6 +45,7 @@ pub struct EmitCtx {
     pub inline_mods: Set<str>
     pub emitted_fns: Set<str>
     pub fn_bound_substs: Map<str, str>
+    pub wildcard_enum_variants: Map<str, str>
     pub static_assert_counter: u64
     pub return_as_break: bool
     pub opts: TranspileOptions
@@ -68,6 +69,7 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         inline_mods: Set.new<str>()
         emitted_fns: Set.new<str>()
         fn_bound_substs: Map.new<str, str>()
+        wildcard_enum_variants: Map.new<str, str>()
         static_assert_counter: 0
         return_as_break: false
         opts: TranspileOptions {
@@ -170,7 +172,8 @@ pub fn EmitCtx.emit_type(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty_id: u3
         ctx.out.push_str("()")
         return
     }
-    let mapped = map_rust_type(ast, sema, ty_id)
+    let raw_mapped = map_rust_type(ast, sema, ty_id)
+    let mapped = strip_lifetimes_in_bound(raw_mapped)
     if mapped == "Self" && !ctx.current_self_ty.is_empty() {
         ctx.out.push_str(ctx.current_self_ty)
     } else if !ctx.current_self_ty.is_empty() && mapped.contains("Self") {
@@ -347,6 +350,7 @@ priv fn strip_assoc_in_bound(raw: str) -> str {
 priv fn strip_lifetime_bounds(bounds: str) -> str {
     let parts = bounds.split("+")
     let out = std.bytes.Bytes.with_capacity(bounds.len())
+    let seen = Set.new<str>()
     let count: u64 = 0
     for p in parts {
         let t = p.trim()
@@ -365,13 +369,17 @@ priv fn strip_lifetime_bounds(bounds: str) -> str {
         if ntrim.is_empty() || ntrim == "for" {
             continue
         }
-        if count > 0 {
-            out.push_str(" + ")
-        }
         let mapped = match ntrim {
             "PartialEq" => "Eq"
             "Display" => "Show"
             _ => ntrim.replace("::", ".")
+        }
+        if seen.contains(mapped) {
+            continue
+        }
+        seen.insert(mapped.clone())
+        if count > 0 {
+            out.push_str(" + ")
         }
         out.push_str(mapped)
         count += 1
@@ -1425,14 +1433,27 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
             }
         }
         if !sig_fails.is_empty() {
-            ctx.out.push_str(" fails { ")
-            for i in 0..sig_fails.len() {
-                if i > 0 {
-                    ctx.out.push_str(", ")
+            let valid_fails: Vec<str> = []
+            for ft in sig_fails {
+                let ft_t = ft.trim()
+                if !ft_t.is_empty() && ft_t != "()" && ft_t != "str" && ft_t != "bool"
+                    && ft_t != "i8" && ft_t != "i16" && ft_t != "i32" && ft_t != "i64"
+                    && ft_t != "u8" && ft_t != "u16" && ft_t != "u32" && ft_t != "u64"
+                    && ft_t != "f32" && ft_t != "f64"
+                    && !ft_t.starts_with("(") && !ft_t.starts_with("[") {
+                    valid_fails.push(ft_t)
                 }
-                ctx.out.push_str(sig_fails[i])
             }
-            ctx.out.push_str(" }")
+            if !valid_fails.is_empty() {
+                ctx.out.push_str(" fails { ")
+                for i in 0..valid_fails.len() {
+                    if i > 0 {
+                        ctx.out.push_str(", ")
+                    }
+                    ctx.out.push_str(valid_fails[i])
+                }
+                ctx.out.push_str(" }")
+            }
         }
         ctx.out.push_str(" {\n")
         ctx.out.push_str(rendered_body)
@@ -1613,6 +1634,31 @@ priv fn collect_ctx_items(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, item_id:
                         let idx = (md.items.start + i).to_u64()
                         if idx < ast.id_pool.len() {
                             collect_ctx_items(mut ctx, ast, sema, ast.id_pool[idx])
+                        }
+                    }
+                }
+            }
+        }
+        .Use(uid) => {
+            if uid.to_u64() < ast.uses.len() {
+                let up = span_str(ast.src, ast.uses[uid.to_u64()].path)
+                let ut = up.trim()
+                if ut.ends_with("::*") {
+                    let prefix_v: view str = ut[0..(ut.len() - 3)]
+                    let ename = strip_self_prefix(prefix_v.trim())
+                    for ei in 0..ast.enums.len() {
+                        let en = ast.enums[ei]
+                        if span_str(ast.src, en.name) == ename {
+                            for vi in 0..en.variants.len {
+                                let vidx = (en.variants.start + vi).to_u64()
+                                if vidx < ast.id_pool.len() {
+                                    let vid = ast.id_pool[vidx]
+                                    if vid.to_u64() < ast.variants.len() {
+                                        let vname = span_str(ast.src, ast.variants[vid.to_u64()].name)
+                                        ctx.wildcard_enum_variants.insert(vname.clone(), "${escape_blood_ident(ename)}.${escape_blood_ident(vname)}")
+                                    }
+                                }
+                            }
                         }
                     }
                 }

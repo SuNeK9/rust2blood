@@ -227,6 +227,11 @@ pub fn map_rust_prim(name: str) -> Option<str> {
         "char" => .Some("u32")
         "str" => .Some("str")
         "String" => .Some("str")
+        "ExitCode" => .Some("i32")
+        "Path" => .Some("str")
+        "PathBuf" => .Some("str")
+        "Formatter" => .Some("std.text.Builder")
+        "Chars" => .Some("std.text.Chars")
         _ => .None
     }
 }

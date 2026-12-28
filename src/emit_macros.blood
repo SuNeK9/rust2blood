@@ -386,7 +386,7 @@ priv fn emit_format_ids(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ids: Vec<u
     if fmt_id.to_u64() < ast.exprs.len() {
         let fe = ast.exprs[fmt_id.to_u64()]
         if fe.kind is .StrLit { span, is_raw: _ } {
-            let fmt_raw = span_str(ast.src, span)
+            let fmt_raw = strip_str_continuations(span_str(ast.src, span))
             let out = std.bytes.Bytes.with_capacity(fmt_raw.len() + 32)
             let arg_idx: u64 = 1
             let i: u64 = 0

@@ -254,6 +254,65 @@ pub fn ws_discover_rs_files(input_path: str) -> (str, Vec<str>) needs { std.sys.
     (root_dir, move rels)
 }
 
+priv fn is_test_rs_file(rel: str) -> bool {
+    rel == "tests.rs" || rel == "test.rs"
+        || rel.ends_with("/tests.rs") || rel.ends_with("/test.rs")
+        || rel.ends_with("_tests.rs") || rel.ends_with("_test.rs")
+        || rel.contains("/tests/") || rel.starts_with("tests/")
+}
+
+priv fn dedup_workspace_code(code: str, unit: str, mut seen_fns: Set<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(code.len())
+    let lines = code.lines()
+    for line in lines {
+        let trim = line.trim()
+        let fn_prefix = if trim.starts_with("pub fn ") {
+            "pub fn "
+        } else if trim.starts_with("priv fn ") {
+            "priv fn "
+        } else {
+            ""
+        }
+        if !fn_prefix.is_empty() {
+            let after: view str = trim[fn_prefix.len()..trim.len()]
+            let cut = after.len()
+            for k in 0..after.len() {
+                let b = after.byte(k)
+                if b == '(' || b == '<' || b == ' ' {
+                    cut = k
+                    break
+                }
+            }
+            let fname: view str = after[0..cut]
+            let fstr = fname.to_owned()
+            if !fstr.is_empty() && seen_fns.contains(fstr) {
+                let renamed = if fstr.contains(".") {
+                    fstr.replace(".", "_${unit}_")
+                } else {
+                    "${unit}_${fstr}"
+                }
+                let idx = line.find(fstr) catch { NotFound => line.len() }
+                if idx < line.len() {
+                    let pre: view str = line[0..idx]
+                    let post: view str = line[(idx + fstr.len())..line.len()]
+                    out.push_str(pre)
+                    out.push_str(renamed)
+                    out.push_str(post)
+                    out.push_byte('\n')
+                    seen_fns.insert(renamed)
+                    continue
+                }
+            }
+            if !fstr.is_empty() {
+                seen_fns.insert(fstr)
+            }
+        }
+        out.push_str(line)
+        out.push_byte('\n')
+    }
+    out.to_str() catch { std.Malformed => code.clone() }
+}
+
 pub fn run_workspace(
     input_path: str,
     out_dir: str,
@@ -269,9 +328,13 @@ pub fn run_workspace(
     let reports: Vec<WorkspaceFileReport> = []
     let total_translated: u64 = 0
     let total_blocked: u64 = 0
+    let seen_fns = Set.new<str>()
 
     for i in 0..rel_files.len() {
         let rel = rel_files[i]
+        if !opts.emit_tests && is_test_rs_file(rel) {
+            continue
+        }
         let abs = std.path.join(src_root, rel)
         let raw_unit = ws_strip_rs_ext(rel.replace("/", "_"))
         let unit = ws_sanitize_unit_name(raw_unit)
@@ -285,7 +348,8 @@ pub fn run_workspace(
             strict: opts.strict,
         }
         let result = transpile_source(move src, t_opts)
-        std.sys.write_text(blood_abs, result.code)?
+        let deduped = dedup_workspace_code(result.code, unit, mut seen_fns)
+        std.sys.write_text(blood_abs, deduped)?
         total_translated += result.translated_count
         total_blocked += result.blocked_count
         let status = if result.blocked_count == 0 && result.parse_errors.len() == 0 {
