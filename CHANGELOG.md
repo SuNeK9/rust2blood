@@ -2,6 +2,27 @@
 
 All notable changes to `rust2blood` are documented in this file.
 
+## [v0.1.8] - 2026-12-28
+
+### Added & Hardened
+- **RFC 3086 metavariable expressions & fragments (Wave 55):**
+  - `${ignore($var)}` / `${ignore(var)}` (emits zero tokens, participates in repetition length inference), `$$` literal `$` escape, two-token & single-token `$lt:lifetime`, Rust 2021 `$p:pat_param` (stops at top-level `|`), and bumped macro fuel (`65,536`) / output budget (`512 KiB`).
+- **Macro-defining macros & same-crate cross-file macros (Wave 55):**
+  - Pass 1b and `emit_item` parse and register `macro_rules!` and `pub macro` definitions emitted inside expanded item macros, and resolve non-exported sibling-module macros across files in the same crate via `strip_self_prefix`.
+- **Ecosystem vec & std macros (Waves 55–56):**
+  - `smallvec![...]` and `thin_vec![...]` lowered through the `vec!` emitter, and `std::thread_local! { ... }` lowered at item level (including `const { ... }` initializers, indexed in Pass 1) and inside function bodies (`{}`).
+- **Path & trait resolution (Wave 56):**
+  - Leading `self::` / `super::` stripping (`strip_rel_mod_prefix`) across `collapse_dep_crate_path`, types, struct literals, struct patterns, and paths (preserving bare `self` field accesses).
+  - RFC 2532 defaulted trait associated types (`trait T { type Extra = (); }`) collected from `.Trait` items and seeded before sibling/current `impl` overrides.
+  - 0-arg `<TypeParam>::<Assoc>::output()` lowered to `assert(false)` (matching `panic!`/`unreachable!`/`todo!`).
+- **Verified 79-crate `rust-lang/rust/compiler/` benchmark (`2,285` `.rs` files, `43 MB`, 12-core Linux host, zero `rustc`-specific code):**
+  - **Translated functions/items (`--no-tests`):** **`28,022` translated, only `232` blocked (`99.18%` of all `rustc` functions translated — `blocked` slashed `2,035 → 232`, `−88.6%`!)**.
+  - **Real-disk transpile time (auto `-j 12`):** **`1.68 s`** across all 79 crates (`1,651` non-test `.blood` files, `43 MB` Rust).
+  - **Unified `blood check --all-errors`:** **`9.4 s`** across all 79 crates.
+  - **`79 / 79` crates (`100.0%`):** `0` `syntax_error`, `0` `duplicate_definition`, `0` `unsupported_type`, `0` `unsupported_pattern`, `0` `region_escape_loop_control`, and `0` `priv`-qualified cross-file errors.
+  - **`unbound_name`:** `24,963` → **`7,889` (`−68.4%`, new all-time low even with `+2,340` newly translated function bodies since `v0.1.6`!)**; `not_built_yet`: `43`; `type_argument`: `78`; total diagnostics: **`8,010`**.
+  - **Test suite:** **`174 / 174`** passing (`blood check --all-errors`: `ok: check`).
+
 ## [v0.1.7] - 2026-12-28
 
 ### Added & Hardened
