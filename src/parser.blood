@@ -752,6 +752,11 @@ pub fn Parser.parse_type(mut p: Parser) -> u32 {
             let _ = p.bump()
             let _ = p.bump()
         }
+        // Skip optional `for<'a, ...>` HRTB binder (`dyn for<'a> FnOnce(...)`)
+        if p.peek_kind() is .KwFor && (p.peek_kind_at(1) is .Lt || p.peek_kind_at(1) is .Shl) {
+            let _ = p.bump()
+            let _ = p.parse_generics()
+        }
         let saved_pos = p.pos
         let fn_trait_match = false
         if p.peek_kind() is .Ident {

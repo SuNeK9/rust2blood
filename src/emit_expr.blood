@@ -201,7 +201,12 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
                 }
                 let idx = elems.start + i
                 if idx.to_u64() < ast.id_pool.len() {
-                    emit_pat(mut ctx, ast, sema, ast.id_pool[idx.to_u64()])
+                    let pid = ast.id_pool[idx.to_u64()]
+                    if pid.to_u64() < ast.pats.len() && ast.pats[pid.to_u64()].kind is .Rest {
+                        ctx.out.push_byte('_')
+                    } else {
+                        emit_pat(mut ctx, ast, sema, pid)
+                    }
                 }
             }
             ctx.out.push_byte(')')
@@ -350,15 +355,19 @@ pub fn emit_expr(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32) {
         .ByteLit { span } => emit_byte_or_char_lit(mut ctx, span_str(ast.src, span), true)
         .StrLit { span, is_raw } => emit_str_lit(mut ctx, span_str(ast.src, span), is_raw)
         .ByteStrLit { span } => {
-            ctx.out.push_str("std.bytes.of_str(")
             let raw = span_str(ast.src, span)
-            if raw.starts_with("b") && raw.len() > 1 {
-                let inner: view str = raw[1..raw.len()]
-                ctx.out.push_str(inner)
+            let inner: view str = if raw.starts_with("b") && raw.len() > 1 {
+                raw[1..raw.len()]
             } else {
-                ctx.out.push_str(raw)
+                raw
             }
-            ctx.out.push_byte(')')
+            if has_non_ascii_hex_escape(inner) {
+                emit_byte_str_as_array(mut ctx, inner)
+            } else {
+                ctx.out.push_str("std.bytes.of_str(")
+                ctx.out.push_str(inner)
+                ctx.out.push_byte(')')
+            }
         }
         .BoolLit { val } => {
             if val {
@@ -762,6 +771,61 @@ priv fn emit_str_lit(mut ctx: EmitCtx, raw: str, is_raw: bool) {
     }
 }
 
+priv fn has_non_ascii_hex_escape(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0
+    while i + 3 < n {
+        if s.byte(i) == '\\' && s.byte(i + 1) == 'x' {
+            let hi = s.byte(i + 2)
+            if (hi >= '8' && hi <= '9') || (hi >= 'a' && hi <= 'f') || (hi >= 'A' && hi <= 'F') {
+                return true
+            }
+            i += 4
+            continue
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn emit_byte_str_as_array(mut ctx: EmitCtx, s: str) {
+    let n = s.len()
+    let start: u64 = if n > 0 && s.byte(0) == '"' { 1 } else { 0 }
+    let end: u64 = if n > start && s.byte(n - 1) == '"' { n - 1 } else { n }
+    ctx.out.push_byte('[')
+    let count: u64 = 0
+    let i = start
+    while i < end {
+        if count > 0 {
+            ctx.out.push_str(", ")
+        }
+        let b = s.byte(i)
+        if b == '\\' && i + 1 < end {
+            let nb = s.byte(i + 1)
+            if nb == 'x' && i + 3 < end {
+                ctx.out.push_str("0x")
+                ctx.out.push_byte(s.byte(i + 2))
+                ctx.out.push_byte(s.byte(i + 3))
+                i += 4
+                count += 1
+                continue
+            }
+            if nb == 'n' { ctx.out.push_str("10"); i += 2; count += 1; continue }
+            if nb == 'r' { ctx.out.push_str("13"); i += 2; count += 1; continue }
+            if nb == 't' { ctx.out.push_str("9"); i += 2; count += 1; continue }
+            if nb == '0' { ctx.out.push_str("0"); i += 2; count += 1; continue }
+            ctx.out.push_u64(nb.to_u64())
+            i += 2
+            count += 1
+            continue
+        }
+        ctx.out.push_u64(b.to_u64())
+        i += 1
+        count += 1
+    }
+    ctx.out.push_byte(']')
+}
+
 priv fn clean_turbofish_str(s: str) -> str {
     let lt = s.find("<") catch { NotFound => s.len() }
     if lt >= s.len() {
@@ -789,8 +853,8 @@ priv fn clean_turbofish_str(s: str) -> str {
     if atrim == "_" || atrim.contains(", _") || atrim.contains("_,") || atrim.contains(" _ ") {
         return "${head}${tail}"
     }
-    // Strip `&` / `&mut` inside turbofish args
-    let cleaned = atrim.replace("&mut ", "").replace("&", "")
+    // Strip `&` / `&mut` inside turbofish args and map `String` -> `str`
+    let cleaned = atrim.replace("&mut ", "").replace("&", "").replace("String", "str")
     // Lower `[T; NON_LIT]` inside turbofish args to `Vec<T>`
     if cleaned.starts_with("[") && cleaned.ends_with("]") && cleaned.contains(";") {
         let inner: view str = cleaned[1..(cleaned.len() - 1)]
@@ -809,7 +873,7 @@ priv fn clean_turbofish_str(s: str) -> str {
 
 priv fn emit_path(mut ctx: EmitCtx, raw: str) {
     if raw == "self" {
-        ctx.out.push_str("val")
+        ctx.out.push_str(ctx.self_ident)
         return
     }
     if raw == "Self" && !ctx.current_self_ty.is_empty() {
@@ -1586,7 +1650,14 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
 
     let recv_ty = infer_expr_type(ast, sema, ctx.locals, receiver)
     let mkey = if !recv_ty.is_empty() { "${recv_ty}.${mraw}" } else { "" }
+    let wrap_recv = receiver != NO_ID && receiver.to_u64() < ast.exprs.len() && ast.exprs[receiver.to_u64()].kind is .StructLit { .. }
+    if wrap_recv {
+        ctx.out.push_byte('(')
+    }
     emit_expr(mut ctx, ast, sema, receiver)
+    if wrap_recv {
+        ctx.out.push_byte(')')
+    }
     ctx.out.push_byte('.')
     ctx.out.push_str(escape_blood_ident(mraw))
     ctx.out.push_byte('(')
@@ -2074,6 +2145,9 @@ priv fn emit_match(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, scrutinee: u32,
     emit_expr(mut ctx, ast, sema, scrutinee)
     ctx.out.push_str(" {\n")
     ctx.indent += 1
+    if arms.len == 0 {
+        ctx.push_line("_ => assert(false)")
+    }
     for i in 0..arms.len {
         let idx = arms.start + i
         if idx.to_u64() >= ast.id_pool.len() {

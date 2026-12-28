@@ -248,7 +248,20 @@ priv fn emit_matches_macro(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, body_st
     if args.len >= 1 && args.start.to_u64() < ast.id_pool.len() {
         emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
     } else {
-        ctx.out.push_str(expr_part.trim())
+        let esrc = expr_part.trim()
+        let etoks = lex(esrc)
+        let ep = Parser {
+            toks: etoks
+            pos: 0
+            ast: Ast.new(move esrc)
+            no_struct_lit: false
+        }
+        let parsed_e = ep.parse_expr(0)
+        if ep.ast.parse_errors.is_empty() && parsed_e != NO_ID {
+            emit_expr(mut ctx, ep.ast, sema, parsed_e)
+        } else {
+            ctx.out.push_str(expr_part.trim().replace("::", "."))
+        }
     }
     ctx.out.push_str(" {\n")
     ctx.indent += 1

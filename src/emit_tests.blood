@@ -1572,3 +1572,99 @@ test "e2e blood check wave 11 iter_lt hrtb_fn macro_fallback into_str" {
         check_emitted_pkg("wave11_check_fixes", src)?
     }
 }
+
+test "emit wave 12 tuple rest matches expr stray comma hrtb dyn byte str empty match val self dup assoc vecgraph" {
+    let src = """
+    pub struct Holder {
+        pub cb: Box<dyn for<'a> FnOnce(&'a u32) -> u32>,
+    }
+
+    pub struct Graph {
+        pub g: VecGraph<u32, true>,
+    }
+
+    pub fn tup_rest(p: (i32, i32, i32)) -> i32 {
+        let (a, ..) = p;
+        a
+    }
+
+    pub fn magic_bytes() -> [u8; 4] {
+        b"\\xDE\\xC0\\x17\\x0B"
+    }
+
+    pub fn empty_m(x: i32) {
+        match x {}
+    }
+
+    pub struct Stack { pub top: i32 }
+    impl Stack {
+        pub fn push(&mut self, val: i32) {
+            self.top = val;
+        }
+    }
+
+    pub trait Visitor {
+        type Result;
+        type Result;
+    }
+
+    pub fn cache_lt(d: CacheDecoder<'a, 'tcx>, f: Feed<'tcx, u32>) {
+        let _ = (d, f);
+    }
+
+    pub fn matches_ref(x: Option<i32>) -> bool {
+        matches!(&x, Some(1))
+    }
+
+    pub fn struct_recv() -> bool {
+        if (Stack { top: 1 }).top == 1 { true } else { false }
+    }
+    """
+    let out = transpile_source(src, TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("let (a, _) = p")
+    assert !out.code.contains("let (a, ..)")
+    assert out.code.contains("[0xDE, 0xC0, 0x17, 0x0B]")
+    assert out.code.contains("_ => assert(false)")
+    assert out.code.contains("mut this: Stack, val: i32")
+    assert out.code.contains("this.top = val")
+    assert out.code.contains("pub trait Visitor<Result>")
+    assert out.code.contains("CacheDecoder")
+    assert !out.code.contains("<, >")
+    assert out.code.contains("Feed<u32>")
+    assert !out.code.contains("<, u32>")
+    assert out.code.contains("VecGraph<u32>")
+    assert !out.code.contains("true>")
+    assert !out.code.contains("pub cb: for")
+}
+
+test "e2e blood check wave 12 tuple rest empty match val self and byte array" {
+    let src = """
+    pub fn tup_first(p: (i32, i32)) -> i32 {
+        let (a, ..) = p;
+        a
+    }
+
+    pub fn empty_match(x: i32) {
+        match x {}
+    }
+
+    pub struct BoxVal { pub top: i32 }
+    impl BoxVal {
+        pub fn set(&mut self, val: i32) {
+            self.top = val;
+        }
+    }
+
+    pub fn magic() -> [u8; 4] {
+        b"\\xDE\\xC0\\x17\\x0B"
+    }
+
+    pub fn matches_val(x: Option<i32>) -> bool {
+        matches!(x, Some(1))
+    }
+    """
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave12_check_fixes", src)?
+    }
+}

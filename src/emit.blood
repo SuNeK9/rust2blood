@@ -47,6 +47,7 @@ pub struct EmitCtx {
     pub fn_bound_substs: Map<str, str>
     pub wildcard_enum_variants: Map<str, str>
     pub static_assert_counter: u64
+    pub self_ident: str
     pub return_as_break: bool
     pub opts: TranspileOptions
 }
@@ -71,6 +72,7 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         fn_bound_substs: Map.new<str, str>()
         wildcard_enum_variants: Map.new<str, str>()
         static_assert_counter: 0
+        self_ident: "val"
         return_as_break: false
         opts: TranspileOptions {
             namespace_name: opts.namespace_name.clone()
@@ -290,7 +292,7 @@ pub fn emit_generics(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, range: IdRang
 }
 
 pub fn strip_lifetimes_in_bound(raw: str) -> str {
-    if !raw.contains("'") {
+    if !raw.contains("'") && !raw.contains("true") && !raw.contains("false") && !raw.contains("<,") && !raw.contains(",>") && !raw.contains("<>") {
         return raw.clone()
     }
     let out = std.bytes.Bytes.with_capacity(raw.len())
@@ -337,8 +339,13 @@ pub fn strip_lifetimes_in_bound(raw: str) -> str {
         i += 1
     }
     let s = out.to_str() catch { std.Malformed => raw.clone() }
-    // Clean up empty `<>` and trailing `,>`
-    s.replace(", >", ">").replace(",>", ">").replace("<>", "")
+    // Clean up empty `<>`, stray `<, `, `, ,`, trailing `,>`, and bool const-generic args
+    let prev = ""
+    while prev != s {
+        prev = s.clone()
+        s = s.replace("<, ", "<").replace("<,", "<").replace(", ,", ",").replace(",,", ",").replace(", >", ">").replace(",>", ">").replace(", true>", ">").replace(", false>", ">").replace("<>", "")
+    }
+    s
 }
 
 priv fn strip_assoc_in_bound(raw: str) -> str {
@@ -838,6 +845,7 @@ pub fn emit_trait_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, t_id: u32) 
     emit_vis(mut ctx, tr.vis)
     ctx.out.push_str("trait ")
     ctx.out.push_str(tname)
+    let seen_tp = Set.new<str>()
     if tr.generics.len > 0 || !assoc_types.is_empty() {
         ctx.out.push_byte('<')
         let wrote: u64 = 0
@@ -854,13 +862,22 @@ pub fn emit_trait_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, t_id: u32) 
             if gp.is_const {
                 continue
             }
+            let tp_name = escape_blood_ident(span_str(ast.src, gp.name))
+            if seen_tp.contains(tp_name) {
+                continue
+            }
+            seen_tp.insert(tp_name.clone())
             if wrote > 0 {
                 ctx.out.push_str(", ")
             }
-            ctx.out.push_str(escape_blood_ident(span_str(ast.src, gp.name)))
+            ctx.out.push_str(tp_name)
             wrote += 1
         }
         for at in assoc_types {
+            if seen_tp.contains(at) {
+                continue
+            }
+            seen_tp.insert(at.clone())
             if wrote > 0 {
                 ctx.out.push_str(", ")
             }
@@ -1053,23 +1070,29 @@ priv fn emit_param_list(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, params: Id
         let p = ast.params[pid.to_u64()]
         match p.kind {
             .SelfVal => {
-                ctx.out.push_str("val: ")
+                ctx.out.push_str(ctx.self_ident)
+                ctx.out.push_str(": ")
                 ctx.out.push_str(self_ty)
                 ctx.locals.insert("self", self_ty.clone())
             }
             .SelfRef => {
-                ctx.out.push_str("val: ")
+                ctx.out.push_str(ctx.self_ident)
+                ctx.out.push_str(": ")
                 ctx.out.push_str(self_ty)
                 ctx.locals.insert("self", self_ty.clone())
             }
             .SelfMutRef => {
-                ctx.out.push_str("mut val: ")
+                ctx.out.push_str("mut ")
+                ctx.out.push_str(ctx.self_ident)
+                ctx.out.push_str(": ")
                 ctx.out.push_str(self_ty)
                 ctx.locals.insert("self", self_ty.clone())
                 ctx.mut_vars.insert("self")
             }
             .SelfMutVal => {
-                ctx.out.push_str("mut val: ")
+                ctx.out.push_str("mut ")
+                ctx.out.push_str(ctx.self_ident)
+                ctx.out.push_str(": ")
                 ctx.out.push_str(self_ty)
                 ctx.locals.insert("self", self_ty.clone())
                 ctx.mut_vars.insert("self")
@@ -1350,6 +1373,21 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     ctx.locals = Map.new<str, str>()
     ctx.mut_vars = Set.new<str>()
     ctx.fn_bound_substs = Map.new<str, str>()
+    let saved_self_ident = ctx.self_ident.clone()
+    let has_val_param = false
+    for pi in 0..fn_d.params.len {
+        let pidx = (fn_d.params.start + pi).to_u64()
+        if pidx < ast.id_pool.len() {
+            let pid = ast.id_pool[pidx]
+            if pid.to_u64() < ast.params.len() && ast.params[pid.to_u64()].kind is .Normal {
+                if span_str(ast.src, ast.params[pid.to_u64()].name) == "val" {
+                    has_val_param = true
+                    break
+                }
+            }
+        }
+    }
+    ctx.self_ident = if has_val_param && !owner_ty.is_empty() { "this" } else { "val" }
     for gi in 0..fn_d.generics.len {
         let gidx = (fn_d.generics.start + gi).to_u64()
         if gidx < ast.id_pool.len() {
@@ -1397,10 +1435,11 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     ctx.out = saved_main_out
     ctx.indent = saved_indent
     ctx.current_self_ty = saved_self
-
     if !ctx.blocked_reason.is_empty() {
         let reason = ctx.blocked_reason.clone()
-        return emit_stub_fn(mut ctx, ast, sema, fn_d, raw_name, blood_name, owner_ty, owner_generics, is_pub, is_abi_numeric, line, reason)
+        let rep = emit_stub_fn(mut ctx, ast, sema, fn_d, raw_name, blood_name, owner_ty, owner_generics, is_pub, is_abi_numeric, line, reason)
+        ctx.self_ident = saved_self_ident
+        return rep
     }
 
     ctx.push_doc(ast, fn_d.doc)
@@ -1510,6 +1549,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
         ctx.out.push_str("}\n\n")
     }
 
+    ctx.self_ident = saved_self_ident
     FnReport {
         rust_name: raw_name
         blood_name
