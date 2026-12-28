@@ -3123,20 +3123,58 @@ priv fn flatten_bound_paths(ctx: EmitCtx, bound: str) -> str {
     out.to_str() catch { std.Malformed => norm }
 }
 
+priv fn has_single_colon(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == ':' {
+            if i + 1 < n && s.byte(i + 1) == ':' {
+                i += 2
+                continue
+            }
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
 priv fn first_clean_trait_bound(raw: str) -> str {
     let parts = raw.split("+")
     for pi in 0..parts.len() {
-        let p = strip_lifetimes_in_bound(parts[pi].trim())
-        if p.is_empty() || p.starts_with("'") || p.starts_with("?") {
+        let p0 = parts[pi].trim()
+        if p0.is_empty() || p0.starts_with("'") || p0.starts_with("?") {
             continue
         }
-        let base = strip_generic_args(p)
-        if base == "Copy" || base == "Clone" || base == "Send" || base == "Sync"
-            || base == "Sized" || base == "Unpin" || base == "Debug" || base == "Display"
-            || base == "Default" || base == "Hash" || base == "PartialEq" || base == "Eq"
-            || base == "PartialOrd" || base == "Ord" || base == "Any"
-        {
+        if p0.starts_with("for<") || p0.starts_with("for <") || p0.starts_with("for ") {
+            let gt = p0.find(">") catch { NotFound => p0.len() }
+            if gt + 1 < p0.len() {
+                let rest_v: view str = p0[(gt + 1)..p0.len()]
+                p0 = rest_v.trim()
+            } else {
+                continue
+            }
+        }
+        if p0.contains("=") || has_single_colon(p0) {
             continue
+        }
+        let p = strip_lifetimes_in_bound(p0)
+        if p.is_empty() || p.starts_with("for ") || p.starts_with("for<") {
+            continue
+        }
+        let base = strip_self_prefix(strip_generic_args(p))
+        match base {
+            "Copy" | "Clone" | "Send" | "Sync" | "Sized" | "Unpin"
+            | "Debug" | "Display" | "Default" | "Hash" | "Any" | "Drop"
+            | "PartialEq" | "Eq" | "PartialOrd" | "Ord"
+            | "Write" | "Read" | "BufRead" | "Seek" | "Error"
+            | "AsRef" | "AsMut" | "Borrow" | "BorrowMut" | "Deref" | "DerefMut"
+            | "From" | "Into" | "TryFrom" | "TryInto"
+            | "Iterator" | "IntoIterator" | "DoubleEndedIterator" | "ExactSizeIterator" | "FusedIterator"
+            | "Extend" | "FromIterator"
+            | "Fn" | "FnMut" | "FnOnce"
+            | "ToOwned" | "ToString" | "FromStr" => continue
+            _ => {}
         }
         if is_clean_blood_trait_bound(p) {
             return p

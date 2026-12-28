@@ -3906,3 +3906,42 @@ test "emit and e2e blood check wave 62 where bounds iife closure nested struct l
         check_emitted_pkg("wave62_where_iife_nested_ptr_core_macros", src)?
     }
 }
+
+test "emit and e2e blood check wave 62b hrtb assoc bound and std write skipped" {
+    let src = """
+    pub trait MyTrait {
+        fn run(&self) -> i32;
+    }
+
+    pub fn hrtb_fn<L>(x: L) -> i32
+    where
+        L: for<'a> MyTrait,
+    {
+        x.run()
+    }
+
+    pub fn assoc_iter_fn<I>(x: I) -> I
+    where
+        I: IntoIterator<Item: AsRef<str>>,
+    {
+        x
+    }
+
+    pub fn writer_fn<W>(w: W) -> W
+    where
+        W: std::io::Write,
+    {
+        w
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("pub fn hrtb_fn<L: MyTrait>")
+    assert !out.code.contains("for MyTrait")
+    assert !out.code.contains("IntoIterator")
+    assert !out.code.contains("Write")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave62b_hrtb_assoc_std_write", src)?
+    }
+}
