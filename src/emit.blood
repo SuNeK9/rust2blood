@@ -520,6 +520,85 @@ priv fn emit_enum_discriminant_helpers(mut ctx: EmitCtx, ast: Ast, sema: SemaRes
     ctx.out.push_str("}\n\n")
 }
 
+priv fn const_wide_int_kind(ast: Ast, ty_id: u32) -> i32 {
+    if ty_id == NO_ID || ty_id.to_u64() >= ast.tys.len() {
+        return 0
+    }
+    match ast.tys[ty_id.to_u64()].kind {
+        .Path { path, args: _ } => {
+            let raw = span_str(ast.src, path)
+            let seg = strip_self_prefix(raw)
+            if seg == "u128" {
+                1
+            } else if seg == "i128" {
+                2
+            } else {
+                0
+            }
+        }
+        _ => 0
+    }
+}
+
+priv fn eval_const_wide_pair(ast: Ast, expr_id: u32, wide_kind: i32) -> Option<(u64, u64)> {
+    let cur = expr_id
+    let is_neg = false
+    let depth: u64 = 0
+    while cur != NO_ID && cur.to_u64() < ast.exprs.len() && depth < 16 {
+        let e = ast.exprs[cur.to_u64()]
+        match e.kind {
+            .Paren { inner } => {
+                cur = inner
+                depth += 1
+            }
+            .Unary { op, operand } => {
+                if op is .Neg {
+                    is_neg = !is_neg
+                    cur = operand
+                    depth += 1
+                } else {
+                    return .None
+                }
+            }
+            .IntLit { span } => {
+                let parsed = parse_u128_lit(span_str(ast.src, span))
+                if !parsed.valid {
+                    return .None
+                }
+                if wide_kind == 1 {
+                    if !is_neg && parsed.exceeds_u64 {
+                        return .Some((parsed.lo, parsed.hi))
+                    }
+                    return .None
+                }
+                if is_neg {
+                    if parsed.hi != 0 || parsed.lo > 0x8000000000000000 {
+                        return .Some(negate_u128(parsed.lo, parsed.hi))
+                    }
+                    return .None
+                }
+                if parsed.hi != 0 || parsed.lo > 0x7fffffffffffffff {
+                    return .Some((parsed.lo, parsed.hi))
+                }
+                return .None
+            }
+            .Path { path, turbofish: _ } => {
+                if is_neg {
+                    return .None
+                }
+                match span_str(ast.src, path) {
+                    "u128::MAX" => return .Some((0xffffffffffffffff, 0xffffffffffffffff))
+                    "i128::MAX" => return .Some((0xffffffffffffffff, 0x7fffffffffffffff))
+                    "i128::MIN" => return .Some((0x0, 0x8000000000000000))
+                    _ => return .None
+                }
+            }
+            _ => return .None
+        }
+    }
+    .None
+}
+
 pub fn emit_const_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, c_id: u32) {
     if c_id.to_u64() >= ast.consts.len() {
         return
@@ -531,6 +610,30 @@ pub fn emit_const_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, c_id: u32) 
         "${ctx.current_self_ty}_${raw_name}"
     } else {
         escape_blood_ident(raw_name)
+    }
+    if cd.ty != NO_ID && cd.value != NO_ID {
+        let wide_kind = const_wide_int_kind(ast, cd.ty)
+        if wide_kind != 0 {
+            if eval_const_wide_pair(ast, cd.value, wide_kind) is .Some(pair) {
+                let (lo, hi) = pair
+                ctx.push_line("// Note: 128-bit constant lowered losslessly to (lo, hi)")
+                ctx.diag("128-bit constant '${raw_name}' lowered losslessly to (lo: u64, hi: u64)")
+                ctx.write_indent()
+                if !ctx.current_self_ty.is_empty() && cd.vis is .Private {
+                    ctx.out.push_str("pub ")
+                } else {
+                    emit_vis(mut ctx, cd.vis)
+                }
+                ctx.out.push_str("const ")
+                ctx.out.push_str(cname)
+                ctx.out.push_str(": (u64, u64) = (")
+                push_u64_hex(mut ctx.out, lo)
+                ctx.out.push_str(", ")
+                push_u64_hex(mut ctx.out, hi)
+                ctx.out.push_str(")\n\n")
+                return
+            }
+        }
     }
     ctx.write_indent()
     if !ctx.current_self_ty.is_empty() && cd.vis is .Private {

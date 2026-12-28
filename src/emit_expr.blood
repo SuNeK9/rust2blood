@@ -391,7 +391,15 @@ priv fn emit_byte_lit(mut ctx: EmitCtx, raw: str) {
     }
 }
 
-priv fn emit_int_lit(mut ctx: EmitCtx, raw: str) {
+/// Parsed 128-bit unsigned integer value split into low and high 64-bit words.
+pub struct U128Parts {
+    pub valid: bool
+    pub exceeds_u64: bool
+    pub lo: u64
+    pub hi: u64
+}
+
+priv fn int_lit_body_end(raw: str) -> u64 {
     let end = raw.len()
     let suffixes = ["usize", "isize", "u128", "i128", "u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8"]
     for sfx in suffixes {
@@ -402,6 +410,109 @@ priv fn emit_int_lit(mut ctx: EmitCtx, raw: str) {
     }
     while end > 0 && raw.byte(end - 1) == '_' {
         end -= 1
+    }
+    end
+}
+
+pub fn parse_u128_lit(raw: str) -> U128Parts {
+    let end = int_lit_body_end(raw)
+    let start: u64 = 0
+    let base: u64 = 10
+    if end >= 2 && raw.byte(0) == '0' {
+        let b1 = raw.byte(1)
+        if b1 == 'x' || b1 == 'X' {
+            base = 16
+            start = 2
+        } else if b1 == 'b' || b1 == 'B' {
+            base = 2
+            start = 2
+        } else if b1 == 'o' || b1 == 'O' {
+            base = 8
+            start = 2
+        }
+    }
+    let lo: u64 = 0
+    let hi: u64 = 0
+    let saw_digit = false
+    for i in start..end {
+        let c = raw.byte(i)
+        if c == '_' {
+            continue
+        }
+        let digit: u64 = if c >= '0' && c <= '9' {
+            (c - '0').to_u64()
+        } else if c >= 'a' && c <= 'f' {
+            (c - 'a').to_u64() + 10
+        } else if c >= 'A' && c <= 'F' {
+            (c - 'A').to_u64() + 10
+        } else {
+            return U128Parts { valid: false, exceeds_u64: false, lo: 0, hi: 0 }
+        }
+        if digit >= base {
+            return U128Parts { valid: false, exceeds_u64: false, lo: 0, hi: 0 }
+        }
+        saw_digit = true
+        let new_lo_mul = lo.wrapping_mul(base)
+        let lo_carry = lo.mul_hi(base)
+        if hi.mul_hi(base) != 0 {
+            return U128Parts { valid: false, exceeds_u64: true, lo: 0, hi: 0 }
+        }
+        let new_hi_mul = hi.wrapping_mul(base)
+        let (new_lo, add_c1) = new_lo_mul.carrying_add(digit, false)
+        let (new_hi, add_c2) = new_hi_mul.carrying_add(lo_carry, add_c1)
+        if add_c2 {
+            return U128Parts { valid: false, exceeds_u64: true, lo: 0, hi: 0 }
+        }
+        lo = new_lo
+        hi = new_hi
+    }
+    if !saw_digit {
+        return U128Parts { valid: false, exceeds_u64: false, lo: 0, hi: 0 }
+    }
+    U128Parts { valid: true, exceeds_u64: hi != 0, lo, hi }
+}
+
+pub fn negate_u128(lo: u64, hi: u64) -> (u64, u64) {
+    let zero: u64 = 0
+    let neg_lo = zero.wrapping_sub(lo)
+    let neg_hi = if lo == 0 {
+        zero.wrapping_sub(hi)
+    } else {
+        std.u64.MAX - hi
+    }
+    (neg_lo, neg_hi)
+}
+
+pub fn push_u64_hex(mut buf: std.bytes.Bytes, v: u64) {
+    buf.push_str("0x")
+    if v == 0 {
+        buf.push_byte('0')
+        return
+    }
+    let hex_digits = "0123456789abcdef"
+    let started = false
+    let shift: u64 = 60
+    loop {
+        let nibble = (v >> shift) & 0xf
+        if nibble != 0 || started || shift == 0 {
+            started = true
+            buf.push_byte(hex_digits.byte(nibble))
+        }
+        if shift == 0 {
+            break
+        }
+        shift -= 4
+    }
+}
+
+priv fn emit_int_lit(mut ctx: EmitCtx, raw: str) {
+    let end = int_lit_body_end(raw)
+    let parsed = parse_u128_lit(raw)
+    if parsed.exceeds_u64 {
+        ctx.mark_unsupported("128-bit integer literal exceeds Blood 64-bit range")
+        ctx.diag("128-bit integer literal exceeds Blood 64-bit range: ${raw}")
+        ctx.out.push_byte('0')
+        return
     }
     let body: view str = raw[0..end]
     ctx.out.push_str(body)
@@ -469,6 +580,13 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
         "u32::MIN" => { ctx.out.push_str("std.u32.MIN"); return }
         "u64::MAX" => { ctx.out.push_str("std.u64.MAX"); return }
         "u64::MIN" => { ctx.out.push_str("std.u64.MIN"); return }
+        "u128::MAX" => {
+            ctx.mark_unsupported("u128::MAX exceeds Blood 64-bit integer range")
+            ctx.diag("u128::MAX exceeds Blood 64-bit integer range")
+            ctx.out.push_byte('0')
+            return
+        }
+        "u128::MIN" => { ctx.out.push_byte('0'); return }
         "usize::MAX" => { ctx.out.push_str("std.u64.MAX"); return }
         "usize::MIN" => { ctx.out.push_str("std.u64.MIN"); return }
         "i8::MAX" => { ctx.out.push_str("std.i8.MAX"); return }
@@ -479,6 +597,18 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
         "i32::MIN" => { ctx.out.push_str("std.i32.MIN"); return }
         "i64::MAX" => { ctx.out.push_str("std.i64.MAX"); return }
         "i64::MIN" => { ctx.out.push_str("std.i64.MIN"); return }
+        "i128::MAX" => {
+            ctx.mark_unsupported("i128::MAX exceeds Blood 64-bit integer range")
+            ctx.diag("i128::MAX exceeds Blood 64-bit integer range")
+            ctx.out.push_byte('0')
+            return
+        }
+        "i128::MIN" => {
+            ctx.mark_unsupported("i128::MIN exceeds Blood 64-bit integer range")
+            ctx.diag("i128::MIN exceeds Blood 64-bit integer range")
+            ctx.out.push_byte('0')
+            return
+        }
         "isize::MAX" => { ctx.out.push_str("std.i64.MAX"); return }
         "isize::MIN" => { ctx.out.push_str("std.i64.MIN"); return }
         "f64::INFINITY" => { ctx.out.push_str("(1.0 / 0.0)"); return }

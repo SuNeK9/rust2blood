@@ -602,3 +602,44 @@ test "e2e blood check issue 12 qualified trait path expr" {
         check_emitted_pkg("issue12_qualified_path", src)?
     }
 }
+
+test "e2e blood check issue 13 u128 i128 wide constants and literals" {
+    let src = """
+    pub const ASCII_START: u128 = 0x7fffffe07fffffe0000000000000000;
+    pub const DEC_MAX: u128 = 340282366920938463463374607431768211455;
+    pub const BIN_WIDE: u128 = 0b1_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000;
+    pub const NEG_I128_MIN: i128 = -170141183460469231731687303715884105728;
+    pub const SMALL_U128: u128 = 42;
+    pub const SMALL_I128: i128 = -7;
+    pub const MAX_U128: u128 = u128::MAX;
+    pub const MIN_U128: u128 = u128::MIN;
+    pub const MAX_I128: i128 = i128::MAX;
+    pub const MIN_I128: i128 = i128::MIN;
+
+    pub fn wide_in_body() -> u128 {
+        0x7fffffe07fffffe0000000000000000
+    }
+
+    pub fn max_in_body() -> u128 {
+        u128::MAX
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("pub const ASCII_START: (u64, u64) = (0x0, 0x7fffffe07fffffe)")
+    assert out.code.contains("pub const DEC_MAX: (u64, u64) = (0xffffffffffffffff, 0xffffffffffffffff)")
+    assert out.code.contains("pub const BIN_WIDE: (u64, u64) = (0x0, 0x1)")
+    assert out.code.contains("pub const NEG_I128_MIN: (u64, u64) = (0x0, 0x8000000000000000)")
+    assert out.code.contains("pub const SMALL_U128: u64 = 42")
+    assert out.code.contains("pub const SMALL_I128: i64 = -7")
+    assert out.code.contains("pub const MAX_U128: (u64, u64) = (0xffffffffffffffff, 0xffffffffffffffff)")
+    assert out.code.contains("pub const MIN_U128: u64 = 0")
+    assert out.code.contains("pub const MAX_I128: (u64, u64) = (0xffffffffffffffff, 0x7fffffffffffffff)")
+    assert out.code.contains("pub const MIN_I128: (u64, u64) = (0x0, 0x8000000000000000)")
+    assert out.blocked_count == 2
+    assert !out.code.contains("u128.MAX")
+    assert !out.code.contains("u64 = 0x7fffffe07fffffe0000000000000000")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue13_wide_u128", src)?
+    }
+}
