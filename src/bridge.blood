@@ -1397,7 +1397,23 @@ pub fn build_bridge_dir(
     cmd_static.cwd = out_dir.clone()
     let _out1 = std.sys.Process.run(cmd_static)?
     let cmd_shared = std.sys.command("blood")
-    cmd_shared.args = ["build", ns.clone(), "--release", "--emit", "cdylib", "--emit-header", header_path, "-o", shared_path]
+    cmd_shared.args = ["build", ns.clone(), "--release", "--emit", "cdylib", "--emit-header", header_path.clone(), "-o", shared_path]
     cmd_shared.cwd = out_dir.clone()
     let _out2 = std.sys.Process.run(cmd_shared)?
+    let header_text = std.sys.Fs.read_text(header_path) catch {
+        std.Malformed { .. } => fail BridgeError { message: "bridge.h is not valid UTF-8" }
+        std.sys.IoError { .. } => fail BridgeError { message: "failed to read bridge.h" }
+    }
+    let exports_text = std.sys.Fs.read_text(std.path.join(out_dir, "exports.blood")) catch {
+        std.Malformed { .. } => ""
+        std.sys.IoError { .. } => ""
+    }
+    let fns = parse_bridge_signatures(port_text, false)?
+    let batch_fns: Vec<str> = []
+    for i in 0..fns.len() {
+        if exports_text.contains("@export(\"ba_${fns[i].name}_batch\")") {
+            batch_fns.push(fns[i].name.clone())
+        }
+    }
+    check_generated_header(header_text, fns, batch_fns)?
 }

@@ -46,7 +46,7 @@ Run the head-to-head benchmark suite comparing `rust2blood` against `ba.py trans
 python3 benches/run_bench.py --r2b ./rust2blood
 ```
 
-Measured results (Linux x86_64, `runs=7`, release `rust2blood` built with `blood 0.0.25 --release` vs `python3 ba.py`):
+Measured results (host `Linux 7.4.0`, `AMD Ryzen 5 7600 6-Core Processor`, `runs=7`, release `rust2blood` built with `blood 0.0.25 --release` vs `python3 ba.py`):
 
 | Fixture | LOC | Bytes | `rust2blood` median | `ba.py translate` median | `ba.py translate --ast` |
 |---|---:|---:|---:|---:|---|
@@ -54,5 +54,19 @@ Measured results (Linux x86_64, `runs=7`, release `rust2blood` built with `blood
 | `medium_module` | 139 | 2,685 | **4.461 ms** (31,159 LOC/s) | FAIL (unsupported syntax) | FAIL (no Tree-sitter) |
 | `large_numeric_2201loc` | 2,201 | 34,895 | **6.328 ms** (347,819 LOC/s) | FAIL | FAIL (no Tree-sitter) |
 
-`rust2blood` is **11.9x faster** than `ba.py translate` on `small_numeric` and processes 2,201 LOC in **6.3 ms** (~348k LOC/s) with zero Python or Tree-sitter dependencies.
+In-process throughput (`rust2blood bench /tmp/large_numeric.rs --iters 100`): **142.68 ms** for 100 iterations of 2,199 lines (**1,541,947 LOC/s**, 200 functions translated per iteration).
+
+### Live Verification Summary
+
+- `rust2blood translate benches/small_numeric.rs /tmp/out_small --package --check --json` -> `translated: 8, blocked: 0, parse_errors: 0`, `blood check` passed.
+- `rust2blood translate benches/small_numeric.rs /tmp/out_verify --verify --count 32 --seed 42 --json` -> `{"passed":true,"verified_fns":8,"total_samples":256}` against `rustc 1.95.0 -C overflow-checks=yes`.
+- `rust2blood translate /tmp/safe_edges.rs /tmp/out_safe_edges --verify --edges --count 32 --seed 42 --json` -> `{"passed":true,"verified_fns":2,"total_samples":64}` (`f64::MIN`, `f64::MAX`, `-0.0`, `MIN_POSITIVE`, `0.5`, `INFINITY`, `NEG_INFINITY`, `i64::MIN`, `i64::MAX`).
+- `rust2blood translate /tmp/large_numeric.rs /tmp/out_large --package --check --json` -> `translated: 200, blocked: 0, parse_errors: 0`, `blood check` passed.
+- `rust2blood workspace /tmp/ws_src /tmp/ws_out --namespace wsdemo --check --json` -> `total_files: 3, total_translated: 3, total_blocked: 0, check_ok: true`.
+
+### Known Limits
+
+- `--edges` on unchecked integer arithmetic like `add_i32(i32::MIN, i32::MIN)` panics inside `rustc -C overflow-checks=yes` on the Rust reference side.
+- `benches/medium_module.rs` translates 15/15 functions with 0 parse errors, but `blood check` currently rejects byte-character literals (`b'0'`) emitted verbatim in `match` range guards.
+
 
