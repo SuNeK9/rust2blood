@@ -974,3 +974,34 @@ test "e2e wave 42 pat alias foreign impl and enum self use" {
         assert ws_rep.check_ok
     }
 }
+
+test "e2e wave 42b qualified generic alias never reexpands and resolves fn value" {
+    provide { std.sys.Host } {
+        let base = "/tmp/r2b_wave42b_ws_test"
+        let in_dir = "${base}/in"
+        let out_dir = "${base}/out"
+        let a_src = "${in_dir}/crate_a/src"
+        let b_src = "${in_dir}/crate_b/src"
+        let c_src = "${in_dir}/crate_c/src"
+        std.sys.Fs.make_dir_all(a_src) catch { _ => {} }
+        std.sys.Fs.make_dir_all(b_src) catch { _ => {} }
+        std.sys.Fs.make_dir_all(c_src) catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[workspace]\nmembers = [\"crate_a\", \"crate_b\", \"crate_c\"]\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_a/Cargo.toml", "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\n") catch { _ => {} }
+        std.sys.write_text("${a_src}/lib.rs", "pub struct Binder<C, T> { pub c: C, pub t: T }\nimpl<C, T> Binder<C, T> { pub fn dummy(t: i32) -> i32 { t } pub fn id(x: i32) -> i32 { x } }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_b/Cargo.toml", "[package]\nname = \"crate_b\"\nversion = \"0.1.0\"\n[dependencies]\ncrate_a = { path = \"../crate_a\" }\n") catch { _ => {} }
+        std.sys.write_text("${b_src}/lib.rs", "pub struct Ctx {}\npub type Binder<T> = crate_a::Binder<Ctx, T>;\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_c/Cargo.toml", "[package]\nname = \"crate_c\"\nversion = \"0.1.0\"\n[dependencies]\ncrate_a = { path = \"../crate_a\" }\ncrate_b = { path = \"../crate_b\" }\n") catch { _ => {} }
+        std.sys.write_text("${c_src}/lib.rs", "pub struct Holder { pub items: Vec<crate_b::Binder<i32>> }\npub fn make() -> i32 { crate_b::Binder::dummy(1) }\npub fn mapped(xs: Vec<i32>) -> Vec<i32> { xs.into_iter().map(crate_b::Binder::id).collect() }\n") catch { _ => {} }
+
+        let ws_rep = run_workspace(in_dir, out_dir, WorkspaceOptions {
+            namespace_name: "ws_root",
+            check: true,
+        }) catch { _ => { assert false; return } }
+        let code_c = std.sys.Fs.read_text("${out_dir}/crate_c/src/lib.blood") catch { _ => "" }
+        assert code_c.contains("crate_a.Binder<crate_b.Ctx, i32>")
+        assert !code_c.contains("crate_b.Binder<crate_b.Ctx, crate_b.Ctx>")
+        assert code_c.contains("crate_a.Binder.dummy(1)")
+        assert code_c.contains("crate_a.Binder.id")
+    }
+}

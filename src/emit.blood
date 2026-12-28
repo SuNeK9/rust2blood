@@ -2608,15 +2608,31 @@ priv fn strip_self_crate_prefix(ctx: EmitCtx, s: str) -> str {
 }
 
 pub fn resolve_alias_base(ctx: EmitCtx, name: str) -> str {
-    let rhs = if ctx.non_generic_aliases.get_view(name) is .Some(ng) {
+    let lookup_name = name.clone()
+    let rhs = if ctx.non_generic_aliases.get_view(lookup_name) is .Some(ng) {
         ng.to_owned()
-    } else if ctx.generic_aliases.get_view(name) is .Some(ga) {
+    } else if ctx.generic_aliases.get_view(lookup_name) is .Some(ga) {
         ga.rhs.clone()
+    } else if !lookup_name.contains(".") {
+        let q_own = if ctx.dep_imports.get_view(lookup_name) is .Some(qimp) { qimp.to_owned() } else { "" }
+        if !q_own.is_empty() {
+            if ctx.non_generic_aliases.get_view(q_own) is .Some(ng2) {
+                lookup_name = q_own.clone()
+                ng2.to_owned()
+            } else if ctx.generic_aliases.get_view(q_own) is .Some(ga2) {
+                lookup_name = q_own.clone()
+                ga2.rhs.clone()
+            } else {
+                return ""
+            }
+        } else {
+            return ""
+        }
     } else {
         return ""
     }
     let head = strip_generic_args(rhs).trim()
-    if head.is_empty() || head == name || head.contains(" ") || head.contains("->") || head.contains("(") || head.contains("[") {
+    if head.is_empty() || head == lookup_name || head == name || head.contains(" ") || head.contains("->") || head.contains("(") || head.contains("[") {
         return ""
     }
     strip_self_crate_prefix(ctx, head)
@@ -4469,6 +4485,11 @@ priv fn expand_generic_type_aliases(ctx: EmitCtx, raw: str) -> str {
                                 if !repl.is_empty() {
                                     expanded = subst_ident_word(expanded, alias.params[ai], repl)
                                 }
+                            }
+                            if expanded.trim() == alias_lookup_key || strip_generic_args(expanded).trim() == alias_lookup_key {
+                                out.push_str(tok)
+                                i = j
+                                continue
                             }
                             // Drop orphaned `<pkg>.` qualifier immediately before an expanded alias.
                             if had_pkg_prefix || (i > 0 && cur.byte(i - 1) == '.' && (expanded.starts_with("fn(") || expanded.starts_with("(") || expanded.starts_with("[") || expanded.starts_with("Result<") || expanded.starts_with("Option<") || expanded.starts_with("Vec<") || expanded.starts_with("Map<") || expanded.starts_with("Set<") || expanded.contains("."))) {
