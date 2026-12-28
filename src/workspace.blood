@@ -1525,8 +1525,9 @@ pub fn run_workspace(
                     for aj in 0..raw_aliases.len() {
                         if ai == aj { continue }
                         let (bnm, bparams, _, brhs) = raw_aliases[aj]
-                        if bparams.is_empty() && !ws_contains(anames, bnm) && updated.contains(bnm) {
-                            updated = subst_ident_word(updated, bnm, brhs)
+                        // Guard against qualified `.bnm`, self-recursion, and generic `bnm<...>` applications.
+                        if bparams.is_empty() && bnm != anm && !ws_contains(anames, bnm) && updated.contains(bnm) && !brhs.contains(".${bnm}") && !brhs.contains(bnm) {
+                            updated = subst_unqualified_alias(updated, bnm, brhs)
                         }
                     }
                     next_aliases.push((anm.clone(), aparams.clone(), anames.clone(), updated))

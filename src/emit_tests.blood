@@ -2842,3 +2842,29 @@ test "emit and e2e blood check wave 35 struct pat generics io error and where bo
         check_emitted_pkg("wave35_struct_pat_generics_io_where", src)?
     }
 }
+
+test "emit and e2e blood check wave 35b where fnmut and fnptr alias" {
+    let src = """
+    pub struct State { pub n: i32 }
+
+    pub fn run_cb<T, F>(x: T, _f: F) -> T
+    where
+        F: FnMut(&mut State, &T),
+    {
+        x
+    }
+
+    pub type Handler<T> = fn(&mut T, i32);
+    pub fn takes_handler(_h: Handler<State>) -> i32 {
+        1
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("pub fn run_cb<T, F>")
+    assert !out.code.contains("FnMut")
+    assert !out.code.contains("-> ()<State>")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave35b_where_fnmut_fnptr_alias", src)?
+    }
+}
