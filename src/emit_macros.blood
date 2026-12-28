@@ -1,6 +1,14 @@
 namespace rust2blood
 
 pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, body_start: u32, body_end: u32, args: IdRange) {
+    let seg = strip_self_prefix(name)
+    match seg {
+        "info" | "debug" | "trace" | "warn" | "error" => {
+            ctx.out.push_str("()")
+            return
+        }
+        _ => {}
+    }
     match name {
         "vec" => emit_vec_macro(mut ctx, ast, sema, body_start, body_end, args)
         "format" => emit_format_macro(mut ctx, ast, sema, args)

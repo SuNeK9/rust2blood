@@ -626,6 +626,42 @@ priv fn emit_float_lit(mut ctx: EmitCtx, raw: str) {
     }
 }
 
+priv fn strip_str_continuations(raw: str) -> str {
+    if !raw.contains("\\") {
+        return raw.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let b = raw.byte(i)
+        if b == '\\' && i + 1 < n {
+            let next = raw.byte(i + 1)
+            if next == '\n' {
+                i += 2
+                while i < n && (raw.byte(i) == ' ' || raw.byte(i) == '\t') {
+                    i += 1
+                }
+                continue
+            }
+            if next == '\r' && i + 2 < n && raw.byte(i + 2) == '\n' {
+                i += 3
+                while i < n && (raw.byte(i) == ' ' || raw.byte(i) == '\t') {
+                    i += 1
+                }
+                continue
+            }
+            out.push_byte(b)
+            out.push_byte(next)
+            i += 2
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() catch { std.Malformed => raw.clone() }
+}
+
 priv fn emit_str_lit(mut ctx: EmitCtx, raw: str, is_raw: bool) {
     if is_raw {
         let start: u64 = 0
@@ -649,7 +685,7 @@ priv fn emit_str_lit(mut ctx: EmitCtx, raw: str, is_raw: bool) {
             ctx.out.push_str("\"\"")
         }
     } else {
-        ctx.out.push_str(raw)
+        ctx.out.push_str(strip_str_continuations(raw))
     }
 }
 
@@ -996,6 +1032,16 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
             ctx.out.push_str("std.mem.take(")
             emit_mut_arg_list(mut ctx, ast, sema, args)
             ctx.out.push_byte(')')
+            return
+        }
+        "iter::once" | "std::iter::once" | "core::iter::once" => {
+            ctx.out.push_byte('[')
+            emit_arg_list(mut ctx, ast, sema, args, "")
+            ctx.out.push_byte(']')
+            return
+        }
+        "iter::empty" | "std::iter::empty" | "core::iter::empty" => {
+            ctx.out.push_str("[]")
             return
         }
         _ => {}

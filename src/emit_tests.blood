@@ -992,6 +992,95 @@ test "emit rustc pass 6 none pat inline macros bounds and tuple trait obj" {
     assert !out.code.contains("// unreachable")
     assert !out.code.contains("fmt::Display")
     assert out.code.contains("fmt.Display")
-    assert !out.code.contains("u64)>")
-    assert out.code.contains("-> Iterator")
+    assert !out.code.contains("-> u64)>")
+    assert out.code.contains("-> Vec<(i32, u64)>")
+}
+
+test "e2e blood check issue 22 impl iterator and iter once" {
+    let src = """
+    pub struct Token { pub len: u32 }
+    pub fn tokenize(input: &str) -> impl Iterator<Item = Token> {
+        std::iter::once(Token { len: input.len() as u32 })
+    }
+    pub fn empty_toks() -> impl Iterator<Item = Token> {
+        std::iter::empty()
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("-> Vec<Token>")
+    assert !out.code.contains("std.iter.once")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue22_impl_iter", src)?
+    }
+}
+
+test "e2e blood check issue 23 string line continuation" {
+    let src = """
+    pub fn msg() -> &'static str {
+        "hello \\
+         world"
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("\"hello world\"")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue23_str_cont", src)?
+    }
+}
+
+test "e2e blood check issue 24 impl trait for slice and unit" {
+    let src = """
+    pub trait MyTrait {
+        fn tag(x: u32) -> u32;
+    }
+    impl MyTrait for [u8] {
+        fn tag(x: u32) -> u32 { x }
+    }
+    impl MyTrait for () {
+        fn tag(x: u32) -> u32 { x }
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("pub fn slice_u8_tag(x: u32) -> u32")
+    assert out.code.contains("pub fn unit_tag(x: u32) -> u32")
+    assert !out.code.contains("[u8].tag")
+    assert !out.code.contains("().tag")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue24_nonident_impl", src)?
+    }
+}
+
+test "e2e blood check issue 25 logging macros" {
+    let src = """
+    pub fn run(x: u32) -> u32 {
+        log::info!("x={}", x);
+        tracing::debug!("d={}", x);
+        warn!("w");
+        x + 1
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.translated_count == 1
+    assert out.blocked_count == 0
+    assert out.code.contains("x + 1")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue25_log_macros", src)?
+    }
+}
+
+test "emit non-ident fn param pattern sanitized" {
+    let src = """
+    pub fn take_pat(ty::OutlivesClause(a, b): Clause) -> i32 {
+        let _ = (a, b);
+        0
+    }
+    """
+    let out = transpile_source(src, TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert !out.code.contains("pub fn take_pat(ty::")
+    assert out.code.contains("_arg_")
 }

@@ -291,6 +291,116 @@ priv fn map_rust_type_depth(ast: Ast, sema: SemaResult, ty_id: u32, depth: u32) 
     }
 }
 
+priv fn map_simple_rust_item_ty(raw: str) -> str {
+    let t = raw.trim()
+    if t.starts_with("&") {
+        let rest: view str = t[1..t.len()]
+        let rt = rest.trim()
+        if rt.starts_with("'") {
+            let sp = rt.find(" ") catch { NotFound => rt.len() }
+            if sp < rt.len() {
+                let after: view str = rt[sp..rt.len()]
+                rt = after.trim()
+            }
+        }
+        if rt.starts_with("mut ") {
+            let after: view str = rt[4..rt.len()]
+            rt = after.trim()
+        }
+        if rt == "str" {
+            return "str"
+        }
+        return map_simple_rust_item_ty(rt)
+    }
+    match t {
+        "usize" => "u64"
+        "isize" => "i64"
+        "i128" => "i64"
+        "u128" => "u64"
+        "String" => "str"
+        "char" => "u32"
+        _ => {
+            if t.starts_with("(") && t.ends_with(")") && t.len() >= 2 {
+                let inner: view str = t[1..(t.len() - 1)]
+                let buf = std.bytes.Bytes.with_capacity(inner.len() + 4)
+                buf.push_byte('(')
+                let seg_start: u64 = 0
+                let angle: u64 = 0
+                let paren: u64 = 0
+                let count: u64 = 0
+                for i in 0..inner.len() {
+                    let b = inner.byte(i)
+                    if b == '<' { angle += 1 }
+                    else if b == '>' && angle > 0 { angle -= 1 }
+                    else if b == '(' { paren += 1 }
+                    else if b == ')' && paren > 0 { paren -= 1 }
+                    else if b == ',' && angle == 0 && paren == 0 {
+                        if count > 0 { buf.push_str(", ") }
+                        let part: view str = inner[seg_start..i]
+                        buf.push_str(map_simple_rust_item_ty(part))
+                        count += 1
+                        seg_start = i + 1
+                    }
+                }
+                let tail: view str = inner[seg_start..inner.len()]
+                if !tail.trim().is_empty() {
+                    if count > 0 { buf.push_str(", ") }
+                    buf.push_str(map_simple_rust_item_ty(tail))
+                }
+                buf.push_byte(')')
+                return buf.to_str() catch { std.Malformed => "()" }
+            }
+            if t.contains("::") {
+                let seg = last_path_segment(t)
+                return escape_blood_ident(seg)
+            }
+            escape_blood_ident(t)
+        }
+    }
+}
+
+priv fn extract_assoc_item_type(raw: str) -> str {
+    let lt = raw.find("<") catch { NotFound => raw.len() }
+    if lt >= raw.len() {
+        return ""
+    }
+    let args: view str = raw[(lt + 1)..raw.len()]
+    let item_pos = args.find("Item") catch { NotFound => args.len() }
+    if item_pos >= args.len() {
+        return ""
+    }
+    let p = item_pos + 4
+    while p < args.len() && (args.byte(p) == ' ' || args.byte(p) == '\t' || args.byte(p) == '\n') {
+        p += 1
+    }
+    if p >= args.len() || args.byte(p) != '=' {
+        return ""
+    }
+    p += 1
+    while p < args.len() && (args.byte(p) == ' ' || args.byte(p) == '\t' || args.byte(p) == '\n') {
+        p += 1
+    }
+    let val_start = p
+    let angle: u64 = 0
+    let paren: u64 = 0
+    let bracket: u64 = 0
+    while p < args.len() {
+        let b = args.byte(p)
+        if angle == 0 && paren == 0 && bracket == 0 && (b == ',' || b == '>') {
+            break
+        }
+        if b == '<' { angle += 1 }
+        else if b == '>' && angle > 0 { angle -= 1 }
+        else if b == '(' { paren += 1 }
+        else if b == ')' && paren > 0 { paren -= 1 }
+        else if b == '[' { bracket += 1 }
+        else if b == ']' && bracket > 0 { bracket -= 1 }
+        p += 1
+    }
+    let val: view str = args[val_start..p]
+    val.trim()
+}
+
 priv fn trait_obj_name(raw: str) -> str {
     let trimmed = raw.trim()
     let cut = trimmed.len()
@@ -302,7 +412,14 @@ priv fn trait_obj_name(raw: str) -> str {
         }
     }
     let head: view str = trimmed[0..cut]
-    escape_blood_ident(last_path_segment(head.trim()))
+    let base = last_path_segment(head.trim())
+    if base == "Iterator" || base == "ExactSizeIterator" || base == "DoubleEndedIterator" || base == "IntoIterator" {
+        let item_ty = extract_assoc_item_type(trimmed)
+        if !item_ty.is_empty() {
+            return format_generic_1("Vec", map_simple_rust_item_ty(item_ty))
+        }
+    }
+    escape_blood_ident(base)
 }
 
 /// Replaces occurrences of `Self` in a mapped type string with `owner`.

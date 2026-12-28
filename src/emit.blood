@@ -838,6 +838,78 @@ priv fn seed_param_locals(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, params: 
     }
 }
 
+priv fn is_simple_blood_ident(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let b0 = s.byte(0)
+    if !((b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z') || b0 == '_') {
+        return false
+    }
+    for i in 1..s.len() {
+        let b = s.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn mangle_owner_ident(raw: str) -> str {
+    if raw == "()" {
+        return "unit"
+    }
+    let prefix = if raw.starts_with("[") {
+        "slice_"
+    } else if raw.starts_with("(") {
+        "tuple_"
+    } else {
+        ""
+    }
+    let buf = std.bytes.Bytes.with_capacity(raw.len() + prefix.len() + 8)
+    buf.push_str(prefix)
+    let prev_us = !prefix.is_empty()
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+            buf.push_byte(b)
+            prev_us = false
+        } else if !prev_us && buf.len() > 0 {
+            buf.push_byte('_')
+            prev_us = true
+        }
+    }
+    let s = buf.to_str() catch { std.Malformed => "impl_ty" }
+    while s.ends_with("_") {
+        let v: view str = s[0..(s.len() - 1)]
+        s = v.to_owned()
+    }
+    if s.is_empty() {
+        return "impl_ty"
+    }
+    let b0 = s.byte(0)
+    if b0 >= '0' && b0 <= '9' {
+        return "impl_${s}"
+    }
+    s
+}
+
+priv fn sanitize_comment_line(s: str) -> str {
+    if !s.contains("\n") && !s.contains("\r") {
+        return s.clone()
+    }
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\n' || b == '\r' {
+            buf.push_byte(' ')
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    buf.to_str() catch { std.Malformed => "" }
+}
+
 priv fn emit_param_list(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, params: IdRange, self_ty: str) {
     for i in 0..params.len {
         if i > 0 {
@@ -877,7 +949,7 @@ priv fn emit_param_list(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, params: Id
             }
             .Normal => {
                 let raw = span_str(ast.src, p.name)
-                let pname = if raw.is_empty() || raw == "_" {
+                let pname = if raw.is_empty() || raw == "_" || !is_simple_blood_ident(raw) {
                     ctx.fresh_tmp("arg")
                 } else {
                     escape_blood_ident(raw)
@@ -981,6 +1053,9 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     let owner_base = if owner_ty.is_empty() { "" } else { strip_generic_args(owner_ty) }
     let blood_name = if owner_ty.is_empty() {
         escape_blood_ident(raw_name)
+    } else if !is_simple_blood_ident(owner_base) {
+        let mangled = mangle_owner_ident(owner_base)
+        "${mangled}_${escape_blood_ident(raw_name)}"
     } else if trait_name == "Display" && raw_name == "fmt" {
         "${owner_base}.to_str"
     } else if trait_name == "Default" && raw_name == "default" {
@@ -1175,9 +1250,10 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
 }
 
 priv fn emit_stub_fn(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, fn_d: FnDecl, raw_name: str, blood_name: str, owner_ty: str, owner_generics: IdRange, is_pub: bool, is_abi_numeric: bool, line: u64, reason: str) -> FnReport {
+    let clean_reason = sanitize_comment_line(reason)
     ctx.write_indent()
     ctx.out.push_str("// TODO(rust2blood): ")
-    ctx.out.push_str(reason)
+    ctx.out.push_str(clean_reason)
     ctx.out.push_byte('\n')
     ctx.write_indent()
     if is_pub {
@@ -1202,7 +1278,7 @@ priv fn emit_stub_fn(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, fn_d: FnDecl,
     ctx.indent += 1
     ctx.write_indent()
     ctx.out.push_str("assert(false) // TODO(rust2blood): ")
-    ctx.out.push_str(escape_str_content(reason))
+    ctx.out.push_str(escape_str_content(clean_reason))
     ctx.out.push_byte('\n')
     ctx.indent -= 1
     ctx.out.push_str("}\n\n")
