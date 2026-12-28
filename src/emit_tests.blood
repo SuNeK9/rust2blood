@@ -1407,3 +1407,81 @@ test "e2e blood check wave 9 exit code discard assign wildcard enum and dedup bo
         check_emitted_pkg("wave9_check_fixes", src)?
     }
 }
+
+test "emit wave 10 nested lt raw ptr qual impl in arg hrtb fn bound default underscore struct pat call place" {
+    let src = """
+    pub struct TailDrop<F: FnOnce(&mut Diag)> {
+        pub d: u32,
+    }
+
+    pub fn nested_vec_lt(bounds: Vec<GenericBound<'b>>) -> Vec<impl Borrow<Symbol>> {
+        let _ = bounds;
+        let _a = SmallVec::<[Stmt<'hir>; 8]>::new();
+        let _b = _::default();
+        let _c = <*mut Wrapped>::cast(w);
+        []
+    }
+
+    pub struct Hooks2 {
+        pub accept_fn: for<'a> fn(&'a mut AcceptCtx<'a>, u32) -> u32,
+    }
+
+    pub fn multi_fn<T, F: FnOnce(&T) -> T>(x: T, f: F) -> T {
+        f(&x)
+    }
+
+    pub fn iter_nested() -> impl Iterator<Item = ClauseKind<I>> {
+        []
+    }
+
+    pub fn struct_pat_gen(m: ProvenanceMap<Prov>) -> u32 {
+        let ProvenanceMap<Prov> { ptrs, bytes } = m;
+        let _ = (ptrs, bytes);
+        0
+    }
+
+    pub fn call_rooted_place() {
+        val.frame_mut().loc.statement_index += 1;
+    }
+    """
+    let out = transpile_source(src, TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert !out.code.contains("GenericBound<'b>")
+    assert !out.code.contains("Stmt<'hir>")
+    assert !out.code.contains("<impl ")
+    assert !out.code.contains("*mut Wrapped.")
+    assert out.code.contains("Wrapped.cast(")
+    assert out.code.contains("Default.default()")
+    assert !out.code.contains("_.default")
+    assert out.code.contains("fn(AcceptCtx, u32) -> u32")
+    assert out.code.contains("pub fn multi_fn<T>(move x: T, f: (T) -> T) -> T")
+    assert !out.code.contains("FnOnce(&mut Diag)")
+    assert out.code.contains("-> Vec<ClauseKind<I>>")
+    assert !out.code.contains("ClauseKind<I>>>")
+    assert out.code.contains("let ProvenanceMap { ptrs, bytes } = m")
+    assert !out.code.contains("ProvenanceMap<Prov> {")
+    assert out.code.contains("let _place_")
+}
+
+test "e2e blood check wave 10 multi_fn struct_pat_gen default_underscore iter_nested" {
+    let src = """
+    pub struct PMap<T> { pub a: T, pub b: u32 }
+
+    pub fn take_pmap<T>(m: PMap<T>) -> u32 {
+        let PMap<T> { a, b } = m;
+        let _ = a;
+        b
+    }
+
+    pub fn multi_fn<T, F: FnOnce(&T) -> T>(x: T, f: F) -> T {
+        f(&x)
+    }
+
+    pub fn mk_default() -> i32 {
+        _::default()
+    }
+    """
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave10_check_fixes", src)?
+    }
+}

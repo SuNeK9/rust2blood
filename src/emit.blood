@@ -173,7 +173,14 @@ pub fn EmitCtx.emit_type(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty_id: u3
         return
     }
     let raw_mapped = map_rust_type(ast, sema, ty_id)
-    let mapped = strip_lifetimes_in_bound(raw_mapped)
+    let no_lt = strip_lifetimes_in_bound(raw_mapped)
+    let cleaned = no_lt.replace("<impl ", "<").replace(", impl ", ", ").replace("<dyn ", "<").replace(", dyn ", ", ")
+    let ctrim = cleaned.trim()
+    let mapped = if ctrim.is_empty() || ctrim == "'_" || (ctrim.starts_with("'") && !ctrim.ends_with("'")) {
+        "()"
+    } else {
+        ctrim
+    }
     if mapped == "Self" && !ctx.current_self_ty.is_empty() {
         ctx.out.push_str(ctx.current_self_ty)
     } else if !ctx.current_self_ty.is_empty() && mapped.contains("Self") {
@@ -269,7 +276,7 @@ pub fn emit_generics(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, range: IdRang
         if gp.bounds.start < gp.bounds.end {
             let braw = span_str(ast.src, gp.bounds)
             let btrim = braw.trim()
-            if !btrim.is_empty() && btrim != "Clone" && btrim != "Send" && btrim != "Sync" && btrim != "'static" {
+            if !btrim.is_empty() && btrim != "Clone" && btrim != "Send" && btrim != "Sync" && btrim != "'static" && extract_fn_bound_sig(btrim).is_empty() {
                 let first_bound = strip_lifetime_bounds(btrim)
                 if !first_bound.is_empty() {
                     ctx.out.push_str(": ")
@@ -282,7 +289,7 @@ pub fn emit_generics(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, range: IdRang
     ctx.out.push_byte('>')
 }
 
-priv fn strip_lifetimes_in_bound(raw: str) -> str {
+pub fn strip_lifetimes_in_bound(raw: str) -> str {
     if !raw.contains("'") {
         return raw.clone()
     }
@@ -341,7 +348,7 @@ priv fn strip_assoc_in_bound(raw: str) -> str {
     }
     let head: view str = raw[0..lt]
     let args: view str = raw[(lt + 1)..raw.len()]
-    if args.contains("Item =") || args.contains("Item:") || args.contains("Item=") {
+    if args.contains("=") || args.contains(": ") || args.contains("Item:") {
         return head.trim()
     }
     raw.clone()
@@ -1177,6 +1184,26 @@ priv fn trait_suffix_snake(trait_name: str) -> str {
     buf.to_str() catch { std.Malformed => "dup" }
 }
 
+priv fn strip_ref_in_sig(raw: str) -> str {
+    let t = raw.trim()
+    while t.starts_with("&") {
+        let rest: view str = t[1..t.len()]
+        t = rest.trim()
+        if t.starts_with("'") {
+            let sp = t.find(" ") catch { NotFound => t.len() }
+            if sp < t.len() {
+                let after: view str = t[sp..t.len()]
+                t = after.trim()
+            }
+        }
+        if t.starts_with("mut ") {
+            let after: view str = t[4..t.len()]
+            t = after.trim()
+        }
+    }
+    strip_lifetimes_in_bound(t)
+}
+
 priv fn extract_fn_bound_sig(bounds: str) -> str {
     let parts = bounds.split("+")
     for p in parts {
@@ -1190,15 +1217,29 @@ priv fn extract_fn_bound_sig(bounds: str) -> str {
         if h == "Fn" || h == "FnMut" || h == "FnOnce" {
             let rp = t.find(")") catch { NotFound => t.len() }
             if rp > lp {
-                let params: view str = t[(lp + 1)..rp]
+                let params_raw: view str = t[(lp + 1)..rp]
+                let pbuf = std.bytes.Bytes.with_capacity(params_raw.len() + 8)
+                let pparts = params_raw.to_owned().split(",")
+                let pcount: u64 = 0
+                for pp in pparts {
+                    let pt = strip_ref_in_sig(pp)
+                    if !pt.is_empty() {
+                        if pcount > 0 {
+                            pbuf.push_str(", ")
+                        }
+                        pbuf.push_str(pt)
+                        pcount += 1
+                    }
+                }
+                let pstr = pbuf.to_str() catch { std.Malformed => "" }
                 let arrow_pos = t.find("->") catch { NotFound => t.len() }
                 let ret: str = if arrow_pos < t.len() {
                     let r: view str = t[(arrow_pos + 2)..t.len()]
-                    r.trim()
+                    strip_ref_in_sig(r)
                 } else {
                     "()"
                 }
-                return "(${params.trim()}) -> ${ret}"
+                return "(${pstr}) -> ${ret}"
             }
         }
     }

@@ -269,7 +269,7 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
         }
         .Struct { path, fields, has_rest } => {
             let praw = span_str(ast.src, path)
-            ctx.out.push_str(lower_pat_path(praw, ctx.current_self_ty))
+            ctx.out.push_str(strip_generic_args(lower_pat_path(praw, ctx.current_self_ty)))
             ctx.out.push_str(" { ")
             for i in 0..fields.len {
                 if i > 0 {
@@ -823,6 +823,7 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
         "f64::NAN" => { ctx.out.push_str("(0.0 / 0.0)"); return }
         "None" => { ctx.out.push_str(".None"); return }
         "Option::None" => { ctx.out.push_str(".None"); return }
+        "_::default" => { ctx.out.push_str("Default.default"); return }
         _ => {}
     }
     if raw.starts_with("<") && raw.contains(">::") {
@@ -833,6 +834,13 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
             let as_pos = head.find(" as ") catch { NotFound => head.len() }
             let ty_view: view str = head[0..as_pos]
             let ty_raw = ty_view.trim()
+            if ty_raw.starts_with("*mut ") {
+                let after: view str = ty_raw[5..ty_raw.len()]
+                ty_raw = after.trim()
+            } else if ty_raw.starts_with("*const ") {
+                let after: view str = ty_raw[7..ty_raw.len()]
+                ty_raw = after.trim()
+            }
             let mapped_ty = if ty_raw == "Self" && !ctx.current_self_ty.is_empty() {
                 ctx.current_self_ty.clone()
             } else {
@@ -855,7 +863,8 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
         }
     }
     if raw.contains("::") {
-        let converted = raw.replace("::<", "<").replace("::", ".")
+        let no_lt = strip_lifetimes_in_bound(raw)
+        let converted = no_lt.replace("::<", "<").replace("::", ".")
         let parts = converted.split(".")
         if parts.len() == 2 {
             let owner = if parts[0] == "Self" && !ctx.current_self_ty.is_empty() {
@@ -911,6 +920,20 @@ priv fn emit_unary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: UnOp, opera
     }
 }
 
+priv fn place_contains_call(ast: Ast, expr_id: u32) -> bool {
+    if expr_id == NO_ID || expr_id.to_u64() >= ast.exprs.len() {
+        return false
+    }
+    match ast.exprs[expr_id.to_u64()].kind {
+        .Call { .. } | .MethodCall { .. } => true
+        .Field { target, field: _ } => place_contains_call(ast, target)
+        .Index { target, index: _ } => place_contains_call(ast, target)
+        .Unary { op: _, operand } => place_contains_call(ast, operand)
+        .Paren { inner } => place_contains_call(ast, inner)
+        _ => false
+    }
+}
+
 priv fn emit_binary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: BinOp, lhs: u32, rhs: u32) {
     // Lower `_ = expr` to `let _ = expr` (Blood rejects bare `_ = expr`)
     if op is .Assign && lhs != NO_ID && lhs.to_u64() < ast.exprs.len() {
@@ -956,10 +979,8 @@ priv fn emit_binary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: BinOp, lhs
         | .BitAndAssign | .BitOrAssign | .BitXorAssign | .ShlAssign | .ShrAssign => true
         _ => false
     }
-    // Lower compound assignment on call result (`x.lock() -= 1`) via a local binding
-    if is_compound && lhs != NO_ID && lhs.to_u64() < ast.exprs.len() {
-        let lk = ast.exprs[lhs.to_u64()].kind
-        if lk is .Call { .. } || lk is .MethodCall { .. } {
+    // Lower compound assignment on call/method-call or call-rooted places (`x.get_mut().f += 1`)
+    if is_compound && place_contains_call(ast, lhs) {
             let tmp = ctx.fresh_tmp("place")
             ctx.out.push_str("{\n")
             ctx.indent += 1
@@ -978,7 +999,6 @@ priv fn emit_binary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: BinOp, lhs
             ctx.write_indent()
             ctx.out.push_byte('}')
             return
-        }
     }
     emit_expr(mut ctx, ast, sema, lhs)
     ctx.out.push_str(op_str)

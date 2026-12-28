@@ -996,9 +996,11 @@ pub fn Parser.parse_single_pat(mut p: Parser) -> u32 {
             }
             return p.ast.push_pat(Pat { kind: .Path { path }, span: p.span_from(start) })
         }
-        // Optional turbofish in pattern: `ty::OutlivesClause::<_, _>(a, b)`
+        // Optional turbofish / generic args in pattern: `ty::OutlivesClause::<_, _>(a, b)` or `ProvenanceMap<Prov> { ... }`
         if p.peek_kind() is .ColonColon && (p.peek_kind_at(1) is .Lt || p.peek_kind_at(1) is .Shl) {
             let _ = p.bump()
+            let _ = p.parse_type_args()
+        } else if p.peek_kind() is .Lt {
             let _ = p.parse_type_args()
         }
         let text: view str = span_text(p.ast.src, path)
