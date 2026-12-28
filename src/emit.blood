@@ -13,6 +13,7 @@ pub struct TranspileOptions {
     pub prelude_imports: Vec<str> = []
     pub prelude_variants: Vec<str> = []
     pub dep_pub_mods: Vec<str> = []
+    pub macro_defs: Vec<MacroRuleDef> = []
 }
 
 priv struct GenericTypeAlias {
@@ -88,6 +89,8 @@ pub struct EmitCtx {
     pub static_assert_counter: u64
     pub self_ident: str
     pub return_as_break: bool
+    pub macro_defs: Map<str, MacroRuleDef>
+    pub macro_expand_depth: u32
     pub opts: TranspileOptions
 }
 
@@ -268,6 +271,11 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         }
         ta_vec.push(entry.clone())
     }
+    let mdef_map = Map.new<str, MacroRuleDef>()
+    for mi in 0..opts.macro_defs.len() {
+        let md = clone_macro_def(opts.macro_defs[mi])
+        mdef_map.insert(md.name.clone(), md)
+    }
     EmitCtx {
         out: std.bytes.Bytes.with_capacity(4096)
         indent: 0
@@ -314,6 +322,8 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         static_assert_counter: 0
         self_ident: "val"
         return_as_break: false
+        macro_defs: mdef_map
+        macro_expand_depth: 0
         opts: TranspileOptions {
             namespace_name: opts.namespace_name.clone()
             emit_tests: opts.emit_tests
@@ -2569,12 +2579,55 @@ priv fn emit_item(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, item_id: u32, mu
         }
         .Unsupported(sp) => {
             let full_raw = span_str(ast.src, it.span)
+            if full_raw.contains("macro_rules!") {
+                return
+            }
             if full_raw.contains("newtype_index!") {
                 let nt_names = extract_newtype_index_names(full_raw)
                 for ni in 0..nt_names.len() {
                     emit_newtype_index_struct(mut ctx, nt_names[ni])
                 }
                 return
+            }
+            if ctx.macro_expand_depth < 3 {
+                if extract_macro_call_parts(ast.src, it.span) is .Some((mname, args_src)) {
+                    let found_def: Option<MacroRuleDef> = if ctx.macro_defs.get_view(mname) is .Some(md) {
+                        let arms_copy: Vec<MacroArm> = []
+                        for ai in 0..md.arms.len() {
+                            let ma = md.arms[ai]
+                            let m_copy: Vec<str> = []
+                            let t_copy: Vec<str> = []
+                            for mi in 0..ma.matcher.len() { m_copy.push(ma.matcher[mi].clone()) }
+                            for ti in 0..ma.template.len() { t_copy.push(ma.template[ti].clone()) }
+                            arms_copy.push(MacroArm { matcher: m_copy, template: t_copy })
+                        }
+                        .Some(MacroRuleDef {
+                            name: md.name.clone(),
+                            defining_crate: md.defining_crate.clone(),
+                            is_exported: md.is_exported,
+                            arms: arms_copy,
+                        })
+                    } else {
+                        .None
+                    }
+                    if found_def is .Some(mdef) {
+                        if expand_macro_call(mdef, args_src) is .Some(expanded) {
+                            let sub_ast = parse_rust(move expanded)
+                            if sub_ast.parse_errors.len() == 0 && sub_ast.root_items.len() > 0 {
+                                let sub_sema = analyze_ast(sub_ast)
+                                ctx.macro_expand_depth += 1
+                                for si in 0..sub_ast.root_items.len() {
+                                    collect_ctx_items(mut ctx, sub_ast, sub_sema, sub_ast.root_items[si])
+                                }
+                                for si in 0..sub_ast.root_items.len() {
+                                    emit_item(mut ctx, sub_ast, sub_sema, sub_ast.root_items[si], mut reports, mut uses_stdio, mut uses_env)
+                                }
+                                ctx.macro_expand_depth -= 1
+                                return
+                            }
+                        }
+                    }
+                }
             }
             let raw = span_str(ast.src, sp)
             let lines = raw.lines()
@@ -2680,6 +2733,11 @@ priv fn collect_ctx_items(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, item_id:
                 if !ctx.dep_crates.is_empty() || !ctx.enum_variants_map.is_empty() || !ctx.prelude_import_map.is_empty() || !ctx.prelude_variant_map.is_empty() {
                     register_use_dep_imports(mut ctx, sema, ut)
                 }
+            }
+        }
+        .Unsupported(_) => {
+            if parse_macro_rules_def(ast.src, ast.items[item_id.to_u64()].span, ctx.opts.namespace_name, false) is .Some(mdef) {
+                ctx.macro_defs.insert(mdef.name.clone(), mdef)
             }
         }
         _ => {}

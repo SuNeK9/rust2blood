@@ -2641,3 +2641,53 @@ test "emit and e2e blood check wave 31 nonzero smart ptrs collections write and 
         check_emitted_pkg("wave31_nonzero_smart_ptrs_collections", src)?
     }
 }
+
+test "emit and e2e blood check wave 32 macro_rules item expander and fallback" {
+    let src = """
+    macro_rules! define_pos {
+        ($$($$(# [$$attr:meta])* $$vis:vis struct $$name:ident($$ty:ty);)*) => {
+            $$(
+                $$vis struct $$name { pub raw: $$ty }
+                impl $$name {
+                    pub fn get(&self) -> $$ty { self.raw }
+                }
+            )*
+        };
+    }
+
+    define_pos! {
+        #[derive(Copy, Clone)]
+        pub struct BytePos(u32);
+        pub struct CharPos(usize);
+    }
+
+    macro_rules! define_map_alias {
+        ($$map:ident, $$key:ty) => {
+            pub type $$map<V> = std::collections::HashMap<$$key, V>;
+        };
+    }
+
+    define_map_alias!(IdMap, u32);
+
+    pub fn use_pos(b: BytePos, c: CharPos) -> u64 {
+        b.get() as u64 + c.get()
+    }
+
+    pub fn use_map(m: IdMap<i32>) -> u64 {
+        m.len()
+    }
+
+    unknown_complex_macro! { foo bar baz }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("pub struct BytePos")
+    assert out.code.contains("pub struct CharPos")
+    assert out.code.contains("pub fn BytePos.get(")
+    assert out.code.contains("pub fn CharPos.get(")
+    assert out.code.contains("m: Map<u32, i32>")
+    assert out.code.contains("unknown_complex_macro")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave32_macro_rules_expander", src)?
+    }
+}

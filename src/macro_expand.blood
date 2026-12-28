@@ -1,0 +1,770 @@
+namespace rust2blood
+
+pub struct MacroArm {
+    pub matcher: Vec<str>
+    pub template: Vec<str>
+}
+
+pub struct MacroRuleDef {
+    pub name: str
+    pub defining_crate: str
+    pub is_exported: bool
+    pub arms: Vec<MacroArm>
+}
+
+priv struct MatchResult {
+    pub ok: bool
+    pub i_pos: u64
+    pub singles: Map<str, str>
+    pub reps: Map<str, Vec<str>>
+}
+
+priv fn me_is_ident_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn me_is_ident_tok(t: str) -> bool {
+    if t.is_empty() {
+        return false
+    }
+    let b = t.byte(0)
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn me_is_num_tok(t: str) -> bool {
+    if t.is_empty() {
+        return false
+    }
+    let b = t.byte(0)
+    b >= '0' && b <= '9'
+}
+
+priv fn me_is_word_tok(t: str) -> bool {
+    me_is_ident_tok(t) || me_is_num_tok(t)
+}
+
+priv fn me_is_open_delim(t: str) -> bool {
+    t == "(" || t == "[" || t == "{"
+}
+
+priv fn me_matching_close(open: str) -> str {
+    match open {
+        "(" => ")"
+        "[" => "]"
+        "{" => "}"
+        _ => ""
+    }
+}
+
+priv fn me_find_balanced_end(toks: Vec<str>, start: u64, end_limit: u64) -> u64 {
+    if start >= end_limit {
+        return end_limit
+    }
+    let open = toks[start]
+    let close = me_matching_close(open)
+    if close.is_empty() {
+        return start + 1
+    }
+    let depth: u64 = 0
+    let i = start
+    while i < end_limit {
+        let t = toks[i]
+        if t == open {
+            depth += 1
+        } else if t == close {
+            if depth > 0 { depth -= 1 }
+            if depth == 0 {
+                return i
+            }
+        }
+        i += 1
+    }
+    end_limit
+}
+
+priv fn me_tok_slice(toks: Vec<str>, lo: u64, hi: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = lo
+    while i < hi && i < toks.len() {
+        out.push(toks[i].clone())
+        i += 1
+    }
+    out
+}
+
+priv fn me_lex_strs(src: str) -> Vec<str> {
+    let raw_toks = lex(src)
+    let out: Vec<str> = []
+    for i in 0..raw_toks.len() {
+        let tk = raw_toks[i]
+        if tk.kind is .Eof {
+            break
+        }
+        let s = span_str(src, tok_span(tk))
+        if !s.is_empty() {
+            out.push(s)
+        }
+    }
+    out
+}
+
+pub fn clone_macro_def(md: MacroRuleDef) -> MacroRuleDef {
+    let arms_copy: Vec<MacroArm> = []
+    for ai in 0..md.arms.len() {
+        let ma = md.arms[ai]
+        let m_copy: Vec<str> = []
+        let t_copy: Vec<str> = []
+        for mi in 0..ma.matcher.len() { m_copy.push(ma.matcher[mi].clone()) }
+        for ti in 0..ma.template.len() { t_copy.push(ma.template[ti].clone()) }
+        arms_copy.push(MacroArm { matcher: m_copy, template: t_copy })
+    }
+    MacroRuleDef {
+        name: md.name.clone(),
+        defining_crate: md.defining_crate.clone(),
+        is_exported: md.is_exported,
+        arms: arms_copy,
+    }
+}
+
+priv fn me_join_tokens(toks: Vec<str>) -> str {
+    if toks.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(toks.len() * 4 + 8)
+    let prev = ""
+    for i in 0..toks.len() {
+        let cur = toks[i].clone()
+        if cur.is_empty() {
+            continue
+        }
+        if i > 0 && !prev.is_empty() {
+            let need_space = if prev == "::" || cur == "::" || prev == "." || cur == "." || cur == "," || cur == ";" || cur == ":" || cur == "(" || prev == "(" || cur == ")" || cur == "[" || prev == "[" || cur == "]" || prev == "#" || prev == "$" || prev == "!" || cur == "!" || prev == "&" || prev == "'" {
+                false
+            } else if me_is_word_tok(prev) && me_is_word_tok(cur) {
+                true
+            } else if prev == "," || prev == ";" || prev == ":" || prev == "{" || cur == "{" || prev == "}" || cur == "}" || prev == "=>" || cur == "=>" || prev == "->" || cur == "->" || prev == "=" || cur == "=" || prev == ")" || prev == "]" {
+                true
+            } else {
+                true
+            }
+            if need_space {
+                out.push_byte(' ')
+            }
+        }
+        out.push_str(cur)
+        prev = cur.clone()
+    }
+    out.to_str() catch { std.Malformed => "" }
+}
+
+pub fn parse_macro_rules_def(src: str, span: Span, defining_crate: str, default_exported: bool) -> Option<MacroRuleDef> {
+    let raw = span_str(src, span)
+    if !raw.contains("macro_rules") {
+        return .None
+    }
+    let toks = me_lex_strs(raw)
+    let n = toks.len()
+    let is_exported = default_exported
+    let i: u64 = 0
+    let name = ""
+    while i < n {
+        if toks[i] == "macro_export" {
+            is_exported = true
+        }
+        if toks[i] == "macro_rules" && i + 3 < n && toks[i + 1] == "!" {
+            name = toks[i + 2].clone()
+            i += 3
+            break
+        }
+        i += 1
+    }
+    if name.is_empty() || i >= n || !me_is_open_delim(toks[i]) {
+        return .None
+    }
+    let body_end = me_find_balanced_end(toks, i, n)
+    if body_end <= i || body_end >= n {
+        return .None
+    }
+    let arms: Vec<MacroArm> = []
+    let p = i + 1
+    while p < body_end {
+        if !me_is_open_delim(toks[p]) {
+            p += 1
+            continue
+        }
+        let m_end = me_find_balanced_end(toks, p, body_end)
+        if m_end >= body_end {
+            break
+        }
+        let matcher = me_tok_slice(toks, p + 1, m_end)
+        p = m_end + 1
+        if p >= body_end || toks[p] != "=>" {
+            break
+        }
+        p += 1
+        if p >= body_end || !me_is_open_delim(toks[p]) {
+            break
+        }
+        let t_end = me_find_balanced_end(toks, p, body_end)
+        if t_end >= body_end {
+            break
+        }
+        let template = me_tok_slice(toks, p + 1, t_end)
+        arms.push(MacroArm { matcher, template })
+        p = t_end + 1
+        if p < body_end && toks[p] == ";" {
+            p += 1
+        }
+    }
+    if arms.is_empty() {
+        return .None
+    }
+    .Some(MacroRuleDef {
+        name,
+        defining_crate: defining_crate.clone(),
+        is_exported,
+        arms,
+    })
+}
+
+pub fn extract_macro_call_parts(src: str, span: Span) -> Option<(str, str)> {
+    let raw = span_str(src, span)
+    if raw.is_empty() || raw.contains("macro_rules!") {
+        return .None
+    }
+    // Skip leading outer attributes `#[...]`
+    let i: u64 = 0
+    let n = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            i += 1
+            continue
+        }
+        if b == '#' && i + 1 < n && raw.byte(i + 1) == '[' {
+            let depth: u64 = 0
+            let k = i + 1
+            while k < n {
+                let c = raw.byte(k)
+                if c == '[' { depth += 1 }
+                else if c == ']' {
+                    if depth > 0 { depth -= 1 }
+                    if depth == 0 {
+                        i = k + 1
+                        break
+                    }
+                }
+                k += 1
+            }
+            continue
+        }
+        if b == '/' && i + 1 < n && raw.byte(i + 1) == '/' {
+            while i < n && raw.byte(i) != '\n' {
+                i += 1
+            }
+            continue
+        }
+        break
+    }
+    let bang = n
+    let k = i
+    while k < n {
+        let c = raw.byte(k)
+        if c == '!' {
+            bang = k
+            break
+        }
+        if c == '{' || c == '(' || c == '[' || c == ';' {
+            return .None
+        }
+        k += 1
+    }
+    if bang >= n {
+        return .None
+    }
+    let path_v: view str = raw[i..bang]
+    let path_s = path_v.trim()
+    let name = strip_self_prefix(path_s)
+    if name.is_empty() || name == "macro_rules" {
+        return .None
+    }
+    let after_v: view str = raw[(bang + 1)..n]
+    let after_s = after_v.trim()
+    if after_s.is_empty() {
+        return .None
+    }
+    // Strip optional trailing `;`
+    if after_s.ends_with(";") {
+        let sv: view str = after_s[0..(after_s.len() - 1)]
+        after_s = sv.trim()
+    }
+    .Some((name, after_s))
+}
+
+priv fn me_clone_singles(src: Map<str, str>) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    for (k, v) in src.entries() {
+        out.insert(k.clone(), v.clone())
+    }
+    out
+}
+
+priv fn me_clone_reps(src: Map<str, Vec<str>>) -> Map<str, Vec<str>> {
+    let out = Map.new<str, Vec<str>>()
+    for (k, v) in src.entries() {
+        let nv: Vec<str> = []
+        for i in 0..v.len() {
+            nv.push(v[i].clone())
+        }
+        out.insert(k.clone(), nv)
+    }
+    out
+}
+
+priv fn me_is_literal_tok(t: str) -> bool {
+    if t.is_empty() {
+        return false
+    }
+    let b = t.byte(0)
+    (b >= '0' && b <= '9') || b == '"' || b == '\'' || t == "true" || t == "false"
+        || t.starts_with("b\"") || t.starts_with("b'") || t.starts_with("r\"") || t.starts_with("r#")
+}
+
+priv fn me_match_frag(frag: str, input: Vec<str>, i_pos: u64, i_end: u64, next_lit: str) -> Option<u64> {
+    if frag == "vis" {
+        if i_pos < i_end && input[i_pos] == "pub" {
+            let p = i_pos + 1
+            if p < i_end && input[p] == "(" {
+                let pend = me_find_balanced_end(input, p, i_end)
+                if pend < i_end {
+                    return .Some(pend + 1)
+                }
+            }
+            return .Some(p)
+        }
+        return .Some(i_pos)
+    }
+    if i_pos >= i_end {
+        return .None
+    }
+    match frag {
+        "ident" => {
+            if me_is_ident_tok(input[i_pos]) { .Some(i_pos + 1) } else { .None }
+        }
+        "lifetime" => {
+            if input[i_pos].starts_with("'") { .Some(i_pos + 1) } else { .None }
+        }
+        "literal" => {
+            if input[i_pos] == "-" && i_pos + 1 < i_end && me_is_literal_tok(input[i_pos + 1]) {
+                .Some(i_pos + 2)
+            } else if me_is_literal_tok(input[i_pos]) {
+                .Some(i_pos + 1)
+            } else {
+                .None
+            }
+        }
+        "tt" => {
+            if me_is_open_delim(input[i_pos]) {
+                let pend = me_find_balanced_end(input, i_pos, i_end)
+                if pend < i_end { .Some(pend + 1) } else { .None }
+            } else {
+                .Some(i_pos + 1)
+            }
+        }
+        "block" => {
+            if input[i_pos] == "{" {
+                let pend = me_find_balanced_end(input, i_pos, i_end)
+                if pend < i_end { .Some(pend + 1) } else { .None }
+            } else {
+                .None
+            }
+        }
+        "meta" => {
+            let p = i_pos
+            if !me_is_ident_tok(input[p]) {
+                return .None
+            }
+            p += 1
+            while p + 1 < i_end && input[p] == "::" && me_is_ident_tok(input[p + 1]) {
+                p += 2
+            }
+            if p < i_end && input[p] == "(" {
+                let pend = me_find_balanced_end(input, p, i_end)
+                if pend < i_end {
+                    return .Some(pend + 1)
+                }
+            } else if p + 1 < i_end && input[p] == "=" {
+                p += 1
+                if input[p] == "-" && p + 1 < i_end && me_is_literal_tok(input[p + 1]) {
+                    return .Some(p + 2)
+                }
+                return .Some(p + 1)
+            }
+            .Some(p)
+        }
+        "path" => {
+            let p = i_pos
+            if input[p] == "::" {
+                p += 1
+            }
+            if p >= i_end || !me_is_ident_tok(input[p]) {
+                return .None
+            }
+            p += 1
+            while p < i_end {
+                if input[p] == "::" && p + 1 < i_end && me_is_ident_tok(input[p + 1]) {
+                    p += 2
+                } else if input[p] == "<" {
+                    let angle: u64 = 0
+                    while p < i_end {
+                        if input[p] == "<" { angle += 1 }
+                        else if input[p] == ">" {
+                            if angle > 0 { angle -= 1 }
+                            if angle == 0 { p += 1; break }
+                        } else if input[p] == ">>" {
+                            if angle >= 2 { angle -= 2 } else { angle = 0 }
+                            if angle == 0 { p += 1; break }
+                        }
+                        p += 1
+                    }
+                } else {
+                    break
+                }
+            }
+            .Some(p)
+        }
+        "ty" | "expr" | "pat" | "stmt" => {
+            let p = i_pos
+            let paren: u64 = 0
+            let bracket: u64 = 0
+            let brace: u64 = 0
+            let angle: u64 = 0
+            while p < i_end {
+                let t = input[p]
+                if paren == 0 && bracket == 0 && brace == 0 && angle == 0 {
+                    if !next_lit.is_empty() && t == next_lit && p > i_pos {
+                        break
+                    }
+                    if t == "," || t == ";" || t == "=>" || t == ")" || t == "]" || t == "}" {
+                        break
+                    }
+                    if frag == "ty" && (t == "=" || t == "{" || t == "where") && p > i_pos {
+                        break
+                    }
+                }
+                if t == "(" { paren += 1 }
+                else if t == ")" {
+                    if paren == 0 { break }
+                    paren -= 1
+                } else if t == "[" { bracket += 1 }
+                else if t == "]" {
+                    if bracket == 0 { break }
+                    bracket -= 1
+                } else if t == "{" { brace += 1 }
+                else if t == "}" {
+                    if brace == 0 { break }
+                    brace -= 1
+                } else if frag == "ty" && t == "<" {
+                    angle += 1
+                } else if frag == "ty" && t == ">" {
+                    if angle == 0 { break }
+                    angle -= 1
+                } else if frag == "ty" && t == ">>" {
+                    if angle == 0 { break }
+                    if angle >= 2 { angle -= 2 } else { angle = 0 }
+                }
+                p += 1
+            }
+            if p > i_pos { .Some(p) } else { .None }
+        }
+        "item" => {
+            let p = i_pos
+            while p < i_end {
+                if input[p] == "#" && p + 1 < i_end && input[p + 1] == "[" {
+                    let pend = me_find_balanced_end(input, p + 1, i_end)
+                    if pend < i_end { p = pend + 1; continue }
+                }
+                break
+            }
+            if p < i_end && input[p] == "pub" {
+                p += 1
+                if p < i_end && input[p] == "(" {
+                    let pend = me_find_balanced_end(input, p, i_end)
+                    if pend < i_end { p = pend + 1 }
+                }
+            }
+            while p < i_end {
+                let t = input[p]
+                if t == ";" {
+                    return .Some(p + 1)
+                }
+                if t == "{" {
+                    let pend = me_find_balanced_end(input, p, i_end)
+                    if pend < i_end { return .Some(pend + 1) }
+                    return .None
+                }
+                if me_is_open_delim(t) {
+                    let pend = me_find_balanced_end(input, p, i_end)
+                    if pend < i_end { p = pend + 1; continue }
+                    return .None
+                }
+                p += 1
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn me_collect_pattern_vars(matcher: Vec<str>, lo: u64, hi: u64, mut out: Vec<str>) {
+    let i = lo
+    while i < hi {
+        if matcher[i] == "$" && i + 3 < hi && me_is_ident_tok(matcher[i + 1]) && matcher[i + 2] == ":" && me_is_ident_tok(matcher[i + 3]) {
+            out.push(matcher[i + 1].clone())
+            i += 4
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn me_match_seq(
+    matcher: Vec<str>,
+    m_pos: u64,
+    m_end: u64,
+    input: Vec<str>,
+    i_pos: u64,
+    i_end: u64,
+    move singles: Map<str, str>,
+    move reps: Map<str, Vec<str>>,
+    mut fuel: u32,
+) -> MatchResult {
+    if fuel == 0 {
+        return MatchResult { ok: false, i_pos, singles, reps }
+    }
+    fuel -= 1
+    if m_pos >= m_end {
+        return MatchResult { ok: true, i_pos, singles, reps }
+    }
+    let mt = matcher[m_pos]
+    if mt == "$" && m_pos + 1 < m_end {
+        // Repetition: `$( <sub_matcher> ) <sep>? <*|+|?>`
+        if matcher[m_pos + 1] == "(" {
+            let sub_end = me_find_balanced_end(matcher, m_pos + 1, m_end)
+            if sub_end >= m_end {
+                return MatchResult { ok: false, i_pos, singles, reps }
+            }
+            let after = sub_end + 1
+            let sep = ""
+            let op = ""
+            if after < m_end {
+                let t1 = matcher[after]
+                if t1 == "*" || t1 == "+" || t1 == "?" {
+                    op = t1
+                    after += 1
+                } else if after + 1 < m_end {
+                    let t2 = matcher[after + 1]
+                    if t2 == "*" || t2 == "+" || t2 == "?" {
+                        sep = t1
+                        op = t2
+                        after += 2
+                    }
+                }
+            }
+            if op.is_empty() {
+                return MatchResult { ok: false, i_pos, singles, reps }
+            }
+            let rep_vars: Vec<str> = []
+            me_collect_pattern_vars(matcher, m_pos + 2, sub_end, mut rep_vars)
+            let min_count: u64 = if op == "+" { 1 } else { 0 }
+            let max_count: u64 = if op == "?" { 1 } else { 512 }
+            let cur_pos = i_pos
+            let cur_reps = me_clone_reps(reps)
+            let count: u64 = 0
+            while count < max_count && fuel > 0 {
+                let iter_pos = cur_pos
+                if count > 0 && !sep.is_empty() {
+                    if iter_pos < i_end && input[iter_pos] == sep {
+                        iter_pos += 1
+                    } else {
+                        break
+                    }
+                }
+                let iter_singles = me_clone_singles(singles)
+                let iter_res = me_match_seq(matcher, m_pos + 2, sub_end, input, iter_pos, i_end, move iter_singles, me_clone_reps(cur_reps), mut fuel)
+                if !iter_res.ok || iter_res.i_pos == cur_pos {
+                    // Allow trailing separator if present when repetition stops
+                    break
+                }
+                for vi in 0..rep_vars.len() {
+                    let vn = rep_vars[vi]
+                    let val = if iter_res.singles.get_view(vn) is .Some(sv) { sv.to_owned() } else { "" }
+                    let existing = if cur_reps.get_view(vn) is .Some(ev) {
+                        let copy: Vec<str> = []
+                        for ei in 0..ev.len() { copy.push(ev[ei].clone()) }
+                        copy
+                    } else {
+                        []
+                    }
+                    existing.push(val)
+                    cur_reps.insert(vn.clone(), existing)
+                }
+                cur_pos = iter_res.i_pos
+                count += 1
+            }
+            if count < min_count {
+                return MatchResult { ok: false, i_pos, singles, reps }
+            }
+            return me_match_seq(matcher, after, m_end, input, cur_pos, i_end, move singles, move cur_reps, mut fuel)
+        }
+        // Metavariable: `$name:frag`
+        if m_pos + 3 < m_end && me_is_ident_tok(matcher[m_pos + 1]) && matcher[m_pos + 2] == ":" && me_is_ident_tok(matcher[m_pos + 3]) {
+            let vname = matcher[m_pos + 1]
+            let frag = matcher[m_pos + 3]
+            let next_lit = if m_pos + 4 < m_end && matcher[m_pos + 4] != "$" { matcher[m_pos + 4] } else { "" }
+            if me_match_frag(frag, input, i_pos, i_end, next_lit) is .Some(next_i) {
+                let captured = me_join_tokens(me_tok_slice(input, i_pos, next_i))
+                let next_singles = me_clone_singles(singles)
+                next_singles.insert(vname.clone(), captured)
+                return me_match_seq(matcher, m_pos + 4, m_end, input, next_i, i_end, move next_singles, move reps, mut fuel)
+            }
+            return MatchResult { ok: false, i_pos, singles, reps }
+        }
+    }
+    // Literal token match
+    if i_pos >= i_end || input[i_pos] != mt {
+        return MatchResult { ok: false, i_pos, singles, reps }
+    }
+    me_match_seq(matcher, m_pos + 1, m_end, input, i_pos + 1, i_end, move singles, move reps, mut fuel)
+}
+
+priv fn me_find_rep_len(template: Vec<str>, lo: u64, hi: u64, reps: Map<str, Vec<str>>) -> u64 {
+    let i = lo
+    while i < hi {
+        if template[i] == "$" && i + 1 < hi {
+            let name = template[i + 1]
+            if reps.get_view(name) is .Some(vs) {
+                return vs.len()
+            }
+        }
+        i += 1
+    }
+    0
+}
+
+priv fn me_transcribe_seq(
+    template: Vec<str>,
+    lo: u64,
+    hi: u64,
+    singles: Map<str, str>,
+    reps: Map<str, Vec<str>>,
+    defining_crate: str,
+    mut out_toks: Vec<str>,
+    mut byte_budget: u64,
+) {
+    let i = lo
+    while i < hi && byte_budget > 0 {
+        let t = template[i]
+        if t == "$" && i + 1 < hi {
+            let nxt = template[i + 1]
+            if nxt == "(" {
+                let sub_end = me_find_balanced_end(template, i + 1, hi)
+                if sub_end < hi {
+                    let after = sub_end + 1
+                    let sep = ""
+                    let op = ""
+                    if after < hi {
+                        let t1 = template[after]
+                        if t1 == "*" || t1 == "+" || t1 == "?" {
+                            op = t1
+                            after += 1
+                        } else if after + 1 < hi {
+                            let t2 = template[after + 1]
+                            if t2 == "*" || t2 == "+" || t2 == "?" {
+                                sep = t1
+                                op = t2
+                                after += 2
+                            }
+                        }
+                    }
+                    if !op.is_empty() {
+                        let count = me_find_rep_len(template, i + 2, sub_end, reps)
+                        if op == "?" && count > 1 {
+                            count = 1
+                        }
+                        for ri in 0..count {
+                            if ri > 0 && !sep.is_empty() {
+                                out_toks.push(sep.clone())
+                                if byte_budget >= sep.len() { byte_budget -= sep.len() } else { byte_budget = 0 }
+                            }
+                            let iter_singles = me_clone_singles(singles)
+                            for (rk, rv) in reps.entries() {
+                                if ri < rv.len() {
+                                    iter_singles.insert(rk.clone(), rv[ri].clone())
+                                }
+                            }
+                            me_transcribe_seq(template, i + 2, sub_end, iter_singles, reps, defining_crate, mut out_toks, mut byte_budget)
+                        }
+                        i = after
+                        continue
+                    }
+                }
+            } else if nxt == "crate" {
+                let cname = if defining_crate.is_empty() { "crate" } else { defining_crate.clone() }
+                out_toks.push(cname.clone())
+                if byte_budget >= cname.len() { byte_budget -= cname.len() } else { byte_budget = 0 }
+                i += 2
+                continue
+            } else if singles.get_view(nxt) is .Some(sv) {
+                if !sv.is_empty() {
+                    let sub_toks = me_lex_strs(sv.to_owned())
+                    for si in 0..sub_toks.len() {
+                        let st = sub_toks[si]
+                        out_toks.push(st.clone())
+                        if byte_budget >= st.len() { byte_budget -= st.len() } else { byte_budget = 0 }
+                    }
+                }
+                i += 2
+                continue
+            }
+        }
+        out_toks.push(t.clone())
+        if byte_budget >= t.len() { byte_budget -= t.len() } else { byte_budget = 0 }
+        i += 1
+    }
+}
+
+pub fn expand_macro_call(def: MacroRuleDef, args_src: str) -> Option<str> {
+    let trimmed = args_src.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let first = trimmed.byte(0)
+    let last = trimmed.byte(trimmed.len() - 1)
+    let is_delimited = (first == '(' && last == ')') || (first == '[' && last == ']') || (first == '{' && last == '}')
+    if !is_delimited || trimmed.len() < 2 {
+        return .None
+    }
+    let inner_v: view str = trimmed[1..(trimmed.len() - 1)]
+    let input = me_lex_strs(inner_v.to_owned())
+    for ai in 0..def.arms.len() {
+        let arm = def.arms[ai]
+        let singles = Map.new<str, str>()
+        let reps = Map.new<str, Vec<str>>()
+        let fuel: u32 = 4096
+        let res = me_match_seq(arm.matcher, 0, arm.matcher.len(), input, 0, input.len(), move singles, move reps, mut fuel)
+        if res.ok && res.i_pos == input.len() {
+            let out_toks: Vec<str> = []
+            let budget: u64 = 65536
+            me_transcribe_seq(arm.template, 0, arm.template.len(), res.singles, res.reps, def.defining_crate, mut out_toks, mut budget)
+            if budget == 0 {
+                return .None
+            }
+            let expanded = me_join_tokens(out_toks)
+            if !expanded.trim().is_empty() {
+                return .Some(expanded)
+            }
+        }
+    }
+    .None
+}
