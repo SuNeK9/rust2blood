@@ -77,6 +77,7 @@ pub fn bridge_is_valid_id(name: str) -> bool {
 
 pub fn is_abi_scalar(ty: str) -> bool {
     match ty {
+        "bool" => true
         "i8" | "i16" | "i32" | "i64" => true
         "u8" | "u16" | "u32" | "u64" => true
         "f32" | "f64" => true
@@ -90,6 +91,7 @@ pub fn is_abi_slice(ty: str) -> bool {
 
 pub fn abi_to_c_type(ty: str) -> str {
     match ty {
+        "bool" => "bool"
         "i8" => "int8_t"
         "i16" => "int16_t"
         "i32" => "int32_t"
@@ -116,6 +118,7 @@ pub fn abi_to_rust_type(ty: str) -> str {
 
 pub fn abi_to_ctypes(ty: str) -> str {
     match ty {
+        "bool" => "c_bool"
         "i8" => "c_int8"
         "i16" => "c_int16"
         "i32" => "c_int32"
@@ -132,6 +135,7 @@ pub fn abi_to_ctypes(ty: str) -> str {
 
 pub fn abi_to_go_type(ty: str) -> str {
     match ty {
+        "bool" => "bool"
         "i8" => "int8"
         "i16" => "int16"
         "i32" => "int32"
@@ -149,6 +153,7 @@ pub fn abi_to_go_type(ty: str) -> str {
 
 pub fn abi_to_go_ctype(ty: str) -> str {
     match ty {
+        "bool" => "bool"
         "i8" => "int8_t"
         "i16" => "int16_t"
         "i32" => "int32_t"
@@ -476,7 +481,7 @@ pub fn is_batch_eligible(f: BridgeFn, all_fns: Vec<BridgeFn>) -> bool {
     if f.args.len() != 1 {
         return false
     }
-    if !is_abi_scalar(f.args[0].ty) {
+    if !is_abi_scalar(f.args[0].ty) || f.args[0].ty == "bool" || f.result == "bool" {
         return false
     }
     let batch_name = "${f.name}_batch"
@@ -627,7 +632,7 @@ priv fn gen_bindings_h(fns: Vec<BridgeFn>, batch_fns: Vec<str>) -> str {
     let out = std.bytes.Bytes.with_capacity(1024)
     out.push_str("/* Generated C ABI header by rust2blood. */\n")
     out.push_str("#ifndef RUST2BLOOD_BRIDGE_H\n#define RUST2BLOOD_BRIDGE_H\n\n")
-    out.push_str("#include <stddef.h>\n#include <stdint.h>\n\n")
+    out.push_str("#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n\n")
     out.push_str("#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n")
     out.push_str("extern int32_t blood_thread_enter(void);\n")
     out.push_str("extern void blood_thread_leave(void);\n")

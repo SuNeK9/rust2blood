@@ -245,8 +245,8 @@ pub fn emit_expr(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32) {
     match e.kind {
         .IntLit { span } => emit_int_lit(mut ctx, span_str(ast.src, span))
         .FloatLit { span } => emit_float_lit(mut ctx, span_str(ast.src, span))
-        .CharLit { span } => ctx.out.push_str(span_text(ast.src, span))
-        .ByteLit { span } => emit_byte_lit(mut ctx, span_str(ast.src, span))
+        .CharLit { span } => emit_byte_or_char_lit(mut ctx, span_str(ast.src, span), false)
+        .ByteLit { span } => emit_byte_or_char_lit(mut ctx, span_str(ast.src, span), true)
         .StrLit { span, is_raw } => emit_str_lit(mut ctx, span_str(ast.src, span), is_raw)
         .ByteStrLit { span } => {
             ctx.out.push_str("std.bytes.of_str(")
@@ -391,13 +391,32 @@ pub fn emit_expr(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32) {
     }
 }
 
-priv fn emit_byte_lit(mut ctx: EmitCtx, raw: str) {
-    if raw.len() >= 3 && raw.starts_with("b'") {
-        let inner: view str = raw[1..raw.len()]
-        ctx.out.push_str(inner)
+priv fn emit_byte_or_char_lit(mut ctx: EmitCtx, raw: str, is_byte: bool) {
+    let inner: view str = if is_byte && raw.len() >= 3 && raw.starts_with("b'") {
+        raw[1..raw.len()]
     } else {
-        ctx.out.push_str(raw)
+        raw
     }
+    if inner == "'\\0'" {
+        if is_byte {
+            ctx.out.push_str("0u8")
+        } else {
+            ctx.out.push_str("0u32")
+        }
+        return
+    }
+    if inner.len() == 6 && inner.starts_with("'\\x") && inner.ends_with("'") {
+        let hex: view str = inner[3..5]
+        ctx.out.push_str("0x")
+        ctx.out.push_str(hex)
+        if is_byte {
+            ctx.out.push_str("u8")
+        } else {
+            ctx.out.push_str("u32")
+        }
+        return
+    }
+    ctx.out.push_str(inner)
 }
 
 /// Parsed 128-bit unsigned integer value split into low and high 64-bit words.
@@ -673,6 +692,10 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
                 ctx.out.push_str(parts[1])
                 return
             }
+            if ctx.inline_mods.contains(parts[0]) {
+                ctx.out.push_str(escape_blood_ident(parts[1]))
+                return
+            }
         }
         for i in 0..parts.len() {
             if i > 0 {
@@ -745,6 +768,13 @@ priv fn emit_binary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: BinOp, lhs
 priv fn emit_cast(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32, ty_id: u32) {
     let target_ty = map_rust_type(ast, sema, ty_id)
     let src_ty = infer_expr_type(ast, sema, ctx.locals, expr_id)
+    if expr_id.to_u64() < ast.exprs.len() {
+        let ek = ast.exprs[expr_id.to_u64()].kind
+        if (target_ty == "u32" && ek is .CharLit { .. }) || (target_ty == "u8" && ek is .ByteLit { .. }) {
+            emit_expr(mut ctx, ast, sema, expr_id)
+            return
+        }
+    }
     if target_ty == "u64" && expr_id.to_u64() < ast.exprs.len() {
         let e = ast.exprs[expr_id.to_u64()]
         if e.kind is .MethodCall { receiver: _, method, turbofish: _, args: _ } {

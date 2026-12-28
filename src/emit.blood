@@ -42,6 +42,7 @@ pub struct EmitCtx {
     pub diagnostics: Vec<str>
     pub temp_counter: u64
     pub assoc_consts: Set<str>
+    pub inline_mods: Set<str>
     pub return_as_break: bool
     pub opts: TranspileOptions
 }
@@ -61,6 +62,7 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         diagnostics: []
         temp_counter: 0
         assoc_consts: Set.new<str>()
+        inline_mods: Set.new<str>()
         return_as_break: false
         opts: TranspileOptions {
             namespace_name: opts.namespace_name.clone()
@@ -1194,15 +1196,69 @@ pub fn escape_str_content(s: str) -> str {
     out.to_str() catch { std.Malformed => "" }
 }
 
-pub fn transpile_ast(ast: Ast, opts: TranspileOptions) -> TranspileOutput {
-    let sema = analyze_ast(ast)
-    let ctx = EmitCtx.new(opts)
-    // Pre-collect associated constants declared inside impl blocks so paths like `A::ZERO` or `<f32 as Size>::N` resolve to `A_ZERO` / `f32_N`.
-    for item_id in ast.root_items {
-        if item_id.to_u64() >= ast.items.len() {
-            continue
+priv fn emit_item(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, item_id: u32, mut reports: Vec<FnReport>, mut uses_stdio: bool, mut uses_env: bool) {
+    if item_id.to_u64() >= ast.items.len() {
+        return
+    }
+    let it = ast.items[item_id.to_u64()]
+    match it.kind {
+        .Struct(sid) => emit_struct_decl(mut ctx, ast, sema, sid)
+        .Enum(eid) => emit_enum_decl(mut ctx, ast, sema, eid)
+        .Const(cid) => emit_const_decl(mut ctx, ast, sema, cid)
+        .Trait(tid) => emit_trait_decl(mut ctx, ast, sema, tid)
+        .Impl(iid) => emit_impl_decl(mut ctx, ast, sema, iid, mut reports, mut uses_stdio, mut uses_env)
+        .Fn(fid) => {
+            let rep = emit_fn_decl(mut ctx, ast, sema, fid, "", "", empty_range())
+            if rep.translated {
+                if ctx.current_fn_uses_stdio {
+                    uses_stdio = true
+                }
+                if ctx.current_fn_uses_env {
+                    uses_env = true
+                }
+            }
+            reports.push(rep)
         }
-        if ast.items[item_id.to_u64()].kind is .Impl(iid) {
+        .TypeAlias(_) => {}
+        .Use(_) => {}
+        .Mod(mid) => {
+            if mid.to_u64() < ast.mods.len() {
+                let md = ast.mods[mid.to_u64()]
+                if !md.is_external {
+                    if md.derives.is_test && !ctx.opts.emit_tests {
+                        return
+                    }
+                    let mname = span_str(ast.src, md.name)
+                    ctx.out.push_str("// mod ")
+                    ctx.out.push_str(mname)
+                    ctx.out.push_byte('\n')
+                    for i in 0..md.items.len {
+                        let idx = (md.items.start + i).to_u64()
+                        if idx < ast.id_pool.len() {
+                            emit_item(mut ctx, ast, sema, ast.id_pool[idx], mut reports, mut uses_stdio, mut uses_env)
+                        }
+                    }
+                }
+            }
+        }
+        .Unsupported(sp) => {
+            let raw = span_str(ast.src, sp)
+            let lines = raw.lines()
+            for line in lines {
+                ctx.out.push_str("// TODO(rust2blood): unsupported item: ")
+                ctx.out.push_str(line)
+                ctx.out.push_byte('\n')
+            }
+        }
+    }
+}
+
+priv fn collect_ctx_items(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, item_id: u32) {
+    if item_id.to_u64() >= ast.items.len() {
+        return
+    }
+    match ast.items[item_id.to_u64()].kind {
+        .Impl(iid) => {
             if iid.to_u64() < ast.impls.len() {
                 let imp = ast.impls[iid.to_u64()]
                 let tty = if imp.target_ty != NO_ID { strip_generic_args(map_rust_type(ast, sema, imp.target_ty)) } else { "" }
@@ -1225,6 +1281,30 @@ pub fn transpile_ast(ast: Ast, opts: TranspileOptions) -> TranspileOutput {
                 }
             }
         }
+        .Mod(mid) => {
+            if mid.to_u64() < ast.mods.len() {
+                let md = ast.mods[mid.to_u64()]
+                if !md.is_external {
+                    ctx.inline_mods.insert(span_str(ast.src, md.name))
+                    for i in 0..md.items.len {
+                        let idx = (md.items.start + i).to_u64()
+                        if idx < ast.id_pool.len() {
+                            collect_ctx_items(mut ctx, ast, sema, ast.id_pool[idx])
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn transpile_ast(ast: Ast, opts: TranspileOptions) -> TranspileOutput {
+    let sema = analyze_ast(ast)
+    let ctx = EmitCtx.new(opts)
+    // Pre-collect associated constants and inline module names (recursing into inline mods).
+    for item_id in ast.root_items {
+        collect_ctx_items(mut ctx, ast, sema, item_id)
     }
     ctx.out.push_str("namespace ")
     ctx.out.push_str(ctx.opts.namespace_name)
@@ -1244,51 +1324,7 @@ pub fn transpile_ast(ast: Ast, opts: TranspileOptions) -> TranspileOutput {
     let uses_env = false
 
     for item_id in ast.root_items {
-        if item_id.to_u64() >= ast.items.len() {
-            continue
-        }
-        let it = ast.items[item_id.to_u64()]
-        match it.kind {
-            .Struct(sid) => emit_struct_decl(mut ctx, ast, sema, sid)
-            .Enum(eid) => emit_enum_decl(mut ctx, ast, sema, eid)
-            .Const(cid) => emit_const_decl(mut ctx, ast, sema, cid)
-            .Trait(tid) => emit_trait_decl(mut ctx, ast, sema, tid)
-            .Impl(iid) => emit_impl_decl(mut ctx, ast, sema, iid, mut reports, mut uses_stdio, mut uses_env)
-            .Fn(fid) => {
-                let rep = emit_fn_decl(mut ctx, ast, sema, fid, "", "", empty_range())
-                if rep.translated {
-                    if ctx.current_fn_uses_stdio {
-                        uses_stdio = true
-                    }
-                    if ctx.current_fn_uses_env {
-                        uses_env = true
-                    }
-                }
-                reports.push(rep)
-            }
-            .TypeAlias(_) => {}
-            .Use(_) => {}
-            .Mod(mid) => {
-                if mid.to_u64() < ast.mods.len() {
-                    let md = ast.mods[mid.to_u64()]
-                    if !md.is_external {
-                        let mname = span_str(ast.src, md.name)
-                        ctx.out.push_str("// mod ")
-                        ctx.out.push_str(mname)
-                        ctx.out.push_byte('\n')
-                    }
-                }
-            }
-            .Unsupported(sp) => {
-                let raw = span_str(ast.src, sp)
-                let lines = raw.lines()
-                for line in lines {
-                    ctx.out.push_str("// TODO(rust2blood): unsupported item: ")
-                    ctx.out.push_str(line)
-                    ctx.out.push_byte('\n')
-                }
-            }
-        }
+        emit_item(mut ctx, ast, sema, item_id, mut reports, mut uses_stdio, mut uses_env)
     }
 
     for rep in reports {

@@ -101,12 +101,15 @@ priv fn Parser.can_start_expr(k: TokKind) -> bool {
         | .Ident | .RawIdent | .KwSelfVal | .KwSelfTy | .KwSuper | .KwCrate | .ColonColon
         | .LParen | .LBracket | .LBrace | .Bang | .Minus | .Star | .And | .Or | .OrOr
         | .KwIf | .KwWhile | .KwLoop | .KwFor | .KwMatch | .KwMove | .KwUnsafe | .KwConst | .KwReturn | .KwBreak | .KwContinue
-        | .DotDot | .DotDotEq | .Lifetime => true
+        | .DotDot | .DotDotEq | .Lifetime | .Pound => true
         _ => false
     }
 }
 
 pub fn Parser.parse_prefix_expr(mut p: Parser) -> u32 {
+    while p.peek_kind() is .Pound && p.peek_kind_at(1) is .LBracket {
+        let _ = p.parse_attrs_and_docs()
+    }
     let start = p.peek().start
     let k = p.peek_kind()
     // Labeled loop/while/for/block: `'a: loop { ... }`
@@ -508,6 +511,10 @@ pub fn Parser.parse_struct_lit(mut p: Parser, start: u32, path: Span) -> u32 {
     let fids = Vec.new<u32>()
     let rest = NO_ID
     while !p.is_eof() && !(p.peek_kind() is .RBrace) {
+        if p.peek_kind() is .Pound && p.peek_kind_at(1) is .LBracket {
+            let _ = p.parse_attrs_and_docs()
+            continue
+        }
         if p.eat(.DotDot) {
             rest = p.parse_expr(0)
             p.eat(.Comma)
@@ -645,6 +652,10 @@ pub fn Parser.parse_match_expr(mut p: Parser, start: u32) -> u32 {
     let arms = Vec.new<u32>()
     p.expect(.LBrace, "expected `{` in `match` expression")
     while !p.is_eof() && !(p.peek_kind() is .RBrace) {
+        if p.peek_kind() is .Pound && p.peek_kind_at(1) is .LBracket {
+            let _ = p.parse_attrs_and_docs()
+            continue
+        }
         let a_start = p.peek().start
         let pat = p.parse_pat()
         let guard = if p.eat(.KwIf) { p.parse_expr(0) } else { NO_ID }

@@ -748,3 +748,104 @@ test "e2e blood check issue 17 inline const block expr" {
         check_emitted_pkg("issue17_const_block", src)?
     }
 }
+
+test "e2e blood check inline mod emission and cfg test filtering" {
+    let src = """
+    mod math {
+        pub struct Pair { pub a: i32, pub b: i32 }
+        pub fn sum_pair(p: Pair) -> i32 { p.a + p.b }
+    }
+
+    pub fn run() -> i32 {
+        let p = Pair { a: 3, b: 4 };
+        math::sum_pair(p)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn hidden_when_disabled() {}
+    }
+    """
+    let out_with = transpile_source(src.clone(), TranspileOptions { emit_tests: true })
+    assert out_with.parse_errors.is_empty()
+    assert out_with.code.contains("pub struct Pair")
+    assert out_with.code.contains("pub fn sum_pair")
+    assert out_with.code.contains("sum_pair(p)")
+
+    let out_no_test = transpile_source(src.clone(), TranspileOptions { emit_tests: false })
+    assert out_no_test.parse_errors.is_empty()
+    assert out_no_test.code.contains("pub fn sum_pair")
+    assert !out_no_test.code.contains("hidden_when_disabled")
+
+    provide { std.sys.Host } {
+        check_emitted_pkg("inline_mod_emit", src)?
+    }
+}
+
+test "e2e blood check byte and char hex null escapes" {
+    let src = """
+    pub fn classify_byte(b: u8) -> u8 {
+        match b {
+            b'\\0' => 0,
+            b'\\x01'..=b'\\x1f' => 1,
+            b'\\x7f' => 2,
+            _ => 3,
+        }
+    }
+
+    pub fn is_nul(c: u32) -> bool {
+        c == '\\0' as u32 || c == '\\x7f' as u32
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("0x01")
+    assert out.code.contains("0x1f")
+    assert out.code.contains("0x7f")
+    assert !out.code.contains("'\\0'")
+    assert !out.code.contains("'\\x7f'")
+    provide { std.sys.Host } {
+        check_emitted_pkg("byte_hex_null_escapes", src)?
+    }
+}
+
+test "e2e blood check issue 18 outer attrs on stmts blocks arms fields" {
+    let src = """
+    pub struct P { pub x: i32, pub y: i32 }
+
+    pub fn f(x: i32) -> i32 {
+        #[cfg(feature = "a")]
+        let a = x + 1;
+        #[allow(unused)]
+        {
+            a
+        }
+    }
+
+    pub fn g(x: i32) -> i32 {
+        match x {
+            #[cfg(feature = "a")]
+            0 => 1,
+            #[allow(unreachable_patterns)]
+            _ => 2,
+        }
+    }
+
+    pub fn h(x: i32) -> P {
+        P {
+            #[cfg(feature = "a")]
+            x: x,
+            #[allow(unused)]
+            y: 0,
+        }
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.translated_count == 3
+    assert out.blocked_count == 0
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue18_outer_attrs", src)?
+    }
+}

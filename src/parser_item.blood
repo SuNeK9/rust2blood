@@ -601,6 +601,10 @@ pub fn Parser.parse_block(mut p: Parser, is_unsafe: bool) -> u32 {
         if p.eat(.Semi) {
             continue
         }
+        if p.peek_kind() is .Pound && p.peek_kind_at(1) is .LBracket {
+            let _ = p.parse_attrs_and_docs()
+            continue
+        }
         let k = p.peek_kind()
         // `let` statement
         if k is .KwLet {

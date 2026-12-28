@@ -169,3 +169,37 @@ test "cli parses flags for translate, workspace, bridge, and bench" {
     let bad = parse_cli_args(["translate"])
     assert bad.error.len() > 0
 }
+
+test "verify generates byte slice bool and boundary integer probes" {
+    let rng = Rng.new(42)
+    assert sample_literal_for("bool", 0, false, mut rng) == "false"
+    assert sample_literal_for("bool", 1, false, mut rng) == "true"
+    assert sample_literal_for("[u8]", 0, false, mut rng) == "&[]"
+    assert sample_literal_for("[u8]", 1, false, mut rng) == "&[0u8]"
+    assert sample_literal_for("[u8]", 2, false, mut rng) == "&[255u8]"
+    assert sample_literal_for("[u8]", 3, false, mut rng) == "&[0u8, 1, 2, 3]"
+    assert sample_literal_for("[u8]", 4, false, mut rng) == "b\"hello\""
+    let prng_slice = sample_literal_for("[u8]", 5, false, mut rng)
+    assert prng_slice.starts_with("&[")
+    assert prng_slice.contains("u8")
+    assert sample_literal_for("u64", 4, false, mut rng) == "127u64"
+    assert sample_literal_for("u64", 5, false, mut rng) == "128u64"
+    assert sample_literal_for("u64", 6, false, mut rng) == "255u64"
+    assert sample_literal_for("u64", 7, false, mut rng) == "256u64"
+    assert sample_literal_for("i8", 4, false, mut rng) == "127i8"
+    assert is_abi_scalar("bool")
+    assert abi_to_c_type("bool") == "bool"
+    assert abi_to_ctypes("bool") == "c_bool"
+    assert abi_to_go_type("bool") == "bool"
+    assert abi_to_go_ctype("bool") == "bool"
+    let bfn = BridgeFn {
+        name: "has_zero",
+        args: [BridgeArg { name: "xs", ty: "[u8]", is_mut: false }],
+        result: "bool",
+        has_needs: false,
+    }
+    let vrs = generate_verify_rs("pub fn has_zero(xs: &[u8]) -> bool { xs.contains(&0) }", [bfn], VerifyOptions { count: 8 }, [], "", false)
+    assert vrs.contains("b\"hello\"")
+    assert vrs.contains("&[255u8]")
+    assert !vrs.contains(".to_bits()")
+}
