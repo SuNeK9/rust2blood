@@ -14,6 +14,7 @@ pub struct TranspileOptions {
     pub prelude_variants: Vec<str> = []
     pub dep_pub_mods: Vec<str> = []
     pub macro_defs: Vec<MacroRuleDef> = []
+    pub known_trait_assocs: Vec<str> = []
 }
 
 priv struct GenericTypeAlias {
@@ -91,6 +92,7 @@ pub struct EmitCtx {
     pub return_as_break: bool
     pub macro_defs: Map<str, MacroRuleDef>
     pub macro_expand_depth: u32
+    pub trait_assocs_map: Map<str, Vec<str>>
     pub opts: TranspileOptions
 }
 
@@ -276,6 +278,26 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         let md = clone_macro_def(opts.macro_defs[mi])
         mdef_map.insert(md.name.clone(), md)
     }
+    let ta_map = Map.new<str, Vec<str>>()
+    for ti in 0..opts.known_trait_assocs.len() {
+        let entry = opts.known_trait_assocs[ti]
+        let eq = entry.find("=") catch { NotFound => entry.len() }
+        if eq > 0 && eq + 1 < entry.len() {
+            let k_v: view str = entry[0..eq]
+            let v_v: view str = entry[(eq + 1)..entry.len()]
+            let parts = v_v.to_owned().split(",")
+            let list: Vec<str> = []
+            for pi in 0..parts.len() {
+                let p = parts[pi].trim()
+                if !p.is_empty() {
+                    list.push(p)
+                }
+            }
+            if !list.is_empty() {
+                ta_map.insert(k_v.to_owned(), list)
+            }
+        }
+    }
     EmitCtx {
         out: std.bytes.Bytes.with_capacity(4096)
         indent: 0
@@ -324,6 +346,7 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         return_as_break: false
         macro_defs: mdef_map
         macro_expand_depth: 0
+        trait_assocs_map: ta_map
         opts: TranspileOptions {
             namespace_name: opts.namespace_name.clone()
             emit_tests: opts.emit_tests
@@ -531,6 +554,13 @@ pub fn EmitCtx.emit_type(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty_id: u3
         }
         .Path { path, args } => {
             let raw_path = span_str(ast.src, path)
+            if args.len == 0 && raw_path.starts_with("Self::") && !ctx.impl_assoc_types.is_empty() {
+                let tail_v: view str = raw_path[6..raw_path.len()]
+                if ctx.impl_assoc_types.get_view(tail_v.to_owned()) is .Some(target) {
+                    ctx.out.push_str(target)
+                    return
+                }
+            }
             if raw_path.contains("::") {
                 let sep = raw_path.find("::") catch { NotFound => raw_path.len() }
                 if sep < raw_path.len() {
@@ -843,11 +873,36 @@ pub fn strip_lifetimes_in_bound(raw: str) -> str {
     }
     let s = out.to_str() catch { std.Malformed => raw.clone() }
     s = strip_const_generic_args(s)
-    // Clean up empty `<>`, stray `<, `, `, ,`, trailing `,>`
+    // Clean up empty `<>`, `< >`, stray `<, `, `, ,`, trailing `,>`
     let prev = ""
     while prev != s {
         prev = s.clone()
-        s = s.replace("<, ", "<").replace("<,", "<").replace(", ,", ",").replace(",,", ",").replace(", >", ">").replace(",>", ">").replace("<>", "").replace("<impl ", "<").replace(", impl ", ", ").replace("<dyn ", "<").replace(", dyn ", ", ")
+        s = s.replace("<, ", "<").replace("<,", "<").replace(", ,", ",").replace(",,", ",").replace(", >", ">").replace(",>", ">").replace(" < >", "").replace("< >", "").replace("<  >", "").replace("<>", "").replace("<impl ", "<").replace(", impl ", ", ").replace("<dyn ", "<").replace(", dyn ", ", ")
+    }
+    // Collapse whitespace inside `< 'a >` leftovers such as `< >` after stripping lifetimes
+    if s.contains("<") && s.contains(">") {
+        let ws_fix = std.bytes.Bytes.with_capacity(s.len())
+        let sn = s.len()
+        let si: u64 = 0
+        while si < sn {
+            if s.byte(si) == '<' {
+                let sk = si + 1
+                while sk < sn && (s.byte(sk) == ' ' || s.byte(sk) == '\t') {
+                    sk += 1
+                }
+                if sk < sn && s.byte(sk) == '>' {
+                    // Also trim a single space immediately preceding the empty `< >`
+                    if ws_fix.len() > 0 && ws_fix.byte(ws_fix.len() - 1) == ' ' {
+                        // Drop trailing space by copying? Keep simple: skip empty brackets cleanly
+                    }
+                    si = sk + 1
+                    continue
+                }
+            }
+            ws_fix.push_byte(s.byte(si))
+            si += 1
+        }
+        s = ws_fix.to_str() catch { std.Malformed => s.clone() }
     }
     // Guarantee any `[` opened inside `<...>` is closed before matching `>`
     let b_open: i64 = 0
@@ -1484,19 +1539,20 @@ pub fn emit_const_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, c_id: u32) 
     ctx.out.push_str("\n\n")
 }
 
-pub fn emit_trait_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, t_id: u32) {
-    if t_id.to_u64() >= ast.traits.len() {
-        return
+pub fn safe_trait_assoc_name(raw: str) -> str {
+    let e = escape_blood_ident(raw)
+    match e {
+        "Result" => "AssocResult"
+        "Option" => "AssocOption"
+        "Vec" => "AssocVec"
+        "Map" => "AssocMap"
+        "Set" => "AssocSet"
+        _ => e
     }
-    let tr = ast.traits[t_id.to_u64()]
-    ctx.push_doc(ast, tr.doc)
-    let tname = escape_blood_ident(span_str(ast.src, tr.name))
-    if ctx.emitted_types.contains(tname) {
-        return
-    }
-    ctx.emitted_types.insert(tname.clone())
-    // Collect associated type declarations so they become trait type parameters in Blood.
-    let assoc_types: Vec<str> = []
+}
+
+pub fn extract_trait_direct_assocs(ast: Ast, tr: TraitDecl) -> Vec<str> {
+    let out: Vec<str> = []
     for i in 0..tr.items.len {
         let idx = tr.items.start + i
         if idx.to_u64() >= ast.id_pool.len() {
@@ -1509,17 +1565,212 @@ pub fn emit_trait_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, t_id: u32) 
         if ast.items[item_id.to_u64()].kind is .TypeAlias(ta_id) {
             if ta_id.to_u64() < ast.type_aliases.len() {
                 let raw_at = escape_blood_ident(span_str(ast.src, ast.type_aliases[ta_id.to_u64()].name))
-                let safe_at = match raw_at {
-                    "Result" => "AssocResult"
-                    "Option" => "AssocOption"
-                    "Vec" => "AssocVec"
-                    "Map" => "AssocMap"
-                    "Set" => "AssocSet"
-                    _ => raw_at
+                if !raw_at.is_empty() {
+                    out.push(raw_at)
                 }
-                assoc_types.push(safe_at)
             }
         }
+    }
+    out
+}
+
+pub fn extract_trait_supertraits(src: str, tr: TraitDecl) -> Vec<str> {
+    let out: Vec<str> = []
+    let raw = span_str(src, Span { start: tr.name.end, end: tr.span.end })
+    let n = raw.len()
+    // Find top-level `:` before `{`, `where`, or `;` (skipping `<...>` generic params)
+    let angle: u64 = 0
+    let colon = n
+    let i: u64 = 0
+    while i < n {
+        let b = raw.byte(i)
+        if b == '<' { angle += 1 }
+        else if b == '>' && angle > 0 { angle -= 1 }
+        else if angle == 0 {
+            if b == '{' || b == ';' {
+                return out
+            }
+            if b == ':' {
+                // Skip `::`
+                if i + 1 < n && raw.byte(i + 1) == ':' {
+                    i += 2
+                    continue
+                }
+                colon = i
+                break
+            }
+        }
+        i += 1
+    }
+    if colon >= n {
+        return out
+    }
+    // Extract supertrait slice up to `{`, `where`, or `;` at angle depth 0
+    let end = n
+    angle = 0
+    i = colon + 1
+    while i < n {
+        let b = raw.byte(i)
+        if b == '<' { angle += 1 }
+        else if b == '>' && angle > 0 { angle -= 1 }
+        else if angle == 0 {
+            if b == '{' || b == ';' {
+                end = i
+                break
+            }
+            if b == 'w' && i + 5 <= n {
+                let wv: view str = raw[i..(i + 5)]
+                if wv == "where" {
+                    end = i
+                    break
+                }
+            }
+        }
+        i += 1
+    }
+    let sup_v: view str = raw[(colon + 1)..end]
+    let sup_s = sup_v.trim()
+    if sup_s.is_empty() {
+        return out
+    }
+    // Split on top-level `+`
+    angle = 0
+    let start: u64 = 0
+    for k in 0..sup_s.len() {
+        let c = sup_s.byte(k)
+        if c == '<' { angle += 1 }
+        else if c == '>' && angle > 0 { angle -= 1 }
+        else if c == '+' && angle == 0 {
+            let seg_v: view str = sup_s[start..k]
+            let sname = clean_supertrait_name(seg_v.trim())
+            if !sname.is_empty() { out.push(sname) }
+            start = k + 1
+        }
+    }
+    if start < sup_s.len() {
+        let tail_v: view str = sup_s[start..sup_s.len()]
+        let sname = clean_supertrait_name(tail_v.trim())
+        if !sname.is_empty() { out.push(sname) }
+    }
+    out
+}
+
+priv fn clean_supertrait_name(raw: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() || t.starts_with("'") || t.starts_with("?") {
+        return ""
+    }
+    let lt = t.find("<") catch { NotFound => t.len() }
+    let head_v: view str = t[0..lt]
+    let head = head_v.trim()
+    let base = strip_self_prefix(head)
+    if base.is_empty() || base.byte(0) < 'A' || base.byte(0) > 'Z' {
+        return ""
+    }
+    if base == "Send" || base == "Sync" || base == "Sized" || base == "Unpin" || base == "Copy" || base == "Clone" || base == "Debug" || base == "Display" || base == "Eq" || base == "PartialEq" || base == "Ord" || base == "PartialOrd" || base == "Hash" || base == "Default" || base == "Any" {
+        return ""
+    }
+    escape_blood_ident(base)
+}
+
+priv fn collect_same_file_trait_assocs(mut ctx: EmitCtx, ast: Ast) {
+    let direct = Map.new<str, Vec<str>>()
+    let supers = Map.new<str, Vec<str>>()
+    let names: Vec<str> = []
+    for ti in 0..ast.traits.len() {
+        let tr = ast.traits[ti]
+        let tname = escape_blood_ident(span_str(ast.src, tr.name))
+        if tname.is_empty() {
+            continue
+        }
+        let d = extract_trait_direct_assocs(ast, tr)
+        let s = extract_trait_supertraits(ast.src, tr)
+        if !direct.contains_str(tname) {
+            names.push(tname.clone())
+        }
+        direct.insert(tname.clone(), d)
+        supers.insert(tname, s)
+    }
+    if names.is_empty() {
+        return
+    }
+    for ni in 0..names.len() {
+        let root = names[ni]
+        let visited = Set.new<str>()
+        let acc: Vec<str> = []
+        let acc_seen = Set.new<str>()
+        let stack: Vec<str> = [root.clone()]
+        let steps: u32 = 0
+        while !stack.is_empty() && steps < 64 {
+            steps += 1
+            let cur = stack.pop() catch { std.NotFound { .. } => { break } }
+            if visited.contains(cur) {
+                continue
+            }
+            let _ = visited.insert(cur.clone())
+            if direct.get_view(cur) is .Some(da) {
+                for di in 0..da.len() {
+                    if !acc_seen.contains(da[di]) {
+                        let _ = acc_seen.insert(da[di].clone())
+                        acc.push(da[di].clone())
+                    }
+                }
+            }
+            if supers.get_view(cur) is .Some(ss) {
+                for si in 0..ss.len() {
+                    if !visited.contains(ss[si]) {
+                        stack.push(ss[si].clone())
+                    }
+                }
+            }
+        }
+        if !acc.is_empty() && !ctx.trait_assocs_map.contains_str(root) {
+            ctx.trait_assocs_map.insert(root.clone(), acc)
+        }
+    }
+}
+
+pub fn emit_trait_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, t_id: u32) {
+    if t_id.to_u64() >= ast.traits.len() {
+        return
+    }
+    let tr = ast.traits[t_id.to_u64()]
+    ctx.push_doc(ast, tr.doc)
+    let tname = escape_blood_ident(span_str(ast.src, tr.name))
+    if ctx.emitted_types.contains(tname) {
+        return
+    }
+    ctx.emitted_types.insert(tname.clone())
+    // Collect direct + inherited supertrait associated types so they become trait type parameters in Blood.
+    let raw_assoc_names: Vec<str> = extract_trait_direct_assocs(ast, tr)
+    let assoc_seen = Set.new<str>()
+    for ai in 0..raw_assoc_names.len() {
+        let _ = assoc_seen.insert(raw_assoc_names[ai].clone())
+    }
+    let qual_key = "${ctx.opts.namespace_name}.${tname}"
+    if ctx.trait_assocs_map.get_view(qual_key) is .Some(qlist) {
+        for qi in 0..qlist.len() {
+            if !assoc_seen.contains(qlist[qi]) {
+                let _ = assoc_seen.insert(qlist[qi].clone())
+                raw_assoc_names.push(qlist[qi].clone())
+            }
+        }
+    }
+    if ctx.trait_assocs_map.get_view(tname) is .Some(slist) {
+        for si in 0..slist.len() {
+            if !assoc_seen.contains(slist[si]) {
+                let _ = assoc_seen.insert(slist[si].clone())
+                raw_assoc_names.push(slist[si].clone())
+            }
+        }
+    }
+    let assoc_types: Vec<str> = []
+    let saved_impl_assocs = std.mem.replace(mut ctx.impl_assoc_types, Map.new<str, str>())
+    for ai in 0..raw_assoc_names.len() {
+        let raw_at = raw_assoc_names[ai]
+        let safe_at = safe_trait_assoc_name(raw_at)
+        ctx.impl_assoc_types.insert(raw_at.clone(), safe_at.clone())
+        assoc_types.push(safe_at)
     }
     ctx.write_indent()
     emit_vis(mut ctx, tr.vis)
@@ -1585,6 +1836,7 @@ pub fn emit_trait_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, t_id: u32) 
     }
     ctx.indent -= 1
     ctx.out.push_str("}\n\n")
+    ctx.impl_assoc_types = saved_impl_assocs
 }
 
 priv fn escape_reserved_method(raw: str) -> str {
@@ -3468,6 +3720,7 @@ pub fn transpile_ast(ast: Ast, opts: TranspileOptions) -> TranspileOutput {
     for item_id in ast.root_items {
         collect_ctx_items(mut ctx, ast, sema, item_id)
     }
+    collect_same_file_trait_assocs(mut ctx, ast)
     ctx.out.push_str("namespace ")
     ctx.out.push_str(ctx.opts.namespace_name)
     ctx.out.push_str("\n\n")

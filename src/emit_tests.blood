@@ -2691,3 +2691,59 @@ test "emit and e2e blood check wave 32 macro_rules item expander and fallback" {
         check_emitted_pkg("wave32_macro_rules_expander", src)?
     }
 }
+
+test "emit and e2e blood check wave 33 lifetime spacing nested reps supertrait assocs and expr macro" {
+    let src = """
+    macro_rules! define_with_lt {
+        ($$name:ident) => {
+            pub struct $$name<'a> { pub data: &'a str }
+        };
+    }
+    define_with_lt!(Reader);
+
+    macro_rules! define_wrappers {
+        ($$($$(#[$$attr:meta])* $$vis:vis struct $$name:ident($$ty:ty);)*) => {
+            $$(
+                $$vis struct $$name { pub v: $$ty }
+            )*
+        };
+    }
+    define_wrappers! {
+        #[derive(Copy, Clone)]
+        #[inline]
+        pub struct WrapA(u32);
+        pub struct WrapB(i64);
+    }
+
+    macro_rules! wrap_ok {
+        ($$e:expr) => { Ok($$e) };
+    }
+    pub fn make_ok() -> Result<i32, str> {
+        wrap_ok!(42)
+    }
+
+    pub trait RootTypes {
+        type Item;
+        type Result;
+    }
+    pub trait MidTypes: RootTypes {
+        type Tag;
+    }
+    pub trait LeafOps: MidTypes {
+        fn build(&self, x: Self::Item, t: Self::Tag) -> Self::Result;
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("pub struct Reader {")
+    assert !out.code.contains("Reader <")
+    assert !out.code.contains("Reader< >")
+    assert out.code.contains("pub struct WrapA")
+    assert out.code.contains("pub struct WrapB")
+    assert out.code.contains(".Ok(42)")
+    assert out.code.contains("trait LeafOps<Tag, Item, AssocResult>")
+    assert out.code.contains("fn build(val: Self, x: Item, t: Tag) -> AssocResult;")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave33_nested_macros_supertraits", src)?
+    }
+}

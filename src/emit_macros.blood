@@ -82,6 +82,44 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
             }
         }
         _ => {
+            if ctx.macro_expand_depth < 2 {
+                let found_def: Option<MacroRuleDef> = if ctx.macro_defs.get_view(seg) is .Some(md) {
+                    .Some(clone_macro_def(md))
+                } else {
+                    .None
+                }
+                if found_def is .Some(mdef) {
+                    let inner_raw = span_str(ast.src, Span { start: body_start, end: body_end })
+                    let wrapped = "(${inner_raw})"
+                    if expand_macro_call(mdef, wrapped) is .Some(expanded) {
+                        let wrap_src = "fn __m() { ${expanded} }"
+                        let sub_ast = parse_rust(move wrap_src)
+                        if sub_ast.parse_errors.len() == 0 && sub_ast.fns.len() == 1 {
+                            let body_id = sub_ast.fns[0].body
+                            if body_id != NO_ID && body_id.to_u64() < sub_ast.exprs.len() {
+                                if sub_ast.exprs[body_id.to_u64()].kind is .Block { stmts, tail, is_unsafe: _ } {
+                                    let expr_id = tail
+                                    if expr_id == NO_ID && stmts.len == 1 && stmts.start.to_u64() < sub_ast.id_pool.len() {
+                                        let sid = sub_ast.id_pool[stmts.start.to_u64()]
+                                        if sid.to_u64() < sub_ast.stmts.len() {
+                                            if sub_ast.stmts[sid.to_u64()].kind is .Expr { expr: se, has_semi: _ } {
+                                                expr_id = se
+                                            }
+                                        }
+                                    }
+                                    if expr_id != NO_ID {
+                                        let sub_sema = analyze_ast(sub_ast)
+                                        ctx.macro_expand_depth += 1
+                                        emit_expr(mut ctx, sub_ast, sub_sema, expr_id)
+                                        ctx.macro_expand_depth -= 1
+                                        return
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             ctx.mark_unsupported("unsupported macro: ${name}!")
             ctx.out.push_str("()")
         }

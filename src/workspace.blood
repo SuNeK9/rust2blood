@@ -1197,6 +1197,7 @@ priv fn run_single_crate_into(
     prelude_variants: Vec<str>,
     dep_pub_mods: Vec<str>,
     macro_defs: Vec<MacroRuleDef>,
+    known_trait_assocs: Vec<str>,
     opts: WorkspaceOptions,
     mut reports: Vec<WorkspaceFileReport>,
     file_prefix: str,
@@ -1243,6 +1244,7 @@ priv fn run_single_crate_into(
             prelude_variants: prelude_variants.clone(),
             dep_pub_mods: dep_pub_mods.clone(),
             macro_defs: ws_clone_macro_defs(macro_defs),
+            known_trait_assocs: known_trait_assocs.clone(),
         }
         let result = transpile_source(move src, t_opts)
         let deduped = dedup_workspace_code(result.code, unit, mut seen_fns, mut seen_types, mut seen_consts)
@@ -1309,6 +1311,9 @@ pub fn run_workspace(
         let crate_prelude_variants = Map.new<str, Vec<str>>()
         let crate_pub_mods = Map.new<str, Vec<str>>()
         let crate_macros = Map.new<str, Vec<MacroRuleDef>>()
+        let trait_direct_assocs = Map.new<str, Vec<str>>()
+        let trait_supers = Map.new<str, Vec<str>>()
+        let trait_keys_by_crate = Map.new<str, Vec<str>>()
         let dep_graph = Map.new<str, Vec<str>>()
         let reexport_keys_by_crate = Map.new<str, Vec<str>>()
         for i in 0..members.len() {
@@ -1332,6 +1337,7 @@ pub fn run_workspace(
             let pre_var_list: Vec<str> = []
             let pub_mod_list: Vec<str> = []
             let macro_list: Vec<MacroRuleDef> = []
+            let tkey_list: Vec<str> = []
             let globs: Vec<str> = []
             let rx_keys: Vec<str> = []
             let raw_aliases: Vec<(str, Vec<str>, Vec<str>, str)> = []
@@ -1445,6 +1451,21 @@ pub fn run_workspace(
                                     }
                                 }
                             }
+                        } else if ik is .Trait(tid) {
+                            if tid.to_u64() < ast.traits.len() {
+                                let tr = ast.traits[tid.to_u64()]
+                                let tnm = escape_blood_ident(span_str(ast.src, tr.name))
+                                if !tnm.is_empty() {
+                                    let tkey = "${mpkg}.${tnm}"
+                                    let da = extract_trait_direct_assocs(ast, tr)
+                                    let ss = extract_trait_supertraits(ast.src, tr)
+                                    if !trait_direct_assocs.contains_str(tkey) {
+                                        tkey_list.push(tkey.clone())
+                                    }
+                                    trait_direct_assocs.insert(tkey.clone(), da)
+                                    trait_supers.insert(tkey, ss)
+                                }
+                            }
                         } else if ik is .Unsupported(_) {
                             if parse_macro_rules_def(ast.src, ast.items[iid.to_u64()].span, mpkg.clone(), false) is .Some(mdef) {
                                 macro_list.push(mdef)
@@ -1494,6 +1515,7 @@ pub fn run_workspace(
             crate_prelude_variants.insert(mpkg.clone(), pre_var_list)
             crate_pub_mods.insert(mpkg.clone(), pub_mod_list)
             crate_macros.insert(mpkg.clone(), macro_list)
+            trait_keys_by_crate.insert(mpkg.clone(), tkey_list)
             crate_defs.insert(mpkg.clone(), defs)
             crate_globs.insert(mpkg.clone(), globs)
             reexport_keys_by_crate.insert(mpkg.clone(), rx_keys)
@@ -1583,6 +1605,65 @@ pub fn run_workspace(
                 crate_def_lists.insert(mpkg.clone(), def_list)
                 crate_enum_variants.insert(mpkg.clone(), ev_list)
             }
+        }
+
+        // Build transitive supertrait associated-type closure per crate (depth-bounded, cycle-safe).
+        let crate_trait_assocs = Map.new<str, Vec<str>>()
+        for i in 0..members.len() {
+            let mpkg = member_pkgs[i].clone()
+            let t_entries: Vec<str> = []
+            if trait_keys_by_crate.get_view(mpkg) is .Some(tkeys) {
+                for ki in 0..tkeys.len() {
+                    let root_key = tkeys[ki]
+                    let visited = Set.new<str>()
+                    let acc: Vec<str> = []
+                    let acc_seen = Set.new<str>()
+                    let stack: Vec<str> = [root_key.clone()]
+                    let steps: u32 = 0
+                    while !stack.is_empty() && steps < 64 {
+                        steps += 1
+                        let cur = stack.pop() catch { std.NotFound { .. } => { break } }
+                        if visited.contains(cur) {
+                            continue
+                        }
+                        let _ = visited.insert(cur.clone())
+                        if trait_direct_assocs.get_view(cur) is .Some(da) {
+                            for di in 0..da.len() {
+                                if !acc_seen.contains(da[di]) {
+                                    let _ = acc_seen.insert(da[di].clone())
+                                    acc.push(da[di].clone())
+                                }
+                            }
+                        }
+                        if trait_supers.get_view(cur) is .Some(ss) {
+                            for si in 0..ss.len() {
+                                let sn = ss[si]
+                                let same_key = "${mpkg}.${sn}"
+                                if trait_direct_assocs.contains_str(same_key) && !visited.contains(same_key) {
+                                    stack.push(same_key)
+                                } else if dep_graph.get_view(mpkg) is .Some(ds) {
+                                    for dj in 0..ds.len() {
+                                        let dk = "${ds[dj]}.${sn}"
+                                        if trait_direct_assocs.contains_str(dk) && !visited.contains(dk) {
+                                            stack.push(dk)
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !acc.is_empty() {
+                        let abuf = std.bytes.Bytes.with_capacity(32)
+                        for ai in 0..acc.len() {
+                            if ai > 0 { abuf.push_byte(',') }
+                            abuf.push_str(acc[ai])
+                        }
+                        t_entries.push("${root_key}=${ws_bytes_str(move abuf)}")
+                    }
+                }
+            }
+            crate_trait_assocs.insert(mpkg.clone(), t_entries)
         }
 
         let reports: Vec<WorkspaceFileReport> = []
@@ -1790,8 +1871,17 @@ pub fn run_workspace(
                     m_defs.push(ws_clone_macro_def(sms[mi]))
                 }
             }
+            let ta_assoc_list: Vec<str> = []
+            if crate_trait_assocs.get_view(mpkg) is .Some(self_ta) {
+                for ti in 0..self_ta.len() { ta_assoc_list.push(self_ta[ti].clone()) }
+            }
+            for j in 0..sibling_deps.len() {
+                if crate_trait_assocs.get_view(sibling_deps[j]) is .Some(dep_ta) {
+                    for ti in 0..dep_ta.len() { ta_assoc_list.push(dep_ta[ti].clone()) }
+                }
+            }
             let mout = std.path.join(out_dir, mpkg)
-            let (mf, mt, mb) = run_single_crate_into(mabs, mout, mpkg.clone(), sibling_deps, rx_list, exp_list, ta_list, ev_list, pre_imps, pre_vars, pm_list, m_defs, opts, mut reports, mpkg)?
+            let (mf, mt, mb) = run_single_crate_into(mabs, mout, mpkg.clone(), sibling_deps, rx_list, exp_list, ta_list, ev_list, pre_imps, pre_vars, pm_list, m_defs, ta_assoc_list, opts, mut reports, mpkg)?
             total_files += mf
             total_translated += mt
             total_blocked += mb
@@ -1825,8 +1915,9 @@ pub fn run_workspace(
     let empty_pv: Vec<str> = []
     let empty_pm: Vec<str> = []
     let empty_md: Vec<MacroRuleDef> = []
+    let empty_tassocs: Vec<str> = []
     let reports: Vec<WorkspaceFileReport> = []
-    let (total_files, total_translated, total_blocked) = run_single_crate_into(input_path, out_dir, opts.namespace_name.clone(), empty_deps, empty_rx, empty_exp, empty_ta, empty_ev, empty_pi, empty_pv, empty_pm, empty_md, opts, mut reports, "")?
+    let (total_files, total_translated, total_blocked) = run_single_crate_into(input_path, out_dir, opts.namespace_name.clone(), empty_deps, empty_rx, empty_exp, empty_ta, empty_ev, empty_pi, empty_pv, empty_pm, empty_md, empty_tassocs, opts, mut reports, "")?
 
     let check_ok: bool = true
     let check_output: str = ""
