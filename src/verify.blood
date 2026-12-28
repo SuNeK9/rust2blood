@@ -1,0 +1,397 @@
+namespace rust2blood
+
+// Differential verifier and native Rust vs Blood latency benchmarker.
+// Compiles Blood staticlib + rustc verify.rs (-C overflow-checks=yes),
+// tests seeded + edge-case vectors, and optionally measures median ns/call.
+
+pub struct VerifyOptions {
+    pub count: u64 = 32
+    pub seed: u64 = 42
+    pub edges: bool = false
+    pub bench: bool = false
+    pub edition: str = "2024"
+}
+
+pub struct VerifyResult {
+    pub passed: bool
+    pub verified_fns: u64
+    pub total_samples: u64
+    pub report_json: str
+    pub error: str
+}
+
+@derive(Copy)
+pub struct Rng {
+    pub state: u64
+}
+
+pub fn Rng.new(seed: u64) -> Rng {
+    let s = if seed == 0 { 0x9E3779B97F4A7C15 } else { seed }
+    Rng { state: s }
+}
+
+@overflow(wrap)
+pub fn Rng.next_u64(mut rng: Rng) -> u64 {
+    let x = rng.state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    rng.state = x
+    x
+}
+
+@overflow(wrap)
+pub fn Rng.range_i64(mut rng: Rng, lo: i64, hi: i64) -> i64 {
+    let span: u64 = (hi - lo + 1).to_u64()
+    let r = rng.next_u64() % span
+    lo + r.to_i64()
+}
+
+priv fn verify_bytes_str(move b: std.bytes.Bytes) -> str {
+    b.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn verify_contains_str(xs: Vec<str>, needle: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+pub fn edge_literal_for(ty: str, index: u64) -> Option<str> {
+    if index == 0 {
+        return .Some("${ty}::MIN")
+    }
+    if index == 1 {
+        return .Some("${ty}::MAX")
+    }
+    if ty.starts_with("f") {
+        if index == 2 {
+            return .Some("-0.0${ty}")
+        }
+        if index == 3 {
+            return .Some("${ty}::MIN_POSITIVE")
+        }
+        if index == 4 {
+            return .Some("0.5${ty}")
+        }
+        if index == 5 {
+            return .Some("${ty}::INFINITY")
+        }
+        if index == 6 {
+            return .Some("${ty}::NEG_INFINITY")
+        }
+    }
+    .None
+}
+
+pub fn sample_literal_for(ty: str, index: u64, edges: bool, mut rng: Rng) -> str {
+    if edges {
+        let e = edge_literal_for(ty, index)
+        if e is .Some(lit) {
+            return lit
+        }
+    }
+    let n: i64 = if index == 0 {
+        0
+    } else if index == 1 {
+        1
+    } else if index == 2 {
+        -1
+    } else if index == 3 {
+        2
+    } else {
+        rng.range_i64(-10, 10)
+    }
+    if ty.starts_with("u") && n < 0 {
+        n = -n
+    }
+    "${n}${ty}"
+}
+
+pub fn generate_verify_rs(
+    rust_src: str,
+    fns: Vec<BridgeFn>,
+    opts: VerifyOptions,
+    batch_fns: Vec<str>,
+    prefix: str,
+    workspace_mode: bool,
+) -> str {
+    let rng = Rng.new(opts.seed)
+    let out = std.bytes.Bytes.with_capacity(4096)
+    if workspace_mode {
+        out.push_str("pub use original::*;\n")
+    }
+    out.push_str("mod bindings;\nmod original {\n")
+    out.push_str(rust_src)
+    out.push_str("\n}\nfn main() {\n")
+    for i in 0..fns.len() {
+        let f = fns[i]
+        let is_float = f.result.starts_with("f")
+        let suffix = if is_float { ".to_bits()" } else { "" }
+        let is_batch = verify_contains_str(batch_fns, f.name)
+        let vectors: Vec<str> = []
+        for s in 0..opts.count {
+            let args = std.bytes.Bytes.with_capacity(64)
+            for j in 0..f.args.len() {
+                if j > 0 {
+                    args.push_str(", ")
+                }
+                let lit = sample_literal_for(f.args[j].ty, s, opts.edges, mut rng)
+                args.push_str(lit)
+            }
+            let args_str = verify_bytes_str(move args)
+            if is_batch {
+                vectors.push(args_str.clone())
+            }
+            out.push_str("    assert_eq!(original::")
+            out.push_str(prefix)
+            out.push_str(f.name)
+            out.push_byte('(')
+            out.push_str(args_str)
+            out.push_byte(')')
+            out.push_str(suffix)
+            out.push_str(", bindings::")
+            out.push_str(f.name)
+            out.push_byte('(')
+            out.push_str(args_str)
+            out.push_str(").unwrap()")
+            out.push_str(suffix)
+            out.push_str(", \"")
+            out.push_str(f.name)
+            out.push_str(" sample ")
+            out.push_u64(s)
+            out.push_str("\");\n")
+        }
+        if is_batch {
+            out.push_str("    let src = [")
+            for k in 0..vectors.len() {
+                if k > 0 {
+                    out.push_str(", ")
+                }
+                out.push_str(vectors[k])
+            }
+            out.push_str("];\n    let mut dst = [0")
+            out.push_str(f.result)
+            out.push_str("; ")
+            out.push_u64(opts.count)
+            out.push_str("];\n    bindings::")
+            out.push_str(f.name)
+            out.push_str("_batch(&src, &mut dst).unwrap();\n")
+            out.push_str("    for idx in 0..src.len() {\n")
+            out.push_str("        assert_eq!(original::")
+            out.push_str(prefix)
+            out.push_str(f.name)
+            out.push_str("(src[idx])")
+            out.push_str(suffix)
+            out.push_str(", dst[idx]")
+            out.push_str(suffix)
+            out.push_str(");\n    }\n")
+            out.push_str("    assert!(bindings::")
+            out.push_str(f.name)
+            out.push_str("_batch(&src, &mut []).is_err());\n")
+            out.push_str("    bindings::")
+            out.push_str(f.name)
+            out.push_str("_batch(&[], &mut []).unwrap();\n")
+        }
+    }
+    out.push_str("}\n")
+    verify_bytes_str(move out)
+}
+
+pub fn generate_timing_rs(
+    rust_src: str,
+    fns: Vec<BridgeFn>,
+    opts: VerifyOptions,
+    batch_fns: Vec<str>,
+    prefix: str,
+    workspace_mode: bool,
+) -> str {
+    let rng = Rng.new(opts.seed)
+    let out = std.bytes.Bytes.with_capacity(4096)
+    if workspace_mode {
+        out.push_str("pub use original::*;\n")
+    }
+    out.push_str("mod bindings;\nmod original {\n")
+    out.push_str(rust_src)
+    out.push_str("\n}\nuse std::hint::black_box;\nfn main() {\n")
+    for i in 0..fns.len() {
+        let f = fns[i]
+        let is_batch = verify_contains_str(batch_fns, f.name)
+        let vars = std.bytes.Bytes.with_capacity(64)
+        for j in 0..f.args.len() {
+            if j > 0 {
+                vars.push_str(", ")
+            }
+            vars.push_byte('x')
+            vars.push_u64(j)
+        }
+        let vars_str = verify_bytes_str(move vars)
+        let pat = if f.args.len() == 0 { "()" } else { "(${vars_str},)" }
+        let single_vals: Vec<str> = []
+        out.push_str("    let cases = [")
+        for s in 0..opts.count {
+            if s > 0 {
+                out.push_str(", ")
+            }
+            let args = std.bytes.Bytes.with_capacity(64)
+            for j in 0..f.args.len() {
+                if j > 0 {
+                    args.push_str(", ")
+                }
+                let lit = sample_literal_for(f.args[j].ty, s, opts.edges, mut rng)
+                args.push_str(lit)
+            }
+            let args_str = verify_bytes_str(move args)
+            if is_batch {
+                single_vals.push(args_str.clone())
+            }
+            if f.args.len() == 0 {
+                out.push_str("()")
+            } else {
+                out.push_byte('(')
+                out.push_str(args_str)
+                out.push_str(",)")
+            }
+        }
+        out.push_str("];\n")
+        out.push_str("    for round in 0..13 {\n")
+        out.push_str("        for side in 0..2 {\n")
+        out.push_str("            let rust = (side + round) % 2 == 0;\n")
+        out.push_str("            let start = std::time::Instant::now();\n")
+        out.push_str("            if rust {\n")
+        out.push_str("                for k in 0..20000 {\n")
+        out.push_str("                    let ")
+        out.push_str(pat)
+        out.push_str(" = black_box(cases[k % cases.len()]);\n")
+        out.push_str("                    black_box(original::")
+        out.push_str(prefix)
+        out.push_str(f.name)
+        out.push_byte('(')
+        out.push_str(vars_str)
+        out.push_str("));\n                }\n")
+        out.push_str("            } else {\n")
+        out.push_str("                for k in 0..20000 {\n")
+        out.push_str("                    let ")
+        out.push_str(pat)
+        out.push_str(" = black_box(cases[k % cases.len()]);\n")
+        out.push_str("                    black_box(bindings::")
+        out.push_str(f.name)
+        out.push_byte('(')
+        out.push_str(vars_str)
+        out.push_str(").unwrap());\n                }\n")
+        out.push_str("            }\n")
+        out.push_str("            let elapsed = start.elapsed().as_nanos();\n")
+        out.push_str("            if round >= 2 {\n")
+        out.push_str("                println!(\"")
+        out.push_str(f.name)
+        out.push_str(" {} {}\", if rust { \"rust\" } else { \"blood_ffi\" }, elapsed);\n")
+        out.push_str("            }\n        }\n    }\n")
+
+        if is_batch {
+            out.push_str("    let values = [")
+            for k in 0..single_vals.len() {
+                if k > 0 {
+                    out.push_str(", ")
+                }
+                out.push_str(single_vals[k])
+            }
+            out.push_str("];\n")
+            out.push_str("    let input: Vec<_> = (0..20000).map(|k| values[k % values.len()]).collect();\n")
+            out.push_str("    let mut dst = vec![0")
+            out.push_str(f.result)
+            out.push_str("; 20000];\n")
+            out.push_str("    for round in 0..13 {\n")
+            out.push_str("        for side in 0..2 {\n")
+            out.push_str("            let rust = (round + side) % 2 == 0;\n")
+            out.push_str("            let start = std::time::Instant::now();\n")
+            out.push_str("            if rust {\n")
+            out.push_str("                for (x, y) in black_box(&input).iter().zip(&mut dst) {\n")
+            out.push_str("                    *y = original::")
+            out.push_str(prefix)
+            out.push_str(f.name)
+            out.push_str("(*x);\n                }\n")
+            out.push_str("            } else {\n")
+            out.push_str("                bindings::")
+            out.push_str(f.name)
+            out.push_str("_batch(black_box(&input), &mut dst).unwrap();\n")
+            out.push_str("            }\n")
+            out.push_str("            black_box(&dst);\n")
+            out.push_str("            let elapsed = start.elapsed().as_nanos();\n")
+            out.push_str("            if round >= 2 {\n")
+            out.push_str("                println!(\"")
+            out.push_str(f.name)
+            out.push_str(" {} {}\", if rust { \"rust_batch\" } else { \"blood_batch\" }, elapsed);\n")
+            out.push_str("            }\n        }\n    }\n")
+        }
+    }
+    out.push_str("}\n")
+    verify_bytes_str(move out)
+}
+
+pub fn run_verify(
+    pkg_dir: str,
+    ns: str,
+    rust_src: str,
+    fns: Vec<BridgeFn>,
+    opts: VerifyOptions,
+    batch_fns: Vec<str>,
+    prefix: str,
+    workspace_mode: bool,
+) -> VerifyResult needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, BridgeError } {
+    build_bridge_dir(pkg_dir, ns)?
+    let verify_code = generate_verify_rs(rust_src, fns, opts, batch_fns, prefix, workspace_mode)
+    let verify_rs_path = std.path.join(pkg_dir, "verify.rs")
+    let verify_bin = std.path.join(pkg_dir, "verify_bin")
+    std.sys.write_text(verify_rs_path, verify_code)?
+    let rustc_cmd = std.sys.command("rustc")
+        .arg("--edition")
+        .arg(opts.edition)
+        .arg("-C")
+        .arg("overflow-checks=yes")
+        .arg("verify.rs")
+        .arg("-L")
+        .arg(".")
+        .arg("-o")
+        .arg(verify_bin)
+        .cwd(pkg_dir)
+    let _c = std.sys.Process.run(rustc_cmd)?
+    let run_cmd = std.sys.command(verify_bin).cwd(pkg_dir)
+    let _r = std.sys.Process.run(run_cmd)?
+
+    let timing_report: str = ""
+    if opts.bench {
+        let timing_code = generate_timing_rs(rust_src, fns, opts, batch_fns, prefix, workspace_mode)
+        let timing_rs_path = std.path.join(pkg_dir, "timing.rs")
+        let timing_bin = std.path.join(pkg_dir, "timing_bin")
+        std.sys.write_text(timing_rs_path, timing_code)?
+        let rustc_t = std.sys.command("rustc")
+            .arg("--edition")
+            .arg(opts.edition)
+            .arg("-O")
+            .arg("-C")
+            .arg("overflow-checks=yes")
+            .arg("timing.rs")
+            .arg("-L")
+            .arg(".")
+            .arg("-o")
+            .arg(timing_bin)
+            .cwd(pkg_dir)
+        let _tc = std.sys.Process.run(rustc_t)?
+        let run_t = std.sys.command(timing_bin).cwd(pkg_dir)
+        let tout = std.sys.Process.run(run_t)?
+        timing_report = tout.stdout.to_str() catch { std.Malformed { .. } => "" }
+        std.sys.write_text(std.path.join(pkg_dir, "timings.raw"), timing_report)?
+    }
+    let total_samples = fns.len() * opts.count
+    let report = "{\"passed\":true,\"verified_fns\":${fns.len()},\"total_samples\":${total_samples}}"
+    VerifyResult {
+        passed: true,
+        verified_fns: fns.len(),
+        total_samples: total_samples,
+        report_json: report,
+        error: "",
+    }
+}

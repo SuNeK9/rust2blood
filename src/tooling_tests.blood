@@ -1,0 +1,171 @@
+namespace rust2blood
+
+test "bridge parses rust signatures and detects batch eligibility" {
+    let src = """
+    // sample numeric module
+    pub fn add(a: i32, b: i32) -> i32 {
+        a + b
+    }
+    pub fn inc(x: u64) -> u64 {
+        x + 1
+    }
+    pub fn mix(input: &[u8], mut out: &mut [u8]) -> u32 {
+        0
+    }
+    """
+    let fns = parse_bridge_signatures(src, true) catch {
+        BridgeError { message } => fail BridgeError { message: message }
+    }
+    assert fns.len() == 3
+    assert fns[0].name == "add"
+    assert fns[0].args.len() == 2
+    assert fns[0].result == "i32"
+    assert fns[1].name == "inc"
+    assert fns[2].args[0].ty == "[u8]"
+    assert fns[2].args[1].ty == "mut [u8]"
+
+    let batch = collect_batch_fns(fns)
+    assert batch.len() == 1
+    assert batch[0] == "inc"
+}
+
+test "bridge generates complete multi-host bundle and validates header" {
+    let src = """
+    pub fn double_val(x: i64) -> i64 {
+        x * 2
+    }
+    """
+    let cfg = BridgeConfig {
+        namespace_name: "baport",
+        origin: "math.rs",
+        source_sha256: "abc123",
+        batch: true,
+    }
+    let bundle = generate_bridge_bundle(src, true, cfg) catch {
+        BridgeError { message } => fail BridgeError { message: message }
+    }
+    assert bundle.namespace_name == "baport"
+    assert bundle.batch_fns.len() == 1
+    assert bundle.symbols.len() == 2
+    assert bundle.package_blood.contains("\"ba_double_val\"")
+    assert bundle.package_blood.contains("\"ba_double_val_batch\"")
+    assert bundle.exports_blood.contains("@export(\"ba_double_val\")")
+    assert bundle.bindings_rs.contains("pub fn double_val_batch(")
+    assert bundle.bindings_py.contains("def double_val(self, x0):")
+    assert bundle.bindings_go.contains("func Double_val(x0 int64) (int64,error)")
+    assert bundle.node_index_dts.contains("export function double_val(x0: bigint): bigint;")
+
+    let fns = parse_bridge_signatures(src, true) catch {
+        BridgeError { message } => fail BridgeError { message: message }
+    }
+    check_generated_header(bundle.bindings_h, fns, bundle.batch_fns) catch {
+        BridgeError { message } => fail BridgeError { message: message }
+    }
+}
+
+test "verify generates deterministic verify.rs and timing.rs" {
+    let src = "pub fn sq(x: f64) -> f64 { x * x }\n"
+    let fns = parse_bridge_signatures(src, true) catch {
+        BridgeError { message } => fail BridgeError { message: message }
+    }
+    let opts = VerifyOptions { count: 8, seed: 42, edges: true, bench: true, edition: "2024" }
+    let batch: Vec<str> = ["sq"]
+    let vrs = generate_verify_rs(src, fns, opts, batch, "", false)
+    assert vrs.contains("f64::MIN")
+    assert vrs.contains("f64::MAX")
+    assert vrs.contains("f64::INFINITY")
+    assert vrs.contains(".to_bits()")
+    assert vrs.contains("sq_batch(&src, &mut dst)")
+
+    let trs = generate_timing_rs(src, fns, opts, batch, "", false)
+    assert trs.contains("black_box")
+    assert trs.contains("blood_batch")
+    assert trs.contains("rust_batch")
+
+    let r1 = Rng.new(42)
+    let r2 = Rng.new(42)
+    assert r1.next_u64() == r2.next_u64()
+}
+
+test "bridge rejects invalid and reserved signatures" {
+    let bad = "pub fn ba_reserved(x: i32) -> i32 { x }"
+    let ok: bool = false
+    let _res = parse_bridge_signatures(bad, true) catch {
+        BridgeError { .. } => {
+            ok = true
+            []
+        }
+    }
+    assert ok
+}
+
+test "workspace helpers extract mods and format json report" {
+    let src = """
+    // top comment
+    pub mod alpha;
+    mod beta;
+    pub(crate) mod gamma;
+    mod inline { fn f() {} }
+    """
+    let mods = ws_extract_mod_decls(src)
+    assert mods.len() == 3
+    assert mods[0] == "alpha"
+    assert mods[1] == "beta"
+    assert mods[2] == "gamma"
+    assert ws_sanitize_unit_name("My-Mod/Sub.rs") == "my_mod_sub_rs"
+    assert ws_strip_rs_ext("math.rs") == "math"
+
+    let rep = WorkspaceReport {
+        files: [WorkspaceFileReport {
+            unit: "alpha",
+            rel_path: "alpha.rs",
+            blood_file: "src/alpha.blood",
+            blood_namespace: "baport",
+            translated_count: 4,
+            blocked_count: 0,
+            parse_error_count: 0,
+            status: "translated",
+            error: "",
+        }],
+        total_files: 1,
+        total_translated: 4,
+        total_blocked: 0,
+        check_ok: true,
+        check_output: "",
+    }
+    let json = format_workspace_report_json(rep)
+    assert json.contains("\"total_files\": 1")
+    assert json.contains("\"unit\": \"alpha\"")
+    assert json.contains("\"status\": \"translated\"")
+}
+
+test "cli parses flags for translate, workspace, bridge, and bench" {
+    let args: Vec<str> = [
+        "translate", "foo.rs", "out",
+        "--namespace", "myport",
+        "--bridge", "--batch", "--edges", "--count", "64", "--seed", "7",
+        "--check", "--json", "--strict",
+    ]
+    let cfg = parse_cli_args(args)
+    assert cfg.error.len() == 0
+    assert cfg.command == "translate"
+    assert cfg.src == "foo.rs"
+    assert cfg.out_dir == "out"
+    assert cfg.namespace_name == "myport"
+    assert cfg.emit_bridge
+    assert cfg.batch
+    assert cfg.do_verify
+    assert cfg.edges
+    assert cfg.count == 64
+    assert cfg.seed == 7
+    assert cfg.do_check
+    assert cfg.json
+    assert cfg.strict
+
+    let help = cli_help_text()
+    assert help.contains("rust2blood translate")
+    assert cli_version_text().contains("rust2blood")
+
+    let bad = parse_cli_args(["translate"])
+    assert bad.error.len() > 0
+}

@@ -1,0 +1,341 @@
+namespace rust2blood
+
+// Multi-file Rust crate and workspace transpiler.
+// Walks a Rust crate (Cargo.toml, src/lib.rs, or flat directory of .rs files),
+// resolves `mod foo;` declarations (`foo.rs` or `foo/mod.rs`), emits a buildable
+// Blood package (`package.blood` + `src/*.blood` + `translation.json`), and
+// optionally runs `blood check` on the generated package.
+
+pub struct WorkspaceOptions {
+    pub namespace_name: str = "baport"
+    pub check: bool = false
+    pub verify: bool = false
+    pub edges: bool = false
+    pub count: u64 = 32
+    pub seed: u64 = 42
+    pub emit_tests: bool = true
+    pub emit_docs: bool = true
+    pub strict: bool = false
+}
+
+pub struct WorkspaceFileReport {
+    pub unit: str
+    pub rel_path: str
+    pub blood_file: str
+    pub blood_namespace: str
+    pub translated_count: u64
+    pub blocked_count: u64
+    pub parse_error_count: u64
+    pub status: str
+    pub error: str
+}
+
+pub struct WorkspaceReport {
+    pub files: Vec<WorkspaceFileReport>
+    pub total_files: u64
+    pub total_translated: u64
+    pub total_blocked: u64
+    pub check_ok: bool
+    pub check_output: str
+}
+
+priv fn ws_bytes_str(move b: std.bytes.Bytes) -> str {
+    b.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn ws_escape_json_into(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch == '"' {
+            out.push_str("\\\"")
+        } else if ch == '\\' {
+            out.push_str("\\\\")
+        } else if ch == '\n' {
+            out.push_str("\\n")
+        } else if ch == '\r' {
+            out.push_str("\\r")
+        } else if ch == '\t' {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    out.push_byte('"')
+}
+
+pub fn ws_sanitize_unit_name(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let ch = raw.byte(i)
+        let ok = (ch >= 'a' && ch <= 'z')
+            || (ch >= 'A' && ch <= 'Z')
+            || (ch >= '0' && ch <= '9')
+            || ch == '_'
+        if ok {
+            if ch >= 'A' && ch <= 'Z' {
+                out.push_byte(ch + 32)
+            } else {
+                out.push_byte(ch)
+            }
+        } else {
+            out.push_byte('_')
+        }
+    }
+    let s = ws_bytes_str(move out)
+    if s.len() == 0 { "mod_unit" } else { s }
+}
+
+pub fn ws_strip_rs_ext(name: str) -> str {
+    if name.ends_with(".rs") && name.len() > 3 {
+        let cut: view str = name[0..name.len() - 3]
+        cut.clone()
+    } else {
+        name.clone()
+    }
+}
+
+pub fn ws_extract_mod_decls(src: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines = src.lines()
+    for i in 0..lines.len() {
+        let trimmed = lines[i].trim()
+        if trimmed.starts_with("//") {
+            continue
+        }
+        let tail: str = ""
+        if trimmed.starts_with("pub mod ") {
+            let v: view str = trimmed[8..trimmed.len()]
+            tail = v.trim()
+        } else if trimmed.starts_with("pub(crate) mod ") {
+            let v: view str = trimmed[15..trimmed.len()]
+            tail = v.trim()
+        } else if trimmed.starts_with("pub(super) mod ") {
+            let v: view str = trimmed[15..trimmed.len()]
+            tail = v.trim()
+        } else if trimmed.starts_with("mod ") {
+            let v: view str = trimmed[4..trimmed.len()]
+            tail = v.trim()
+        } else {
+            continue
+        }
+        if tail.contains("{") {
+            continue
+        }
+        if tail.ends_with(";") {
+            let name_v: view str = tail[0..tail.len() - 1]
+            let mod_name = name_v.trim()
+            if mod_name.len() > 0 && bridge_is_valid_id(mod_name) {
+                out.push(mod_name)
+            }
+        }
+    }
+    out
+}
+
+priv fn ws_contains(xs: Vec<str>, needle: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+pub fn format_workspace_report_json(report: WorkspaceReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("{\n  \"total_files\": ")
+    out.push_u64(report.total_files)
+    out.push_str(",\n  \"total_translated\": ")
+    out.push_u64(report.total_translated)
+    out.push_str(",\n  \"total_blocked\": ")
+    out.push_u64(report.total_blocked)
+    out.push_str(",\n  \"check_ok\": ")
+    out.push_str(if report.check_ok { "true" } else { "false" })
+    out.push_str(",\n  \"files\": [\n")
+    for i in 0..report.files.len() {
+        let f = report.files[i]
+        if i > 0 {
+            out.push_str(",\n")
+        }
+        out.push_str("    {\"unit\": ")
+        ws_escape_json_into(mut out, f.unit)
+        out.push_str(", \"rel_path\": ")
+        ws_escape_json_into(mut out, f.rel_path)
+        out.push_str(", \"blood_file\": ")
+        ws_escape_json_into(mut out, f.blood_file)
+        out.push_str(", \"namespace\": ")
+        ws_escape_json_into(mut out, f.blood_namespace)
+        out.push_str(", \"translated\": ")
+        out.push_u64(f.translated_count)
+        out.push_str(", \"blocked\": ")
+        out.push_u64(f.blocked_count)
+        out.push_str(", \"parse_errors\": ")
+        out.push_u64(f.parse_error_count)
+        out.push_str(", \"status\": ")
+        ws_escape_json_into(mut out, f.status)
+        if f.error.len() > 0 {
+            out.push_str(", \"error\": ")
+            ws_escape_json_into(mut out, f.error)
+        }
+        out.push_byte('}')
+    }
+    out.push_str("\n  ]\n}\n")
+    ws_bytes_str(move out)
+}
+
+priv fn ws_collect_mod_files(
+    dir: str,
+    prefix: str,
+    mod_name: str,
+    mut seen: Vec<str>,
+    mut out_rel: Vec<str>,
+) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let direct_rel = if prefix.len() == 0 { "${mod_name}.rs" } else { "${prefix}/${mod_name}.rs" }
+    let nested_rel = if prefix.len() == 0 { "${mod_name}/mod.rs" } else { "${prefix}/${mod_name}/mod.rs" }
+    let direct_abs = std.path.join(dir, "${mod_name}.rs")
+    let nested_abs = std.path.join(std.path.join(dir, mod_name), "mod.rs")
+    if std.sys.Fs.exists(direct_abs) && !ws_contains(seen, direct_rel) {
+        seen.push(direct_rel.clone())
+        out_rel.push(direct_rel)
+        let sub_src = std.sys.Fs.read_text(direct_abs)?
+        let sub_mods = ws_extract_mod_decls(sub_src)
+        let sub_dir = std.path.join(dir, mod_name)
+        let next_prefix = if prefix.len() == 0 { mod_name.clone() } else { "${prefix}/${mod_name}" }
+        for i in 0..sub_mods.len() {
+            ws_collect_mod_files(sub_dir, next_prefix, sub_mods[i], mut seen, mut out_rel)?
+        }
+    } else if std.sys.Fs.exists(nested_abs) && !ws_contains(seen, nested_rel) {
+        seen.push(nested_rel.clone())
+        out_rel.push(nested_rel)
+        let sub_src = std.sys.Fs.read_text(nested_abs)?
+        let sub_mods = ws_extract_mod_decls(sub_src)
+        let sub_dir = std.path.join(dir, mod_name)
+        let next_prefix = if prefix.len() == 0 { mod_name.clone() } else { "${prefix}/${mod_name}" }
+        for i in 0..sub_mods.len() {
+            ws_collect_mod_files(sub_dir, next_prefix, sub_mods[i], mut seen, mut out_rel)?
+        }
+    }
+}
+
+pub fn ws_discover_rs_files(input_path: str) -> (str, Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let root_dir = input_path.clone()
+    if input_path.ends_with("Cargo.toml") {
+        let p = std.path.parent(input_path) catch { NotFound { .. } => "." }
+        root_dir = std.path.join(p, "src")
+    } else if std.sys.Fs.exists(std.path.join(input_path, "Cargo.toml"))
+        && std.sys.Fs.exists(std.path.join(input_path, "src"))
+    {
+        root_dir = std.path.join(input_path, "src")
+    }
+
+    let seen: Vec<str> = []
+    let rels: Vec<str> = []
+    let lib_rs = std.path.join(root_dir, "lib.rs")
+    if std.sys.Fs.exists(lib_rs) {
+        seen.push("lib.rs")
+        rels.push("lib.rs")
+        let lib_src = std.sys.Fs.read_text(lib_rs)?
+        let mods = ws_extract_mod_decls(lib_src)
+        for i in 0..mods.len() {
+            ws_collect_mod_files(root_dir, "", mods[i], mut seen, mut rels)?
+        }
+    }
+    let entries = std.sys.Fs.list(root_dir)?
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if name.ends_with(".rs") && !ws_contains(seen, name) {
+            seen.push(name.clone())
+            rels.push(name)
+        }
+    }
+    (root_dir, move rels)
+}
+
+pub fn run_workspace(
+    input_path: str,
+    out_dir: str,
+    opts: WorkspaceOptions,
+) -> WorkspaceReport needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let (src_root, rel_files) = ws_discover_rs_files(input_path)?
+    let out_src = std.path.join(out_dir, "src")
+    std.sys.Fs.make_dir_all(out_src)?
+
+    let pkg_blood = "Package {\n    name: \"${opts.namespace_name}\"\n    version: \"0.1.0\"\n}\n"
+    std.sys.write_text(std.path.join(out_dir, "package.blood"), pkg_blood)?
+
+    let reports: Vec<WorkspaceFileReport> = []
+    let total_translated: u64 = 0
+    let total_blocked: u64 = 0
+
+    for i in 0..rel_files.len() {
+        let rel = rel_files[i]
+        let abs = std.path.join(src_root, rel)
+        let raw_unit = ws_strip_rs_ext(rel.replace("/", "_"))
+        let unit = ws_sanitize_unit_name(raw_unit)
+        let blood_rel = "src/${unit}.blood"
+        let blood_abs = std.path.join(out_src, "${unit}.blood")
+        let src = std.sys.Fs.read_text(abs)?
+        let t_opts = TranspileOptions {
+            namespace_name: opts.namespace_name.clone(),
+            emit_tests: opts.emit_tests,
+            emit_docs: opts.emit_docs,
+            strict: opts.strict,
+        }
+        let result = transpile_source(move src, t_opts)
+        std.sys.write_text(blood_abs, result.code)?
+        total_translated += result.translated_count
+        total_blocked += result.blocked_count
+        let status = if result.blocked_count == 0 && result.parse_errors.len() == 0 {
+            "translated"
+        } else {
+            "partial"
+        }
+        let first_err = if result.parse_errors.len() > 0 {
+            result.parse_errors[0].clone()
+        } else if result.diagnostics.len() > 0 {
+            result.diagnostics[0].clone()
+        } else {
+            ""
+        }
+        reports.push(WorkspaceFileReport {
+            unit: unit,
+            rel_path: rel.clone(),
+            blood_file: blood_rel,
+            blood_namespace: opts.namespace_name.clone(),
+            translated_count: result.translated_count,
+            blocked_count: result.blocked_count,
+            parse_error_count: result.parse_errors.len(),
+            status: status,
+            error: first_err,
+        })
+    }
+
+    let check_ok: bool = true
+    let check_output: str = ""
+    if opts.check {
+        let cmd = std.sys.command("blood").arg("check").cwd(out_dir)
+        let cres = std.sys.Process.run(cmd) catch {
+            std.sys.Nonzero { .. } => {
+                check_ok = false
+                check_output = "blood check failed"
+                std.sys.Output { stdout: [], stderr: [] }
+            }
+        }
+        if check_ok {
+            check_output = cres.stdout.to_str() catch { std.Malformed { .. } => "" }
+        }
+    }
+
+    let report = WorkspaceReport {
+        files: move reports,
+        total_files: rel_files.len(),
+        total_translated: total_translated,
+        total_blocked: total_blocked,
+        check_ok: check_ok,
+        check_output: check_output,
+    }
+    let json = format_workspace_report_json(report)
+    std.sys.write_text(std.path.join(out_dir, "translation.json"), json)?
+    report
+}

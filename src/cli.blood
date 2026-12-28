@@ -1,0 +1,481 @@
+namespace rust2blood
+
+// CLI parser and command dispatcher for rust2blood.
+
+pub struct CliArgs {
+    pub command: str = ""
+    pub src: str = ""
+    pub out_dir: str = ""
+    pub namespace_name: str = "baport"
+    pub stdout_only: bool = false
+    pub emit_package: bool = false
+    pub emit_bridge: bool = false
+    pub batch: bool = false
+    pub do_build: bool = false
+    pub do_verify: bool = false
+    pub edges: bool = false
+    pub do_bench: bool = false
+    pub do_check: bool = false
+    pub json: bool = false
+    pub strict: bool = false
+    pub no_tests: bool = false
+    pub no_docs: bool = false
+    pub count: u64 = 32
+    pub seed: u64 = 42
+    pub iters: u64 = 50
+    pub show_help: bool = false
+    pub show_version: bool = false
+    pub error: str = ""
+}
+
+pub fn cli_version_text() -> str {
+    "rust2blood 0.1.0 (pure Blood v0.0.25)\n"
+}
+
+pub fn cli_help_text() -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("rust2blood - Pure-Blood Rust-to-Blood transpiler\n\n")
+    out.push_str("USAGE:\n")
+    out.push_str("  rust2blood translate <SRC> [OUT_DIR] [FLAGS]\n")
+    out.push_str("  rust2blood workspace <DIR_OR_CARGO_TOML> <OUT_DIR> [FLAGS]\n")
+    out.push_str("  rust2blood bridge <SRC> <OUT_DIR> [--batch] [--build]\n")
+    out.push_str("  rust2blood bench <SRC> [--iters N]\n")
+    out.push_str("  rust2blood --version | --help\n\n")
+    out.push_str("FLAGS:\n")
+    out.push_str("  --stdout          Write transpiled Blood source to stdout\n")
+    out.push_str("  --namespace NS    Blood namespace name (default: baport)\n")
+    out.push_str("  --package         Emit package.blood alongside generated source\n")
+    out.push_str("  --bridge          Generate C-ABI bridge and multi-host bindings\n")
+    out.push_str("  --batch           Generate _batch ABI exports for unary numeric fns\n")
+    out.push_str("  --build           Build staticlib + cdylib with blood build --release\n")
+    out.push_str("  --verify          Run differential verification against rustc\n")
+    out.push_str("  --edges           Include MIN/MAX/INFINITY/NEG_INFINITY/-0.0 vectors\n")
+    out.push_str("  --count N         Samples per function for --verify (default: 32)\n")
+    out.push_str("  --seed S          PRNG seed for --verify (default: 42)\n")
+    out.push_str("  --bench           Benchmark Rust vs Blood native latency\n")
+    out.push_str("  --check           Run blood check on generated package\n")
+    out.push_str("  --json            Emit machine-readable JSON report\n")
+    out.push_str("  --strict          Fail on unsupported constructs instead of stubbing\n")
+    out.push_str("  --no-tests        Omit translated #[test] functions\n")
+    out.push_str("  --no-docs         Omit doc comments\n")
+    out.push_str("  --iters N         Iterations for bench command (default: 50)\n")
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+pub fn parse_cli_args(args: Vec<str>) -> CliArgs {
+    let parsed = CliArgs {}
+    if args.len() == 0 {
+        parsed.show_help = true
+        return parsed
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            parsed.show_help = true
+            return parsed
+        } else if a == "--version" || a == "-V" {
+            parsed.show_version = true
+            return parsed
+        } else if a == "--stdout" {
+            parsed.stdout_only = true
+        } else if a == "--package" {
+            parsed.emit_package = true
+        } else if a == "--bridge" {
+            parsed.emit_bridge = true
+        } else if a == "--batch" {
+            parsed.batch = true
+        } else if a == "--build" {
+            parsed.do_build = true
+        } else if a == "--verify" {
+            parsed.do_verify = true
+        } else if a == "--edges" {
+            parsed.edges = true
+            parsed.do_verify = true
+        } else if a == "--bench" {
+            parsed.do_bench = true
+            parsed.do_verify = true
+        } else if a == "--check" {
+            parsed.do_check = true
+        } else if a == "--json" {
+            parsed.json = true
+        } else if a == "--strict" {
+            parsed.strict = true
+        } else if a == "--no-tests" {
+            parsed.no_tests = true
+        } else if a == "--no-docs" {
+            parsed.no_docs = true
+        } else if a == "--namespace" {
+            if i + 1 >= args.len() {
+                parsed.error = "missing value for --namespace"
+                return parsed
+            }
+            i += 1
+            parsed.namespace_name = args[i].clone()
+        } else if a == "--count" {
+            if i + 1 >= args.len() {
+                parsed.error = "missing value for --count"
+                return parsed
+            }
+            i += 1
+            let n = std.num.parse_u64(args[i]) catch {
+                std.Malformed { .. } => {
+                    parsed.error = "invalid integer for --count"
+                    return parsed
+                }
+                std.Overflow { .. } => {
+                    parsed.error = "overflow for --count"
+                    return parsed
+                }
+            }
+            parsed.count = n
+        } else if a == "--seed" {
+            if i + 1 >= args.len() {
+                parsed.error = "missing value for --seed"
+                return parsed
+            }
+            i += 1
+            let n = std.num.parse_u64(args[i]) catch {
+                std.Malformed { .. } => {
+                    parsed.error = "invalid integer for --seed"
+                    return parsed
+                }
+                std.Overflow { .. } => {
+                    parsed.error = "overflow for --seed"
+                    return parsed
+                }
+            }
+            parsed.seed = n
+        } else if a == "--iters" {
+            if i + 1 >= args.len() {
+                parsed.error = "missing value for --iters"
+                return parsed
+            }
+            i += 1
+            let n = std.num.parse_u64(args[i]) catch {
+                std.Malformed { .. } => {
+                    parsed.error = "invalid integer for --iters"
+                    return parsed
+                }
+                std.Overflow { .. } => {
+                    parsed.error = "overflow for --iters"
+                    return parsed
+                }
+            }
+            parsed.iters = n
+        } else if a.starts_with("-") {
+            parsed.error = "unknown flag: ${a}"
+            return parsed
+        } else if parsed.command.len() == 0 {
+            parsed.command = a.clone()
+        } else if parsed.src.len() == 0 {
+            parsed.src = a.clone()
+        } else if parsed.out_dir.len() == 0 {
+            parsed.out_dir = a.clone()
+        } else {
+            parsed.error = "unexpected argument: ${a}"
+            return parsed
+        }
+        i += 1
+    }
+    if parsed.command.len() == 0 {
+        parsed.show_help = true
+    } else if parsed.src.len() == 0 {
+        parsed.error = "missing <SRC> argument for command '${parsed.command}'"
+    }
+    parsed
+}
+
+priv fn cli_write_out(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())?
+}
+
+priv fn format_translate_json(res: TranspileOutput, ns: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"namespace\": ")
+    out.push_byte('"')
+    out.push_str(ns)
+    out.push_str("\", \"translated\": ")
+    out.push_u64(res.translated_count)
+    out.push_str(", \"blocked\": ")
+    out.push_u64(res.blocked_count)
+    out.push_str(", \"parse_errors\": ")
+    out.push_u64(res.parse_errors.len())
+    out.push_str(", \"diagnostics\": ")
+    out.push_u64(res.diagnostics.len())
+    out.push_str("}\n")
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    let cfg = parse_cli_args(args)
+    if cfg.error.len() > 0 {
+        std.sys.Stdio.eprintln("error: ${cfg.error}")
+        return 2
+    }
+    if cfg.show_version {
+        cli_write_out(cli_version_text()) catch { std.sys.IoError { .. } => return 1 }
+        return 0
+    }
+    if cfg.show_help {
+        cli_write_out(cli_help_text()) catch { std.sys.IoError { .. } => return 1 }
+        return 0
+    }
+
+    if cfg.command == "translate" {
+        let src = std.sys.Fs.read_text(cfg.src) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed to read ${cfg.src}")
+                return 1
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("error: input is not valid UTF-8")
+                return 1
+            }
+        }
+        let t_opts = TranspileOptions {
+            namespace_name: cfg.namespace_name.clone(),
+            emit_tests: !cfg.no_tests,
+            emit_docs: !cfg.no_docs,
+            strict: cfg.strict,
+        }
+        let src_copy = src.clone()
+        let out = transpile_source(move src, t_opts)
+        if cfg.stdout_only || cfg.out_dir.len() == 0 {
+            if cfg.json {
+                cli_write_out(format_translate_json(out, cfg.namespace_name)) catch {
+                    std.sys.IoError { .. } => return 1
+                }
+            } else {
+                cli_write_out(out.code) catch { std.sys.IoError { .. } => return 1 }
+            }
+            return if cfg.strict && (out.blocked_count > 0 || out.parse_errors.len() > 0) { 1 } else { 0 }
+        }
+        std.sys.Fs.make_dir_all(cfg.out_dir) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed to create ${cfg.out_dir}")
+                return 1
+            }
+        }
+        if cfg.emit_bridge || cfg.do_verify {
+            let b_cfg = BridgeConfig {
+                namespace_name: cfg.namespace_name.clone(),
+                origin: cfg.src.clone(),
+                source_sha256: "",
+                batch: cfg.batch || cfg.do_bench,
+            }
+            let bundle = generate_bridge_bundle(src_copy, true, b_cfg) catch {
+                BridgeError { message } => {
+                    std.sys.Stdio.eprintln("error: bridge failed: ${message}")
+                    return 1
+                }
+            }
+            write_bridge_bundle(cfg.out_dir, bundle) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("error: failed to write bridge bundle")
+                    return 1
+                }
+            }
+            std.sys.write_text(std.path.join(cfg.out_dir, "port.blood"), out.code) catch {
+                std.sys.IoError { .. } => return 1
+            }
+            if cfg.do_verify {
+                let fns = parse_bridge_signatures(src_copy, true) catch {
+                    BridgeError { message } => {
+                        std.sys.Stdio.eprintln("error: ${message}")
+                        return 1
+                    }
+                }
+                let v_opts = VerifyOptions {
+                    count: cfg.count,
+                    seed: cfg.seed,
+                    edges: cfg.edges,
+                    bench: cfg.do_bench,
+                    edition: "2024",
+                }
+                let vres = run_verify(
+                    cfg.out_dir,
+                    cfg.namespace_name,
+                    src_copy,
+                    fns,
+                    v_opts,
+                    bundle.batch_fns,
+                    "",
+                    false,
+                ) catch {
+                    BridgeError { message } => {
+                        std.sys.Stdio.eprintln("error: verify failed: ${message}")
+                        return 1
+                    }
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("error: verify io failed")
+                        return 1
+                    }
+                    std.sys.Nonzero { .. } => {
+                        std.sys.Stdio.eprintln("error: verification command failed")
+                        return 1
+                    }
+                }
+                if cfg.json {
+                    cli_write_out("${vres.report_json}\n") catch { std.sys.IoError { .. } => return 1 }
+                }
+            }
+        } else {
+            let out_file = if cfg.emit_package {
+                let pkg_src = "Package {\n    name: \"${cfg.namespace_name}\"\n    version: \"0.1.0\"\n}\n"
+                std.sys.write_text(std.path.join(cfg.out_dir, "package.blood"), pkg_src) catch {
+                    std.sys.IoError { .. } => return 1
+                }
+                std.sys.Fs.make_dir_all(std.path.join(cfg.out_dir, "src")) catch {
+                    std.sys.IoError { .. } => return 1
+                }
+                std.path.join(std.path.join(cfg.out_dir, "src"), "port.blood")
+            } else {
+                std.path.join(cfg.out_dir, "port.blood")
+            }
+            std.sys.write_text(out_file, out.code) catch {
+                std.sys.IoError { .. } => return 1
+            }
+        }
+        if cfg.do_check {
+            let cmd = std.sys.command("blood").arg("check").cwd(cfg.out_dir)
+            let _cr = std.sys.Process.run(cmd) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("error: failed to run blood check")
+                    return 1
+                }
+                std.sys.Nonzero { .. } => {
+                    std.sys.Stdio.eprintln("error: blood check failed")
+                    return 1
+                }
+            }
+        }
+        if cfg.json && !cfg.do_verify {
+            cli_write_out(format_translate_json(out, cfg.namespace_name)) catch {
+                std.sys.IoError { .. } => return 1
+            }
+        }
+        return if cfg.strict && (out.blocked_count > 0 || out.parse_errors.len() > 0) { 1 } else { 0 }
+    }
+
+    if cfg.command == "bridge" {
+        if cfg.out_dir.len() == 0 {
+            std.sys.Stdio.eprintln("error: bridge requires <OUT_DIR>")
+            return 2
+        }
+        let is_rust = cfg.src.ends_with(".rs")
+        let src = std.sys.Fs.read_text(cfg.src) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed to read ${cfg.src}")
+                return 1
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("error: input is not valid UTF-8")
+                return 1
+            }
+        }
+        let b_cfg = BridgeConfig {
+            namespace_name: cfg.namespace_name.clone(),
+            origin: cfg.src.clone(),
+            source_sha256: "",
+            batch: cfg.batch,
+        }
+        let bundle = generate_bridge_bundle(src, is_rust, b_cfg) catch {
+            BridgeError { message } => {
+                std.sys.Stdio.eprintln("error: ${message}")
+                return 1
+            }
+        }
+        write_bridge_bundle(cfg.out_dir, bundle) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed to write bridge bundle")
+                return 1
+            }
+        }
+        if cfg.do_build {
+            build_bridge_dir(cfg.out_dir, bundle.namespace_name) catch {
+                BridgeError { message } => {
+                    std.sys.Stdio.eprintln("error: ${message}")
+                    return 1
+                }
+                std.sys.IoError { .. } => return 1
+                std.sys.Nonzero { .. } => {
+                    std.sys.Stdio.eprintln("error: blood build failed")
+                    return 1
+                }
+            }
+        }
+        return 0
+    }
+
+    if cfg.command == "workspace" {
+        if cfg.out_dir.len() == 0 {
+            std.sys.Stdio.eprintln("error: workspace requires <OUT_DIR>")
+            return 2
+        }
+        let ws_opts = WorkspaceOptions {
+            namespace_name: cfg.namespace_name.clone(),
+            check: cfg.do_check,
+            verify: cfg.do_verify,
+            edges: cfg.edges,
+            count: cfg.count,
+            seed: cfg.seed,
+            emit_tests: !cfg.no_tests,
+            emit_docs: !cfg.no_docs,
+            strict: cfg.strict,
+        }
+        let report = run_workspace(cfg.src, cfg.out_dir, ws_opts) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: workspace io failed")
+                return 1
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("error: invalid UTF-8 in workspace input")
+                return 1
+            }
+        }
+        if cfg.json {
+            cli_write_out(format_workspace_report_json(report)) catch {
+                std.sys.IoError { .. } => return 1
+            }
+        } else {
+            let summary = "workspace: ${report.total_files} files, ${report.total_translated} translated, ${report.total_blocked} blocked\n"
+            cli_write_out(summary) catch { std.sys.IoError { .. } => return 1 }
+        }
+        return if cfg.do_check && !report.check_ok { 1 } else { 0 }
+    }
+
+    if cfg.command == "bench" {
+        let src = std.sys.Fs.read_text(cfg.src) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed to read ${cfg.src}")
+                return 1
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("error: input is not valid UTF-8")
+                return 1
+            }
+        }
+        let bytes = src.len()
+        let lines = src.lines().len()
+        let total_translated: u64 = 0
+        for iter in 0..cfg.iters {
+            let t_opts = TranspileOptions {
+                namespace_name: cfg.namespace_name.clone(),
+                emit_tests: !cfg.no_tests,
+                emit_docs: !cfg.no_docs,
+                strict: false,
+            }
+            let out = transpile_source(src.clone(), t_opts)
+            if iter == 0 {
+                total_translated = out.translated_count
+            }
+        }
+        let msg = "bench: iters=${cfg.iters} lines=${lines} bytes=${bytes} translated_fns=${total_translated}\n"
+        cli_write_out(msg) catch { std.sys.IoError { .. } => return 1 }
+        return 0
+    }
+
+    std.sys.Stdio.eprintln("error: unknown command '${cfg.command}'")
+    2
+}
