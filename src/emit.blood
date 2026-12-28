@@ -386,7 +386,7 @@ priv fn strip_lifetime_bounds(bounds: str) -> str {
         let mapped = match ntrim {
             "PartialEq" => "Eq"
             "Display" => "Show"
-            _ => ntrim.replace("::", ".").replace("<String>", "<str>").replace(", String>", ", str>").replace("<String,", "<str,")
+            _ => ntrim.replace("::", ".").replace("<Self.", "<").replace(", Self.", ", ").replace("<String>", "<str>").replace(", String>", ", str>").replace("<String,", "<str,")
         }
         if seen.contains(mapped) {
             continue
@@ -756,7 +756,13 @@ pub fn emit_const_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, c_id: u32) 
         ctx.static_assert_counter += 1
         "_STATIC_ASSERT_${n}"
     } else if !ctx.current_self_ty.is_empty() {
-        "${strip_generic_args(ctx.current_self_ty)}_${raw_name}"
+        let owner_base = strip_generic_args(ctx.current_self_ty)
+        let owner_prefix = if is_simple_blood_ident(owner_base) {
+            owner_base
+        } else {
+            mangle_owner_ident(owner_base)
+        }
+        "${owner_prefix}_${raw_name}"
     } else {
         escape_blood_ident(raw_name)
     }
@@ -913,6 +919,21 @@ priv fn emit_trait_method_sig(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id
     }
     let fn_d = ast.fns[f_id.to_u64()]
     let mname = escape_blood_ident(span_str(ast.src, fn_d.name))
+    let saved_self_ident = ctx.self_ident.clone()
+    let has_val_param = false
+    for pi in 0..fn_d.params.len {
+        let pidx = (fn_d.params.start + pi).to_u64()
+        if pidx < ast.id_pool.len() {
+            let pid = ast.id_pool[pidx]
+            if pid.to_u64() < ast.params.len() && ast.params[pid.to_u64()].kind is .Normal {
+                if span_str(ast.src, ast.params[pid.to_u64()].name) == "val" {
+                    has_val_param = true
+                    break
+                }
+            }
+        }
+    }
+    ctx.self_ident = if has_val_param { "this" } else { "val" }
     ctx.write_indent()
     ctx.out.push_str("fn ")
     ctx.out.push_str(mname)
@@ -925,6 +946,7 @@ priv fn emit_trait_method_sig(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id
         ctx.emit_type(ast, sema, fn_d.ret_ty)
     }
     ctx.out.push_str(";\n")
+    ctx.self_ident = saved_self_ident
 }
 
 priv fn is_param_mut(ast: Ast, p: Param) -> bool {
@@ -1055,6 +1077,8 @@ priv fn sanitize_comment_line(s: str) -> str {
 }
 
 priv fn emit_param_list(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, params: IdRange, self_ty: str) {
+    let clean_self_ty = strip_lifetimes_in_bound(self_ty)
+    let seen_names = Set.new<str>()
     for i in 0..params.len {
         if i > 0 {
             ctx.out.push_str(", ")
@@ -1072,38 +1096,49 @@ priv fn emit_param_list(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, params: Id
             .SelfVal => {
                 ctx.out.push_str(ctx.self_ident)
                 ctx.out.push_str(": ")
-                ctx.out.push_str(self_ty)
-                ctx.locals.insert("self", self_ty.clone())
+                ctx.out.push_str(clean_self_ty)
+                seen_names.insert(ctx.self_ident.clone())
+                ctx.locals.insert("self", clean_self_ty.clone())
             }
             .SelfRef => {
                 ctx.out.push_str(ctx.self_ident)
                 ctx.out.push_str(": ")
-                ctx.out.push_str(self_ty)
-                ctx.locals.insert("self", self_ty.clone())
+                ctx.out.push_str(clean_self_ty)
+                seen_names.insert(ctx.self_ident.clone())
+                ctx.locals.insert("self", clean_self_ty.clone())
             }
             .SelfMutRef => {
                 ctx.out.push_str("mut ")
                 ctx.out.push_str(ctx.self_ident)
                 ctx.out.push_str(": ")
-                ctx.out.push_str(self_ty)
-                ctx.locals.insert("self", self_ty.clone())
+                ctx.out.push_str(clean_self_ty)
+                seen_names.insert(ctx.self_ident.clone())
+                ctx.locals.insert("self", clean_self_ty.clone())
                 ctx.mut_vars.insert("self")
             }
             .SelfMutVal => {
                 ctx.out.push_str("mut ")
                 ctx.out.push_str(ctx.self_ident)
                 ctx.out.push_str(": ")
-                ctx.out.push_str(self_ty)
-                ctx.locals.insert("self", self_ty.clone())
+                ctx.out.push_str(clean_self_ty)
+                seen_names.insert(ctx.self_ident.clone())
+                ctx.locals.insert("self", clean_self_ty.clone())
                 ctx.mut_vars.insert("self")
             }
             .Normal => {
                 let raw = span_str(ast.src, p.name)
-                let pname = if raw.is_empty() || raw == "_" || !is_simple_blood_ident(raw) {
+                let base_pname = if raw.is_empty() || raw == "_" || !is_simple_blood_ident(raw) {
                     ctx.fresh_tmp("arg")
                 } else {
                     escape_blood_ident(raw)
                 }
+                let pname = base_pname.clone()
+                let dup_n: u32 = 2
+                while seen_names.contains(pname) {
+                    pname = "${base_pname}_${dup_n}"
+                    dup_n += 1
+                }
+                seen_names.insert(pname.clone())
                 if is_param_mut(ast, p) {
                     ctx.out.push_str("mut ")
                     ctx.mut_vars.insert(raw.clone())
@@ -1113,13 +1148,14 @@ priv fn emit_param_list(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, params: Id
                 } else {
                     "i64"
                 }
-                let final_ty: str = if ctx.fn_bound_substs.get_view(bty) is .Some(fn_sig) {
+                let mapped_bty: str = if ctx.fn_bound_substs.get_view(bty) is .Some(fn_sig) {
                     fn_sig.to_owned()
-                } else if bty == "Self" && !self_ty.is_empty() {
-                    self_ty.clone()
+                } else if bty == "Self" && !clean_self_ty.is_empty() {
+                    clean_self_ty.clone()
                 } else {
                     bty
                 }
+                let final_ty = strip_lifetimes_in_bound(mapped_bty)
                 let is_ref = if p.ty != NO_ID && p.ty.to_u64() < ast.tys.len() {
                     ast.tys[p.ty.to_u64()].kind is .Ref { is_mut: _, inner: _ }
                 } else {
@@ -1144,11 +1180,12 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
         return
     }
     let imp = ast.impls[impl_id.to_u64()]
-    let target_ty = if imp.target_ty != NO_ID {
+    let raw_target_ty = if imp.target_ty != NO_ID {
         map_rust_type(ast, sema, imp.target_ty)
     } else {
         "Unknown"
     }
+    let target_ty = strip_lifetimes_in_bound(raw_target_ty).replace("<impl ", "<").replace(", impl ", ", ").replace("<dyn ", "<").replace(", dyn ", ", ")
     let trait_raw = if imp.trait_path.start < imp.trait_path.end {
         strip_self_prefix(span_str(ast.src, imp.trait_path))
     } else {

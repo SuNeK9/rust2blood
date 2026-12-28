@@ -449,11 +449,9 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
     for st in chain.stages {
         match st {
             .Filter { closure } => {
-                let (param_name, body_id) = unpack_closure1(ast, closure)
+                let (_, body_id) = unpack_closure1(ast, closure)
                 if body_id != NO_ID {
-                    if !param_name.is_empty() && param_name != "_" {
-                        ctx.push_line("let ${param_name} = ${cur_elem}")
-                    }
+                    emit_closure_param_pat(mut ctx, ast, sema, closure, 0, cur_elem)
                     emit_closure_pred_if(mut ctx, ast, sema, body_id, false)
                     ctx.out.push_str(" {\n")
                     ctx.indent += 1
@@ -468,12 +466,10 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                 }
             }
             .Map { closure } => {
-                let (param_name, body_id) = unpack_closure1(ast, closure)
+                let (_, body_id) = unpack_closure1(ast, closure)
                 let next_el = ctx.fresh_tmp("mapped")
                 if body_id != NO_ID {
-                    if !param_name.is_empty() && param_name != "_" {
-                        ctx.push_line("let ${param_name} = ${cur_elem}")
-                    }
+                    emit_closure_param_pat(mut ctx, ast, sema, closure, 0, cur_elem)
                     ctx.write_indent()
                     ctx.out.push_str("let ")
                     ctx.out.push_str(next_el)
@@ -518,11 +514,9 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         "any" => {
             if chain.term_args.len == 1 && chain.term_args.start.to_u64() < ast.id_pool.len() {
                 let cb = ast.id_pool[chain.term_args.start.to_u64()]
-                let (p, b) = unpack_closure1(ast, cb)
+                let (_, b) = unpack_closure1(ast, cb)
                 if b != NO_ID {
-                    if !p.is_empty() && p != "_" {
-                        ctx.push_line("let ${p} = ${cur_elem}")
-                    }
+                    emit_closure_param_pat(mut ctx, ast, sema, cb, 0, cur_elem)
                     emit_closure_pred_if(mut ctx, ast, sema, b, false)
                     ctx.out.push_str(" { ")
                     ctx.out.push_str(acc)
@@ -540,11 +534,9 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         "all" => {
             if chain.term_args.len == 1 && chain.term_args.start.to_u64() < ast.id_pool.len() {
                 let cb = ast.id_pool[chain.term_args.start.to_u64()]
-                let (p, b) = unpack_closure1(ast, cb)
+                let (_, b) = unpack_closure1(ast, cb)
                 if b != NO_ID {
-                    if !p.is_empty() && p != "_" {
-                        ctx.push_line("let ${p} = ${cur_elem}")
-                    }
+                    emit_closure_param_pat(mut ctx, ast, sema, cb, 0, cur_elem)
                     emit_closure_pred_if(mut ctx, ast, sema, b, true)
                     ctx.out.push_str(" { ")
                     ctx.out.push_str(acc)
@@ -562,11 +554,9 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         "find" => {
             if chain.term_args.len == 1 && chain.term_args.start.to_u64() < ast.id_pool.len() {
                 let cb = ast.id_pool[chain.term_args.start.to_u64()]
-                let (p, b) = unpack_closure1(ast, cb)
+                let (_, b) = unpack_closure1(ast, cb)
                 if b != NO_ID {
-                    if !p.is_empty() && p != "_" {
-                        ctx.push_line("let ${p} = ${cur_elem}")
-                    }
+                    emit_closure_param_pat(mut ctx, ast, sema, cb, 0, cur_elem)
                     emit_closure_pred_if(mut ctx, ast, sema, b, false)
                     ctx.out.push_str(" { ")
                     ctx.out.push_str(acc)
@@ -588,11 +578,9 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         "position" => {
             if chain.term_args.len == 1 && chain.term_args.start.to_u64() < ast.id_pool.len() {
                 let cb = ast.id_pool[chain.term_args.start.to_u64()]
-                let (p, b) = unpack_closure1(ast, cb)
+                let (_, b) = unpack_closure1(ast, cb)
                 if b != NO_ID {
-                    if !p.is_empty() && p != "_" {
-                        ctx.push_line("let ${p} = ${cur_elem}")
-                    }
+                    emit_closure_param_pat(mut ctx, ast, sema, cb, 0, cur_elem)
                     emit_closure_pred_if(mut ctx, ast, sema, b, false)
                     ctx.out.push_str(" { ")
                     ctx.out.push_str(acc)
@@ -614,14 +602,10 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         "fold" => {
             if chain.term_args.len >= 2 && (chain.term_args.start + 1).to_u64() < ast.id_pool.len() {
                 let cb = ast.id_pool[(chain.term_args.start + 1).to_u64()]
-                let (p1, p2, b) = unpack_closure2(ast, cb)
+                let (_, _, b) = unpack_closure2(ast, cb)
                 if b != NO_ID {
-                    if !p1.is_empty() && p1 != "_" {
-                        ctx.push_line("let ${p1} = ${acc}")
-                    }
-                    if !p2.is_empty() && p2 != "_" {
-                        ctx.push_line("let ${p2} = ${cur_elem}")
-                    }
+                    emit_closure_param_pat(mut ctx, ast, sema, cb, 0, acc)
+                    emit_closure_param_pat(mut ctx, ast, sema, cb, 1, cur_elem)
                     ctx.write_indent()
                     ctx.out.push_str(acc)
                     ctx.out.push_str(" = ")
@@ -639,11 +623,9 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         "for_each" => {
             if chain.term_args.len == 1 && chain.term_args.start.to_u64() < ast.id_pool.len() {
                 let cb = ast.id_pool[chain.term_args.start.to_u64()]
-                let (p, b) = unpack_closure1(ast, cb)
+                let (_, b) = unpack_closure1(ast, cb)
                 if b != NO_ID {
-                    if !p.is_empty() && p != "_" {
-                        ctx.push_line("let ${p} = ${cur_elem}")
-                    }
+                    emit_closure_param_pat(mut ctx, ast, sema, cb, 0, cur_elem)
                     ctx.write_indent()
                     emit_closure_body_expr(mut ctx, ast, sema, b, true)
                     ctx.out.push_byte('\n')
@@ -819,6 +801,43 @@ priv fn emit_binary_fn_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, fn_exp
     ctx.out.push_str(", ")
     ctx.out.push_str(rhs_var)
     ctx.out.push_byte(')')
+}
+
+priv fn emit_closure_param_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, closure_id: u32, param_idx: u32, rhs: str) {
+    if closure_id == NO_ID || closure_id.to_u64() >= ast.exprs.len() {
+        return
+    }
+    let e = ast.exprs[closure_id.to_u64()]
+    if e.kind is .Closure { is_move: _, params, ret_ty: _, body: _ } {
+        if param_idx >= params.len {
+            return
+        }
+        let pidx = (params.start + param_idx).to_u64()
+        if pidx >= ast.id_pool.len() {
+            return
+        }
+        let pid = ast.id_pool[pidx]
+        if pid.to_u64() >= ast.params.len() {
+            return
+        }
+        let p = ast.params[pid.to_u64()]
+        if p.pat != NO_ID && p.pat.to_u64() < ast.pats.len() {
+            if ast.pats[p.pat.to_u64()].kind is .Wild {
+                return
+            }
+            ctx.write_indent()
+            ctx.out.push_str("let ")
+            emit_pat(mut ctx, ast, sema, p.pat)
+            ctx.out.push_str(" = ")
+            ctx.out.push_str(rhs)
+            ctx.out.push_byte('\n')
+            return
+        }
+        let bname = closure_param_binding(ast, pid)
+        if !bname.is_empty() && bname != "_" {
+            ctx.push_line("let ${bname} = ${rhs}")
+        }
+    }
 }
 
 priv fn unpack_closure1(ast: Ast, expr_id: u32) -> (str, u32) {

@@ -381,8 +381,15 @@ pub fn emit_expr(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32) {
         .Binary { op, lhs, rhs } => emit_binary(mut ctx, ast, sema, op, lhs, rhs)
         .Cast { expr, ty } => emit_cast(mut ctx, ast, sema, expr, ty)
         .TryOp { expr } => {
-            emit_expr(mut ctx, ast, sema, expr)
-            ctx.out.push_byte('?')
+            let inner_is_try = expr != NO_ID && expr.to_u64() < ast.exprs.len() && ast.exprs[expr.to_u64()].kind is .TryOp { expr: _ }
+            if inner_is_try {
+                ctx.out.push_byte('(')
+                emit_expr(mut ctx, ast, sema, expr)
+                ctx.out.push_str(")?")
+            } else {
+                emit_expr(mut ctx, ast, sema, expr)
+                ctx.out.push_byte('?')
+            }
         }
         .Paren { inner } => {
             ctx.out.push_byte('(')
@@ -424,7 +431,14 @@ pub fn emit_expr(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32) {
         }
         .Index { target, index } => emit_index(mut ctx, ast, sema, target, index)
         .Field { target, field } => {
+            let wrap_target = target != NO_ID && target.to_u64() < ast.exprs.len() && ast.exprs[target.to_u64()].kind is .StructLit { .. }
+            if wrap_target {
+                ctx.out.push_byte('(')
+            }
             emit_expr(mut ctx, ast, sema, target)
+            if wrap_target {
+                ctx.out.push_byte(')')
+            }
             ctx.out.push_byte('.')
             let fraw = span_str(ast.src, field)
             if is_all_digits(fraw) {
@@ -925,7 +939,7 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
         "f64::NAN" => { ctx.out.push_str("(0.0 / 0.0)"); return }
         "None" => { ctx.out.push_str(".None"); return }
         "Option::None" => { ctx.out.push_str(".None"); return }
-        "_::default" => { ctx.out.push_str("Default.default"); return }
+        "_::default" | "<_>::default" => { ctx.out.push_str("Default.default"); return }
         _ => {}
     }
     if raw.starts_with("<") && raw.contains(">::") {
@@ -936,6 +950,21 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
             let as_pos = head.find(" as ") catch { NotFound => head.len() }
             let ty_view: view str = head[0..as_pos]
             let ty_raw = ty_view.trim()
+            while ty_raw.starts_with("&") {
+                let after: view str = ty_raw[1..ty_raw.len()]
+                ty_raw = after.trim()
+                if ty_raw.starts_with("'") {
+                    let sp = ty_raw.find(" ") catch { NotFound => ty_raw.len() }
+                    if sp < ty_raw.len() {
+                        let a2: view str = ty_raw[sp..ty_raw.len()]
+                        ty_raw = a2.trim()
+                    }
+                }
+                if ty_raw.starts_with("mut ") {
+                    let a2: view str = ty_raw[4..ty_raw.len()]
+                    ty_raw = a2.trim()
+                }
+            }
             if ty_raw.starts_with("*mut ") {
                 let after: view str = ty_raw[5..ty_raw.len()]
                 ty_raw = after.trim()
@@ -943,10 +972,11 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
                 let after: view str = ty_raw[7..ty_raw.len()]
                 ty_raw = after.trim()
             }
-            let mapped_ty = if ty_raw == "Self" && !ctx.current_self_ty.is_empty() {
+            let ty_clean = strip_lifetimes_in_bound(ty_raw)
+            let mapped_ty = if ty_clean == "Self" && !ctx.current_self_ty.is_empty() {
                 ctx.current_self_ty.clone()
             } else {
-                map_primitive_or_path(ty_raw)
+                map_primitive_or_path(ty_clean)
             }
             let tail_view: view str = raw[(sep_pos + 3)..raw.len()]
             let assoc = tail_view.trim()
@@ -1420,6 +1450,19 @@ priv fn emit_mut_arg_list(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, args: Id
 
 priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32, receiver: u32, method_sp: Span, args: IdRange) {
     let mraw = span_str(ast.src, method_sp)
+    if receiver != NO_ID && receiver.to_u64() < ast.exprs.len() {
+        if ast.exprs[receiver.to_u64()].kind is .Path { path: rpath, turbofish: _ } {
+            let rstr = span_str(ast.src, rpath)
+            if rstr == "_" || rstr == "<_>" {
+                ctx.out.push_str("Default.")
+                ctx.out.push_str(escape_blood_ident(mraw))
+                ctx.out.push_byte('(')
+                emit_arg_list(mut ctx, ast, sema, args, "")
+                ctx.out.push_byte(')')
+                return
+            }
+        }
+    }
     if try_emit_iter_chain(mut ctx, ast, sema, expr_id) {
         return
     }
@@ -1941,28 +1984,52 @@ priv fn emit_pat_guard_cond(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, tmp: s
     let pk = ast.pats[pat_id.to_u64()].kind
     match pk {
         .Range { lo, hi, inclusive } => {
-            if in_or {
-                ctx.out.push_byte('(')
-            }
-            if lo != NO_ID {
-                ctx.out.push_str(tmp)
-                ctx.out.push_str(" >= ")
+            let lo_str = if lo != NO_ID {
+                let buf = std.bytes.Bytes.with_capacity(16)
+                let saved = std.mem.replace(mut ctx.out, buf)
                 emit_expr(mut ctx, ast, sema, lo)
+                let s = ctx.out.to_str() catch { std.Malformed => "" }
+                ctx.out = saved
+                s.trim()
+            } else {
+                ""
             }
-            if lo != NO_ID && hi != NO_ID {
-                ctx.out.push_str(" && ")
-            }
-            if hi != NO_ID {
-                ctx.out.push_str(tmp)
-                if inclusive {
-                    ctx.out.push_str(" <= ")
-                } else {
-                    ctx.out.push_str(" < ")
-                }
+            let hi_str = if hi != NO_ID {
+                let buf = std.bytes.Bytes.with_capacity(16)
+                let saved = std.mem.replace(mut ctx.out, buf)
                 emit_expr(mut ctx, ast, sema, hi)
+                let s = ctx.out.to_str() catch { std.Malformed => "" }
+                ctx.out = saved
+                s.trim()
+            } else {
+                ""
             }
-            if in_or {
-                ctx.out.push_byte(')')
+            if lo_str.is_empty() && hi_str.is_empty() {
+                ctx.out.push_str("true")
+            } else {
+                if in_or {
+                    ctx.out.push_byte('(')
+                }
+                if !lo_str.is_empty() {
+                    ctx.out.push_str(tmp)
+                    ctx.out.push_str(" >= ")
+                    ctx.out.push_str(lo_str)
+                }
+                if !lo_str.is_empty() && !hi_str.is_empty() {
+                    ctx.out.push_str(" && ")
+                }
+                if !hi_str.is_empty() {
+                    ctx.out.push_str(tmp)
+                    if inclusive {
+                        ctx.out.push_str(" <= ")
+                    } else {
+                        ctx.out.push_str(" < ")
+                    }
+                    ctx.out.push_str(hi_str)
+                }
+                if in_or {
+                    ctx.out.push_byte(')')
+                }
             }
         }
         .Or { alts } => {

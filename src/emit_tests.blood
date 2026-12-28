@@ -1668,3 +1668,95 @@ test "e2e blood check wave 12 tuple rest empty match val self and byte array" {
         check_emitted_pkg("wave12_check_fixes", src)?
     }
 }
+
+test "emit wave 13 trait val dup params open range mangle const iter pat qualified ref try paren" {
+    let src = """
+    pub trait Codegen {
+        fn store(&self, val: i32);
+        fn call(&self, conv: i32, conv: i32);
+    }
+
+    pub fn open_hi(x: u32) -> bool {
+        match x {
+            4.. => true,
+            _ => false,
+        }
+    }
+
+    impl<T> [T] {
+        pub const ALIGN: u32 = 8;
+    }
+
+    pub fn qref() -> i32 {
+        <&Solver<'tcx>>::from(1)
+    }
+
+    pub fn def_call() -> i32 {
+        <_>::default()
+    }
+
+    pub fn def_method() -> i32 {
+        _.default()
+    }
+
+    pub fn bound_self_assoc<T: TypeFoldable<Self::Interner>>(x: T) -> T { x }
+
+    pub struct S { pub v: i32 }
+    impl S {
+        pub fn get(&self) -> i32 { self.v }
+    }
+
+    pub fn struct_field_parens() -> i32 {
+        S { v: 1 }.get()
+    }
+
+    pub fn chained_try(x: Option<Option<i32>>) -> Option<i32> {
+        Some(x??)
+    }
+    """
+    let out = transpile_source(src, TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("fn store(this: Self, val: i32)")
+    assert out.code.contains("conv: i32, conv_2: i32")
+    assert out.code.contains(">= 4")
+    assert !out.code.contains("&& _m_")
+    assert out.code.contains("pub const slice_T_ALIGN: u32 = 8")
+    assert out.code.contains("Solver.r#from(1)")
+    assert !out.code.contains("<&Solver")
+    assert out.code.contains("Default.default()")
+    assert out.code.contains("TypeFoldable<Interner>")
+    assert !out.code.contains("TypeFoldable<Self.")
+    assert out.code.contains("(S { v: 1 }).get()")
+    assert out.code.contains("(x?)?")
+}
+
+test "e2e blood check wave 13 trait val dup params open range mangle const default and try" {
+    let src = """
+    pub trait Sink {
+        fn write_val(&self, val: i32) -> i32;
+    }
+
+    pub fn is_four_or_more(x: u32) -> bool {
+        match x {
+            4.. => true,
+            _ => false,
+        }
+    }
+
+    pub struct Counter { pub n: i32 }
+    impl Counter {
+        pub fn read(&self) -> i32 { self.n }
+    }
+
+    pub fn counter_from_lit() -> i32 {
+        (Counter { n: 42 }).read()
+    }
+
+    pub fn chained_opt(x: Option<Option<i32>>) -> Option<i32> {
+        Some(x??)
+    }
+    """
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave13_check_fixes", src)?
+    }
+}
