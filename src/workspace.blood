@@ -261,11 +261,114 @@ priv fn is_test_rs_file(rel: str) -> bool {
         || rel.contains("/tests/") || rel.starts_with("tests/")
 }
 
-priv fn dedup_workspace_code(code: str, unit: str, mut seen_fns: Set<str>) -> str {
+priv fn strip_r_hash(s: str) -> str {
+    let clean = s.replace(".r#", ".")
+    if clean.starts_with("r#") {
+        let v: view str = clean[2..clean.len()]
+        return v.to_owned()
+    }
+    clean
+}
+
+priv fn extract_decl_name(after: view str) -> str {
+    let cut = after.len()
+    for k in 0..after.len() {
+        let b = after.byte(k)
+        if b == '(' || b == '<' || b == ' ' || b == ':' || b == '{' || b == '=' {
+            cut = k
+            break
+        }
+    }
+    let name: view str = after[0..cut]
+    name.to_owned()
+}
+
+priv fn dedup_workspace_code(
+    code: str,
+    unit: str,
+    mut seen_fns: Set<str>,
+    mut seen_types: Set<str>,
+    mut seen_consts: Set<str>,
+) -> str {
     let out = std.bytes.Bytes.with_capacity(code.len())
+    let renamed_types = Map.new<str, str>()
     let lines = code.lines()
     for line in lines {
         let trim = line.trim()
+        // Check top-level struct / enum / trait declarations
+        let ty_prefix = if trim.starts_with("pub struct ") {
+            "pub struct "
+        } else if trim.starts_with("priv struct ") {
+            "priv struct "
+        } else if trim.starts_with("pub enum ") {
+            "pub enum "
+        } else if trim.starts_with("priv enum ") {
+            "priv enum "
+        } else if trim.starts_with("pub trait ") {
+            "pub trait "
+        } else if trim.starts_with("priv trait ") {
+            "priv trait "
+        } else {
+            ""
+        }
+        if !ty_prefix.is_empty() {
+            let after: view str = trim[ty_prefix.len()..trim.len()]
+            let tstr = extract_decl_name(after)
+            if !tstr.is_empty() && seen_types.contains(tstr) {
+                let renamed = "${strip_r_hash(tstr)}_${unit}"
+                let idx = line.find(tstr) catch { NotFound => line.len() }
+                if idx < line.len() {
+                    let pre: view str = line[0..idx]
+                    let post: view str = line[(idx + tstr.len())..line.len()]
+                    out.push_str(pre)
+                    out.push_str(renamed)
+                    out.push_str(post)
+                    out.push_byte('\n')
+                    renamed_types.insert(tstr, renamed.clone())
+                    seen_types.insert(renamed)
+                    continue
+                }
+            }
+            if !tstr.is_empty() {
+                seen_types.insert(tstr)
+            }
+            out.push_str(line)
+            out.push_byte('\n')
+            continue
+        }
+        // Check top-level const declarations
+        let c_prefix = if trim.starts_with("pub const ") {
+            "pub const "
+        } else if trim.starts_with("priv const ") {
+            "priv const "
+        } else {
+            ""
+        }
+        if !c_prefix.is_empty() {
+            let after: view str = trim[c_prefix.len()..trim.len()]
+            let cstr = extract_decl_name(after)
+            if !cstr.is_empty() && seen_consts.contains(cstr) {
+                let renamed = "${strip_r_hash(cstr)}_${unit}"
+                let idx = line.find(cstr) catch { NotFound => line.len() }
+                if idx < line.len() {
+                    let pre: view str = line[0..idx]
+                    let post: view str = line[(idx + cstr.len())..line.len()]
+                    out.push_str(pre)
+                    out.push_str(renamed)
+                    out.push_str(post)
+                    out.push_byte('\n')
+                    seen_consts.insert(renamed)
+                    continue
+                }
+            }
+            if !cstr.is_empty() {
+                seen_consts.insert(cstr)
+            }
+            out.push_str(line)
+            out.push_byte('\n')
+            continue
+        }
+        // Check top-level fn and Owner.method declarations
         let fn_prefix = if trim.starts_with("pub fn ") {
             "pub fn "
         } else if trim.starts_with("priv fn ") {
@@ -275,31 +378,35 @@ priv fn dedup_workspace_code(code: str, unit: str, mut seen_fns: Set<str>) -> st
         }
         if !fn_prefix.is_empty() {
             let after: view str = trim[fn_prefix.len()..trim.len()]
-            let cut = after.len()
-            for k in 0..after.len() {
-                let b = after.byte(k)
-                if b == '(' || b == '<' || b == ' ' {
-                    cut = k
-                    break
+            let fstr = extract_decl_name(after)
+            let effective = fstr.clone()
+            let updated_line = line.clone()
+            let dot_pos = fstr.find(".") catch { NotFound => fstr.len() }
+            if dot_pos < fstr.len() {
+                let owner_v: view str = fstr[0..dot_pos]
+                let method_v: view str = fstr[dot_pos..fstr.len()]
+                if renamed_types.get_view(owner_v.to_owned()) is .Some(new_owner) {
+                    let new_eff = "${new_owner}${method_v}"
+                    let idx = updated_line.find(fstr) catch { NotFound => updated_line.len() }
+                    if idx < updated_line.len() {
+                        let pre: view str = updated_line[0..idx]
+                        let post: view str = updated_line[(idx + fstr.len())..updated_line.len()]
+                        updated_line = "${pre}${new_eff}${post}"
+                        effective = new_eff
+                    }
                 }
             }
-            let fname: view str = after[0..cut]
-            let fstr = fname.to_owned()
-            if !fstr.is_empty() && seen_fns.contains(fstr) {
-                let clean_fn = fstr.replace(".r#", ".")
-                if clean_fn.starts_with("r#") {
-                    let v: view str = clean_fn[2..clean_fn.len()]
-                    clean_fn = v.to_owned()
-                }
+            if !effective.is_empty() && seen_fns.contains(effective) {
+                let clean_fn = strip_r_hash(effective)
                 let renamed = if clean_fn.contains(".") {
                     clean_fn.replace(".", "_${unit}_")
                 } else {
                     "${unit}_${clean_fn}"
                 }
-                let idx = line.find(fstr) catch { NotFound => line.len() }
-                if idx < line.len() {
-                    let pre: view str = line[0..idx]
-                    let post: view str = line[(idx + fstr.len())..line.len()]
+                let idx = updated_line.find(effective) catch { NotFound => updated_line.len() }
+                if idx < updated_line.len() {
+                    let pre: view str = updated_line[0..idx]
+                    let post: view str = updated_line[(idx + effective.len())..updated_line.len()]
                     out.push_str(pre)
                     out.push_str(renamed)
                     out.push_str(post)
@@ -308,9 +415,12 @@ priv fn dedup_workspace_code(code: str, unit: str, mut seen_fns: Set<str>) -> st
                     continue
                 }
             }
-            if !fstr.is_empty() {
-                seen_fns.insert(fstr)
+            if !effective.is_empty() {
+                seen_fns.insert(effective)
             }
+            out.push_str(updated_line)
+            out.push_byte('\n')
+            continue
         }
         out.push_str(line)
         out.push_byte('\n')
@@ -334,6 +444,8 @@ pub fn run_workspace(
     let total_translated: u64 = 0
     let total_blocked: u64 = 0
     let seen_fns = Set.new<str>()
+    let seen_types = Set.new<str>()
+    let seen_consts = Set.new<str>()
 
     for i in 0..rel_files.len() {
         let rel = rel_files[i]
@@ -353,7 +465,7 @@ pub fn run_workspace(
             strict: opts.strict,
         }
         let result = transpile_source(move src, t_opts)
-        let deduped = dedup_workspace_code(result.code, unit, mut seen_fns)
+        let deduped = dedup_workspace_code(result.code, unit, mut seen_fns, mut seen_types, mut seen_consts)
         std.sys.write_text(blood_abs, deduped)?
         total_translated += result.translated_count
         total_blocked += result.blocked_count

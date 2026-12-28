@@ -1966,3 +1966,60 @@ test "e2e blood check issue 26 and issue 27" {
         check_emitted_pkg("wave15_issues_26_27", src)?
     }
 }
+
+test "emit wave 16 tuple struct ctor paren same file dedup and cross file dedup" {
+    let src = """
+    pub struct S(pub i32);
+    impl S {
+        pub fn run(&self) -> bool { self.0 > 0 }
+    }
+    pub fn check_ctor() -> bool {
+        if S(1).run() { true } else { false }
+    }
+
+    pub struct Mmap { pub fd: i32 }
+    pub struct Mmap { pub fd: i32 }
+
+    pub const CMP_RESULT_TY: u32 = 1;
+    pub const CMP_RESULT_TY: u32 = 2;
+    """
+    let out = transpile_source(src, TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("(S { f0: 1 }).run()")
+
+    let seen_fns = Set.new<str>()
+    let seen_types = Set.new<str>()
+    let seen_consts = Set.new<str>()
+    let f1 = "pub struct LitKind {}\npub const FLAG: u32 = 1\npub fn LitKind.tag(val: LitKind) -> u32 { 1 }\n"
+    let f2 = "pub struct LitKind {}\npub const FLAG: u32 = 2\npub fn LitKind.tag(val: LitKind) -> u32 { 2 }\n"
+    let d1 = dedup_workspace_code(f1, "a", mut seen_fns, mut seen_types, mut seen_consts)
+    let d2 = dedup_workspace_code(f2, "b", mut seen_fns, mut seen_types, mut seen_consts)
+    assert d1.contains("pub struct LitKind {}")
+    assert d2.contains("pub struct LitKind_b {}")
+    assert d2.contains("pub const FLAG_b: u32 = 2")
+    assert d2.contains("pub fn LitKind_b.tag(")
+}
+
+test "e2e blood check wave 16 tuple struct ctor in if and same file dup dedup" {
+    let src = """
+    pub struct Wrapper(pub i32);
+    impl Wrapper {
+        pub fn ok(&self) -> bool { self.0 > 0 }
+    }
+    pub fn check_wrapper() -> bool {
+        if Wrapper(7).ok() { true } else { false }
+    }
+
+    pub struct DupCfg { pub x: i32 }
+    pub struct DupCfg { pub x: i32 }
+
+    pub enum DupEnum { A, B }
+    pub enum DupEnum { A, B }
+
+    pub const DUP_CONST: u32 = 1;
+    pub const DUP_CONST: u32 = 2;
+    """
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave16_check_fixes", src)?
+    }
+}

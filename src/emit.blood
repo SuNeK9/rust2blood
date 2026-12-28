@@ -44,6 +44,8 @@ pub struct EmitCtx {
     pub assoc_consts: Set<str>
     pub inline_mods: Set<str>
     pub emitted_fns: Set<str>
+    pub emitted_types: Set<str>
+    pub emitted_consts: Set<str>
     pub fn_bound_substs: Map<str, str>
     pub wildcard_enum_variants: Map<str, str>
     pub static_assert_counter: u64
@@ -69,6 +71,8 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         assoc_consts: Set.new<str>()
         inline_mods: Set.new<str>()
         emitted_fns: Set.new<str>()
+        emitted_types: Set.new<str>()
+        emitted_consts: Set.new<str>()
         fn_bound_substs: Map.new<str, str>()
         wildcard_enum_variants: Map.new<str, str>()
         static_assert_counter: 0
@@ -546,6 +550,10 @@ pub fn emit_struct_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, s_id: u32)
     ctx.push_doc(ast, st.doc)
     let raw_name = span_str(ast.src, st.name)
     let bname = escape_blood_ident(raw_name)
+    if ctx.emitted_types.contains(bname) {
+        return
+    }
+    ctx.emitted_types.insert(bname.clone())
     let derive_copy = should_derive_copy(st.derives)
     let derive_eq = should_derive_eq(st.derives)
     if sema.structs.get_view(raw_name) is .Some(info) {
@@ -614,6 +622,10 @@ pub fn emit_enum_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, e_id: u32) {
     ctx.push_doc(ast, en.doc)
     let raw_name = span_str(ast.src, en.name)
     let bname = escape_blood_ident(raw_name)
+    if ctx.emitted_types.contains(bname) {
+        return
+    }
+    ctx.emitted_types.insert(bname.clone())
     let derive_copy = should_derive_copy(en.derives)
     let derive_eq = should_derive_eq(en.derives)
     let is_fieldless = true
@@ -883,6 +895,10 @@ pub fn emit_const_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, c_id: u32) 
     } else {
         escape_blood_ident(raw_name)
     }
+    if ctx.emitted_consts.contains(cname) {
+        return
+    }
+    ctx.emitted_consts.insert(cname.clone())
     if cd.ty != NO_ID && cd.value != NO_ID {
         let wide_kind = const_wide_int_kind(ast, cd.ty)
         if wide_kind != 0 {
@@ -947,6 +963,10 @@ pub fn emit_trait_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, t_id: u32) 
     let tr = ast.traits[t_id.to_u64()]
     ctx.push_doc(ast, tr.doc)
     let tname = escape_blood_ident(span_str(ast.src, tr.name))
+    if ctx.emitted_types.contains(tname) {
+        return
+    }
+    ctx.emitted_types.insert(tname.clone())
     // Collect associated type declarations so they become trait type parameters in Blood.
     let assoc_types: Vec<str> = []
     for i in 0..tr.items.len {

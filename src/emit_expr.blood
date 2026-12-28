@@ -344,6 +344,36 @@ priv fn lower_pat_path(praw: str, current_self_ty: str) -> str {
     }
 }
 
+priv fn emits_struct_lit(ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32) -> bool {
+    if expr_id == NO_ID || expr_id.to_u64() >= ast.exprs.len() {
+        return false
+    }
+    let ek = ast.exprs[expr_id.to_u64()].kind
+    if ek is .StructLit { .. } {
+        return true
+    }
+    if ek is .Call { callee, args: _ } {
+        if callee != NO_ID && callee.to_u64() < ast.exprs.len() {
+            if ast.exprs[callee.to_u64()].kind is .Path { path, turbofish: _ } {
+                let raw_callee = span_str(ast.src, path)
+                let resolved = if raw_callee == "Self" && !ctx.current_self_ty.is_empty() {
+                    ctx.current_self_ty.clone()
+                } else if !raw_callee.is_empty() && !raw_callee.contains("::") {
+                    escape_blood_ident(raw_callee)
+                } else {
+                    ""
+                }
+                if !resolved.is_empty() {
+                    if sema.structs.get_view(resolved) is .Some(sinfo) {
+                        return sinfo.is_tuple
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn emit_expr(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32) {
     if expr_id == NO_ID || expr_id.to_u64() >= ast.exprs.len() {
         return
@@ -432,7 +462,7 @@ pub fn emit_expr(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32) {
         }
         .Index { target, index } => emit_index(mut ctx, ast, sema, target, index)
         .Field { target, field } => {
-            let wrap_target = target != NO_ID && target.to_u64() < ast.exprs.len() && ast.exprs[target.to_u64()].kind is .StructLit { .. }
+            let wrap_target = emits_struct_lit(ctx, ast, sema, target)
             if wrap_target {
                 ctx.out.push_byte('(')
             }
@@ -1747,7 +1777,7 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
 
     let recv_ty = infer_expr_type(ast, sema, ctx.locals, receiver)
     let mkey = if !recv_ty.is_empty() { "${recv_ty}.${mraw}" } else { "" }
-    let wrap_recv = receiver != NO_ID && receiver.to_u64() < ast.exprs.len() && ast.exprs[receiver.to_u64()].kind is .StructLit { .. }
+    let wrap_recv = emits_struct_lit(ctx, ast, sema, receiver)
     if wrap_recv {
         ctx.out.push_byte('(')
     }
