@@ -1,0 +1,41 @@
+namespace rust2blood
+
+test "lex keywords numbers strings comments" {
+    let src = "/// doc\npub fn add(a: i64, b: i64) -> i64 { /* outer /* inner */ */ a + b + 1_000u64 + 0xff }"
+    let toks = lex(src)
+    assert toks.len() > 15
+    assert toks[0].kind is .DocComment
+    assert toks[1].kind is .KwPub
+    assert toks[2].kind is .KwFn
+    assert toks[3].kind is .Ident
+    assert tok_text(src, toks[3]) == "add"
+    assert toks[toks.len() - 1].kind is .Eof
+}
+
+test "lex ranges vs floats and raw strings" {
+    let src = "for i in 0..10 { let s = r#\"hi \"there\"\"#; let x = 1.5e-2f64; let y = 0..=n; let c = 'a'; let b = b'z'; }"
+    let toks = lex(src)
+    let found_dotdot = false
+    let found_dotdoteq = false
+    let found_raw = false
+    let found_float = false
+    let found_char = false
+    let found_byte = false
+    for t in toks {
+        match t.kind {
+            .DotDot => { found_dotdot = true }
+            .DotDotEq => { found_dotdoteq = true }
+            .RawStrLit => { found_raw = true }
+            .FloatLit => { found_float = true }
+            .CharLit => { found_char = true }
+            .ByteLit => { found_byte = true }
+            _ => {}
+        }
+    }
+    assert found_dotdot
+    assert found_dotdoteq
+    assert found_raw
+    assert found_float
+    assert found_char
+    assert found_byte
+}

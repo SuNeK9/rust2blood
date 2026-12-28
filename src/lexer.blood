@@ -1,0 +1,411 @@
+namespace rust2blood
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b >= 128
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_hex_digit(b: u8) -> bool {
+    is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn keyword_kind(s: str) -> TokKind {
+    match s {
+        "pub" => .KwPub
+        "fn" => .KwFn
+        "let" => .KwLet
+        "mut" => .KwMut
+        "const" => .KwConst
+        "static" => .KwStatic
+        "struct" => .KwStruct
+        "enum" => .KwEnum
+        "impl" => .KwImpl
+        "trait" => .KwTrait
+        "type" => .KwType
+        "mod" => .KwMod
+        "use" => .KwUse
+        "as" => .KwAs
+        "in" => .KwIn
+        "for" => .KwFor
+        "while" => .KwWhile
+        "loop" => .KwLoop
+        "if" => .KwIf
+        "else" => .KwElse
+        "match" => .KwMatch
+        "return" => .KwReturn
+        "break" => .KwBreak
+        "continue" => .KwContinue
+        "where" => .KwWhere
+        "ref" => .KwRef
+        "move" => .KwMove
+        "unsafe" => .KwUnsafe
+        "async" => .KwAsync
+        "await" => .KwAwait
+        "dyn" => .KwDyn
+        "extern" => .KwExtern
+        "crate" => .KwCrate
+        "self" => .KwSelfVal
+        "Self" => .KwSelfTy
+        "super" => .KwSuper
+        "true" => .KwTrue
+        "false" => .KwFalse
+        "union" => .KwUnion
+        _ => .Ident
+    }
+}
+
+priv fn lex_raw_string(src: str, start_pos: u64, n: u64) -> (bool, u64) {
+    let p = start_pos
+    let hashes: u64 = 0
+    while p < n && src.byte(p) == '#' {
+        hashes += 1
+        p += 1
+    }
+    if p >= n || src.byte(p) != '"' {
+        return (false, start_pos)
+    }
+    p += 1
+    while p < n {
+        if src.byte(p) == '"' {
+            let q = p + 1
+            let matched: u64 = 0
+            while matched < hashes && q < n && src.byte(q) == '#' {
+                matched += 1
+                q += 1
+            }
+            if matched == hashes {
+                return (true, q)
+            }
+        }
+        p += 1
+    }
+    (true, n)
+}
+
+priv fn lex_quoted(src: str, start_pos: u64, quote: u8, n: u64) -> u64 {
+    let p = start_pos + 1
+    while p < n {
+        let b = src.byte(p)
+        if b == '\\' {
+            p += 2
+            continue
+        }
+        if b == quote {
+            return p + 1
+        }
+        p += 1
+    }
+    n
+}
+
+pub fn lex(src: str) -> Vec<Token> {
+    let n = src.len()
+    let cap = n / 4 + 16
+    let toks = Vec.with_capacity<Token>(cap)
+    let i: u64 = 0
+    while i < n {
+        let b = src.byte(i)
+        if is_ws(b) {
+            i += 1
+            continue
+        }
+        // Line comments & doc comments
+        if b == '/' && i + 1 < n && src.byte(i + 1) == '/' {
+            let start = i
+            let is_doc = i + 2 < n && (
+                (src.byte(i + 2) == '/' && (i + 3 >= n || src.byte(i + 3) != '/'))
+                || src.byte(i + 2) == '!'
+            )
+            i += 2
+            while i < n && src.byte(i) != '\n' {
+                i += 1
+            }
+            if is_doc {
+                toks.push(Token { kind: .DocComment, start: start.to_u32(), end: i.to_u32() })
+            }
+            continue
+        }
+        // Nested block comments /* ... */
+        if b == '/' && i + 1 < n && src.byte(i + 1) == '*' {
+            i += 2
+            let depth: u64 = 1
+            while i < n && depth > 0 {
+                if src.byte(i) == '/' && i + 1 < n && src.byte(i + 1) == '*' {
+                    depth += 1
+                    i += 2
+                } else if src.byte(i) == '*' && i + 1 < n && src.byte(i + 1) == '/' {
+                    depth -= 1
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            continue
+        }
+        let start = i
+        // Raw identifiers r#ident, raw strings r"..." / r#"..."#
+        if b == 'r' && i + 1 < n {
+            let b1 = src.byte(i + 1)
+            if b1 == '"' || b1 == '#' {
+                // Distinguish r#ident from r#"..."#
+                if b1 == '#' && i + 2 < n && is_ident_start(src.byte(i + 2)) {
+                    let j = i + 2
+                    while j < n && is_ident_cont(src.byte(j)) {
+                        j += 1
+                    }
+                    toks.push(Token { kind: .RawIdent, start: start.to_u32(), end: j.to_u32() })
+                    i = j
+                    continue
+                }
+                let (ok, end_pos) = lex_raw_string(src, i + 1, n)
+                if ok {
+                    toks.push(Token { kind: .RawStrLit, start: start.to_u32(), end: end_pos.to_u32() })
+                    i = end_pos
+                    continue
+                }
+            }
+        }
+        // Byte literals b'x', byte strings b"...", raw byte strings br"..." / br#"..."#
+        if b == 'b' && i + 1 < n {
+            let b1 = src.byte(i + 1)
+            if b1 == '\'' {
+                let end_pos = lex_quoted(src, i + 1, '\'', n)
+                toks.push(Token { kind: .ByteLit, start: start.to_u32(), end: end_pos.to_u32() })
+                i = end_pos
+                continue
+            }
+            if b1 == '"' {
+                let end_pos = lex_quoted(src, i + 1, '"', n)
+                toks.push(Token { kind: .ByteStrLit, start: start.to_u32(), end: end_pos.to_u32() })
+                i = end_pos
+                continue
+            }
+            if b1 == 'r' && i + 2 < n && (src.byte(i + 2) == '"' || src.byte(i + 2) == '#') {
+                let (ok, end_pos) = lex_raw_string(src, i + 2, n)
+                if ok {
+                    toks.push(Token { kind: .ByteStrLit, start: start.to_u32(), end: end_pos.to_u32() })
+                    i = end_pos
+                    continue
+                }
+            }
+        }
+        // C-strings c"..." / cr#"..."# (Rust 2021+)
+        if b == 'c' && i + 1 < n && src.byte(i + 1) == '"' {
+            let end_pos = lex_quoted(src, i + 1, '"', n)
+            toks.push(Token { kind: .StrLit, start: start.to_u32(), end: end_pos.to_u32() })
+            i = end_pos
+            continue
+        }
+        // String literal
+        if b == '"' {
+            let end_pos = lex_quoted(src, i, '"', n)
+            toks.push(Token { kind: .StrLit, start: start.to_u32(), end: end_pos.to_u32() })
+            i = end_pos
+            continue
+        }
+        // Char literal or Lifetime
+        if b == '\'' {
+            if i + 1 < n && src.byte(i + 1) == '\\' {
+                let end_pos = lex_quoted(src, i, '\'', n)
+                toks.push(Token { kind: .CharLit, start: start.to_u32(), end: end_pos.to_u32() })
+                i = end_pos
+                continue
+            }
+            // Check single char literal 'x' (including multi-byte UTF-8)
+            if i + 1 < n && src.byte(i + 1) != '\'' {
+                let p = i + 1
+                // Skip one UTF-8 codepoint
+                let first = src.byte(p)
+                let step: u64 = if first < 128 { 1 } else if first < 224 { 2 } else if first < 240 { 3 } else { 4 }
+                if p + step < n && src.byte(p + step) == '\'' {
+                    let end_pos = p + step + 1
+                    toks.push(Token { kind: .CharLit, start: start.to_u32(), end: end_pos.to_u32() })
+                    i = end_pos
+                    continue
+                }
+            }
+            // Otherwise lifetime 'a / 'static / '_
+            if i + 1 < n && is_ident_start(src.byte(i + 1)) {
+                let j = i + 2
+                while j < n && is_ident_cont(src.byte(j)) {
+                    j += 1
+                }
+                toks.push(Token { kind: .Lifetime, start: start.to_u32(), end: j.to_u32() })
+                i = j
+                continue
+            }
+            toks.push(Token { kind: .Invalid, start: start.to_u32(), end: (i + 1).to_u32() })
+            i += 1
+            continue
+        }
+        // Identifiers & keywords
+        if is_ident_start(b) {
+            let j = i + 1
+            while j < n && is_ident_cont(src.byte(j)) {
+                j += 1
+            }
+            let word: view str = src[start..j]
+            let kind = keyword_kind(word)
+            toks.push(Token { kind, start: start.to_u32(), end: j.to_u32() })
+            i = j
+            continue
+        }
+        // Numeric literals (int & float)
+        if is_digit(b) {
+            let is_float = false
+            let j = i + 1
+            if b == '0' && j < n && (src.byte(j) == 'x' || src.byte(j) == 'X') {
+                j += 1
+                while j < n && (is_hex_digit(src.byte(j)) || src.byte(j) == '_') {
+                    j += 1
+                }
+            } else if b == '0' && j < n && (src.byte(j) == 'b' || src.byte(j) == 'B') {
+                j += 1
+                while j < n && (src.byte(j) == '0' || src.byte(j) == '1' || src.byte(j) == '_') {
+                    j += 1
+                }
+            } else if b == '0' && j < n && (src.byte(j) == 'o' || src.byte(j) == 'O') {
+                j += 1
+                while j < n && ((src.byte(j) >= '0' && src.byte(j) <= '7') || src.byte(j) == '_') {
+                    j += 1
+                }
+            } else {
+                while j < n && (is_digit(src.byte(j)) || src.byte(j) == '_') {
+                    j += 1
+                }
+                // Fractional part: `1.5` or `1.` (not `1..2` and not `1.abs()`)
+                if j < n && src.byte(j) == '.' {
+                    let next_is_dot = j + 1 < n && src.byte(j + 1) == '.'
+                    let next_is_ident = j + 1 < n && is_ident_start(src.byte(j + 1))
+                    if !next_is_dot && !next_is_ident {
+                        is_float = true
+                        j += 1
+                        while j < n && (is_digit(src.byte(j)) || src.byte(j) == '_') {
+                            j += 1
+                        }
+                    }
+                }
+                // Exponent part `e10`, `E-3`
+                if j < n && (src.byte(j) == 'e' || src.byte(j) == 'E') {
+                    is_float = true
+                    j += 1
+                    if j < n && (src.byte(j) == '+' || src.byte(j) == '-') {
+                        j += 1
+                    }
+                    while j < n && (is_digit(src.byte(j)) || src.byte(j) == '_') {
+                        j += 1
+                    }
+                }
+            }
+            // Optional type suffix (e.g. u64, i32, f64, usize)
+            if j < n && is_ident_start(src.byte(j)) {
+                let suf_start = j
+                while j < n && is_ident_cont(src.byte(j)) {
+                    j += 1
+                }
+                let suf: view str = src[suf_start..j]
+                if suf == "f32" || suf == "f64" {
+                    is_float = true
+                }
+            }
+            let kind: TokKind = if is_float { .FloatLit } else { .IntLit }
+            toks.push(Token { kind, start: start.to_u32(), end: j.to_u32() })
+            i = j
+            continue
+        }
+        // Multi-char and single-char punctuation
+        let b1: u8 = if i + 1 < n { src.byte(i + 1) } else { 0 }
+        let b2: u8 = if i + 2 < n { src.byte(i + 2) } else { 0 }
+        let kind: TokKind = .Invalid
+        let width: u64 = 1
+        match b {
+            '(' => { kind = .LParen }
+            ')' => { kind = .RParen }
+            '{' => { kind = .LBrace }
+            '}' => { kind = .RBrace }
+            '[' => { kind = .LBracket }
+            ']' => { kind = .RBracket }
+            ',' => { kind = .Comma }
+            ';' => { kind = .Semi }
+            '?' => { kind = .Question }
+            '#' => { kind = .Pound }
+            '@' => { kind = .At }
+            '$' => { kind = .Dollar }
+            '~' => { kind = .Tilde }
+            ':' => {
+                if b1 == ':' { kind = .ColonColon; width = 2 } else { kind = .Colon }
+            }
+            '.' => {
+                if b1 == '.' && b2 == '=' { kind = .DotDotEq; width = 3 }
+                else if b1 == '.' { kind = .DotDot; width = 2 }
+                else { kind = .Dot }
+            }
+            '+' => {
+                if b1 == '=' { kind = .PlusEq; width = 2 } else { kind = .Plus }
+            }
+            '-' => {
+                if b1 == '>' { kind = .Arrow; width = 2 }
+                else if b1 == '=' { kind = .MinusEq; width = 2 }
+                else { kind = .Minus }
+            }
+            '*' => {
+                if b1 == '=' { kind = .StarEq; width = 2 } else { kind = .Star }
+            }
+            '/' => {
+                if b1 == '=' { kind = .SlashEq; width = 2 } else { kind = .Slash }
+            }
+            '%' => {
+                if b1 == '=' { kind = .PercentEq; width = 2 } else { kind = .Percent }
+            }
+            '^' => {
+                if b1 == '=' { kind = .CaretEq; width = 2 } else { kind = .Caret }
+            }
+            '!' => {
+                if b1 == '=' { kind = .Ne; width = 2 } else { kind = .Bang }
+            }
+            '&' => {
+                if b1 == '&' { kind = .AndAnd; width = 2 }
+                else if b1 == '=' { kind = .AndEq; width = 2 }
+                else { kind = .And }
+            }
+            '|' => {
+                if b1 == '|' { kind = .OrOr; width = 2 }
+                else if b1 == '=' { kind = .OrEq; width = 2 }
+                else { kind = .Or }
+            }
+            '=' => {
+                if b1 == '=' { kind = .EqEq; width = 2 }
+                else if b1 == '>' { kind = .FatArrow; width = 2 }
+                else { kind = .Eq }
+            }
+            '<' => {
+                if b1 == '<' && b2 == '=' { kind = .ShlEq; width = 3 }
+                else if b1 == '<' { kind = .Shl; width = 2 }
+                else if b1 == '=' { kind = .Le; width = 2 }
+                else { kind = .Lt }
+            }
+            '>' => {
+                if b1 == '>' && b2 == '=' { kind = .ShrEq; width = 3 }
+                else if b1 == '>' { kind = .Shr; width = 2 }
+                else if b1 == '=' { kind = .Ge; width = 2 }
+                else { kind = .Gt }
+            }
+            _ => { kind = .Invalid }
+        }
+        toks.push(Token { kind, start: start.to_u32(), end: (i + width).to_u32() })
+        i += width
+    }
+    toks.push(Token { kind: .Eof, start: n.to_u32(), end: n.to_u32() })
+    toks
+}

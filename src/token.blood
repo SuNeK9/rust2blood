@@ -1,0 +1,172 @@
+namespace rust2blood
+
+@derive(Copy, Eq)
+pub struct Span {
+    pub start: u32
+    pub end: u32
+}
+
+pub const NO_ID: u32 = 4_294_967_295
+
+@derive(Copy, Eq)
+pub struct IdRange {
+    pub start: u32
+    pub len: u32
+}
+
+pub fn empty_range() -> IdRange {
+    IdRange { start: 0, len: 0 }
+}
+
+pub fn span_text(src: str, sp: Span) -> view str {
+    let a = sp.start.to_u64()
+    let b = sp.end.to_u64()
+    if a >= b || b > src.len() {
+        return ""
+    }
+    let out: view str = src[a..b]
+    out
+}
+
+pub fn span_str(src: str, sp: Span) -> str {
+    let v: view str = span_text(src, sp)
+    v.to_owned()
+}
+
+@derive(Copy, Eq)
+pub enum TokKind {
+    Ident
+    RawIdent
+    Lifetime
+    IntLit
+    FloatLit
+    CharLit
+    ByteLit
+    StrLit
+    RawStrLit
+    ByteStrLit
+    DocComment
+    KwPub
+    KwFn
+    KwLet
+    KwMut
+    KwConst
+    KwStatic
+    KwStruct
+    KwEnum
+    KwImpl
+    KwTrait
+    KwType
+    KwMod
+    KwUse
+    KwAs
+    KwIn
+    KwFor
+    KwWhile
+    KwLoop
+    KwIf
+    KwElse
+    KwMatch
+    KwReturn
+    KwBreak
+    KwContinue
+    KwWhere
+    KwRef
+    KwMove
+    KwUnsafe
+    KwAsync
+    KwAwait
+    KwDyn
+    KwExtern
+    KwCrate
+    KwSelfVal
+    KwSelfTy
+    KwSuper
+    KwTrue
+    KwFalse
+    KwUnion
+    LParen
+    RParen
+    LBrace
+    RBrace
+    LBracket
+    RBracket
+    Comma
+    Semi
+    Colon
+    ColonColon
+    Dot
+    DotDot
+    DotDotEq
+    Arrow
+    FatArrow
+    Question
+    Pound
+    At
+    Dollar
+    Tilde
+    Plus
+    Minus
+    Star
+    Slash
+    Percent
+    Caret
+    Bang
+    And
+    Or
+    AndAnd
+    OrOr
+    Shl
+    Shr
+    Eq
+    EqEq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    PlusEq
+    MinusEq
+    StarEq
+    SlashEq
+    PercentEq
+    AndEq
+    OrEq
+    CaretEq
+    ShlEq
+    ShrEq
+    Eof
+    Invalid
+}
+
+@derive(Copy, Eq)
+pub struct Token {
+    pub kind: TokKind
+    pub start: u32
+    pub end: u32
+}
+
+pub fn tok_span(t: Token) -> Span {
+    Span { start: t.start, end: t.end }
+}
+
+pub fn tok_text(src: str, t: Token) -> view str {
+    let v: view str = span_text(src, Span { start: t.start, end: t.end })
+    v
+}
+
+pub fn line_col(src: str, offset: u32) -> (u64, u64) {
+    let limit = offset.to_u64()
+    let end = if limit > src.len() { src.len() } else { limit }
+    let line: u64 = 1
+    let col: u64 = 1
+    for i in 0..end {
+        if src.byte(i) == '\n' {
+            line += 1
+            col = 1
+        } else {
+            col += 1
+        }
+    }
+    (line, col)
+}

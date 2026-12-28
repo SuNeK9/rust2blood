@@ -1,0 +1,639 @@
+namespace rust2blood
+
+@derive(Copy, Eq)
+pub enum Visibility {
+    Private
+    Pub
+    PubCrate
+    PubSuper
+}
+
+@derive(Copy, Eq)
+pub struct DeriveFlags {
+    pub copy: bool = false
+    pub clone: bool = false
+    pub eq: bool = false
+    pub partial_eq: bool = false
+    pub ord: bool = false
+    pub partial_ord: bool = false
+    pub hash: bool = false
+    pub debug: bool = false
+    pub default_impl: bool = false
+    pub is_test: bool = false
+    pub is_cfg_test: bool = false
+}
+
+pub fn empty_derives() -> DeriveFlags {
+    DeriveFlags {}
+}
+
+@derive(Copy, Eq)
+pub enum BinOp {
+    Add
+    Sub
+    Mul
+    Div
+    Rem
+    BitAnd
+    BitOr
+    BitXor
+    Shl
+    Shr
+    And
+    Or
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    Assign
+    AddAssign
+    SubAssign
+    MulAssign
+    DivAssign
+    RemAssign
+    BitAndAssign
+    BitOrAssign
+    BitXorAssign
+    ShlAssign
+    ShrAssign
+}
+
+@derive(Copy, Eq)
+pub enum UnOp {
+    Neg
+    Not
+    Deref
+    Ref
+    RefMut
+}
+
+@derive(Copy, Eq)
+pub enum TyKind {
+    // Path type like i32, Vec<u64>, std::collections::HashMap<K, V>
+    Path {
+        path: Span
+        args: IdRange
+    }
+    // &T or &mut T
+    Ref {
+        is_mut: bool
+        inner: u32
+    }
+    // [T]
+    Slice {
+        elem: u32
+    }
+    // [T; N]
+    Array {
+        elem: u32
+        len_expr: u32
+    }
+    // (A, B, ...) or ()
+    Tuple {
+        elems: IdRange
+    }
+    // fn(A, B) -> R or impl Fn(A) -> R
+    FnPtr {
+        params: IdRange
+        ret: u32
+    }
+    // *const T / *mut T
+    RawPtr {
+        is_mut: bool
+        inner: u32
+    }
+    // impl Trait / dyn Trait
+    TraitObj {
+        is_dyn: bool
+        bound: Span
+    }
+    // !
+    Never
+    // _
+    Infer
+}
+
+@derive(Copy, Eq)
+pub struct Ty {
+    pub kind: TyKind
+    pub span: Span
+}
+
+@derive(Copy, Eq)
+pub struct GenericParam {
+    pub name: Span
+    pub is_const: bool
+    pub const_ty: u32
+    pub bounds: Span
+}
+
+@derive(Copy, Eq)
+pub enum ParamKind {
+    Normal
+    SelfVal
+    SelfRef
+    SelfMutRef
+    SelfMutVal
+}
+
+@derive(Copy, Eq)
+pub struct Param {
+    pub kind: ParamKind
+    pub is_mut: bool
+    pub pat: u32
+    pub name: Span
+    pub ty: u32
+    pub span: Span
+}
+
+@derive(Copy, Eq)
+pub struct FieldDef {
+    pub vis: Visibility
+    pub name: Span
+    pub ty: u32
+    pub span: Span
+}
+
+@derive(Copy, Eq)
+pub enum VariantShape {
+    Unit
+    Tuple {
+        tys: IdRange
+    }
+    Struct {
+        fields: IdRange
+    }
+}
+
+@derive(Copy, Eq)
+pub struct VariantDef {
+    pub name: Span
+    pub shape: VariantShape
+    pub discr: u32
+    pub span: Span
+}
+
+@derive(Copy, Eq)
+pub struct FieldInit {
+    pub name: Span
+    pub value: u32
+    pub shorthand: bool
+    pub span: Span
+}
+
+@derive(Copy, Eq)
+pub enum PatKind {
+    Wild
+    Ident {
+        is_mut: bool
+        is_ref: bool
+        name: Span
+        subpat: u32
+    }
+    Lit {
+        expr: u32
+    }
+    Range {
+        lo: u32
+        hi: u32
+        inclusive: bool
+    }
+    Tuple {
+        elems: IdRange
+    }
+    TupleStruct {
+        path: Span
+        elems: IdRange
+    }
+    Struct {
+        path: Span
+        fields: IdRange
+        has_rest: bool
+    }
+    Path {
+        path: Span
+    }
+    Or {
+        alts: IdRange
+    }
+    Slice {
+        elems: IdRange
+    }
+    Rest
+    Ref {
+        is_mut: bool
+        inner: u32
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Pat {
+    pub kind: PatKind
+    pub span: Span
+}
+
+@derive(Copy, Eq)
+pub struct MatchArm {
+    pub pat: u32
+    pub guard: u32
+    pub body: u32
+    pub span: Span
+}
+
+@derive(Copy, Eq)
+pub enum ExprKind {
+    IntLit {
+        span: Span
+    }
+    FloatLit {
+        span: Span
+    }
+    CharLit {
+        span: Span
+    }
+    ByteLit {
+        span: Span
+    }
+    StrLit {
+        span: Span
+        is_raw: bool
+    }
+    ByteStrLit {
+        span: Span
+    }
+    BoolLit {
+        val: bool
+    }
+    Path {
+        path: Span
+        turbofish: IdRange
+    }
+    Unary {
+        op: UnOp
+        operand: u32
+    }
+    Binary {
+        op: BinOp
+        lhs: u32
+        rhs: u32
+    }
+    Cast {
+        expr: u32
+        ty: u32
+    }
+    TryOp {
+        expr: u32
+    }
+    Paren {
+        inner: u32
+    }
+    Tuple {
+        elems: IdRange
+    }
+    Array {
+        elems: IdRange
+    }
+    ArrayRepeat {
+        val: u32
+        count: u32
+    }
+    Index {
+        target: u32
+        index: u32
+    }
+    Field {
+        target: u32
+        field: Span
+    }
+    Call {
+        callee: u32
+        args: IdRange
+    }
+    MethodCall {
+        receiver: u32
+        method: Span
+        turbofish: IdRange
+        args: IdRange
+    }
+    MacroCall {
+        name: Span
+        body_start: u32
+        body_end: u32
+        args: IdRange
+    }
+    StructLit {
+        path: Span
+        fields: IdRange
+        rest: u32
+    }
+    Block {
+        stmts: IdRange
+        tail: u32
+        is_unsafe: bool
+    }
+    If {
+        cond: u32
+        then_br: u32
+        else_br: u32
+    }
+    IfLet {
+        pat: u32
+        scrutinee: u32
+        then_br: u32
+        else_br: u32
+    }
+    While {
+        label: Span
+        cond: u32
+        body: u32
+    }
+    WhileLet {
+        label: Span
+        pat: u32
+        scrutinee: u32
+        body: u32
+    }
+    Loop {
+        label: Span
+        body: u32
+    }
+    For {
+        label: Span
+        pat: u32
+        iter: u32
+        body: u32
+    }
+    Match {
+        scrutinee: u32
+        arms: IdRange
+    }
+    Range {
+        lo: u32
+        hi: u32
+        inclusive: bool
+    }
+    Closure {
+        is_move: bool
+        params: IdRange
+        ret_ty: u32
+        body: u32
+    }
+    Return {
+        val: u32
+    }
+    Break {
+        label: Span
+        val: u32
+    }
+    Continue {
+        label: Span
+    }
+    Unsupported {
+        reason: Span
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Expr {
+    pub kind: ExprKind
+    pub span: Span
+}
+
+@derive(Copy, Eq)
+pub enum StmtKind {
+    Let {
+        pat: u32
+        ty: u32
+        init: u32
+        else_br: u32
+    }
+    Expr {
+        expr: u32
+        has_semi: bool
+    }
+    Item {
+        item: u32
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Stmt {
+    pub kind: StmtKind
+    pub span: Span
+}
+
+@derive(Copy, Eq)
+pub struct FnDecl {
+    pub vis: Visibility
+    pub derives: DeriveFlags
+    pub is_const: bool
+    pub is_unsafe: bool
+    pub is_async: bool
+    pub is_extern: bool
+    pub name: Span
+    pub generics: IdRange
+    pub params: IdRange
+    pub ret_ty: u32
+    pub body: u32
+    pub doc: Span
+    pub span: Span
+}
+
+@derive(Copy, Eq)
+pub struct StructDecl {
+    pub vis: Visibility
+    pub derives: DeriveFlags
+    pub name: Span
+    pub generics: IdRange
+    pub is_tuple: bool
+    pub is_unit: bool
+    pub fields: IdRange
+    pub doc: Span
+    pub span: Span
+}
+
+@derive(Copy, Eq)
+pub struct EnumDecl {
+    pub vis: Visibility
+    pub derives: DeriveFlags
+    pub name: Span
+    pub generics: IdRange
+    pub variants: IdRange
+    pub doc: Span
+    pub span: Span
+}
+
+@derive(Copy, Eq)
+pub struct TraitDecl {
+    pub vis: Visibility
+    pub name: Span
+    pub generics: IdRange
+    pub items: IdRange
+    pub doc: Span
+    pub span: Span
+}
+
+@derive(Copy, Eq)
+pub struct ImplDecl {
+    pub generics: IdRange
+    pub trait_path: Span
+    pub target_ty: u32
+    pub items: IdRange
+    pub span: Span
+}
+
+@derive(Copy, Eq)
+pub struct ConstDecl {
+    pub vis: Visibility
+    pub is_static: bool
+    pub is_mut: bool
+    pub name: Span
+    pub ty: u32
+    pub value: u32
+    pub doc: Span
+    pub span: Span
+}
+
+@derive(Copy, Eq)
+pub struct TypeAliasDecl {
+    pub vis: Visibility
+    pub name: Span
+    pub generics: IdRange
+    pub ty: u32
+    pub span: Span
+}
+
+@derive(Copy, Eq)
+pub struct UseDecl {
+    pub vis: Visibility
+    pub path: Span
+    pub span: Span
+}
+
+@derive(Copy, Eq)
+pub struct ModDecl {
+    pub vis: Visibility
+    pub derives: DeriveFlags
+    pub name: Span
+    pub items: IdRange
+    pub is_external: bool
+    pub span: Span
+}
+
+@derive(Copy, Eq)
+pub enum ItemKind {
+    Fn(u32)
+    Struct(u32)
+    Enum(u32)
+    Trait(u32)
+    Impl(u32)
+    Const(u32)
+    TypeAlias(u32)
+    Use(u32)
+    Mod(u32)
+    Unsupported(Span)
+}
+
+@derive(Copy, Eq)
+pub struct Item {
+    pub kind: ItemKind
+    pub span: Span
+}
+
+pub struct Ast {
+    pub src: str
+    pub items: Vec<Item>
+    pub root_items: Vec<u32>
+    pub fns: Vec<FnDecl>
+    pub structs: Vec<StructDecl>
+    pub enums: Vec<EnumDecl>
+    pub traits: Vec<TraitDecl>
+    pub impls: Vec<ImplDecl>
+    pub consts: Vec<ConstDecl>
+    pub type_aliases: Vec<TypeAliasDecl>
+    pub uses: Vec<UseDecl>
+    pub mods: Vec<ModDecl>
+    pub stmts: Vec<Stmt>
+    pub exprs: Vec<Expr>
+    pub pats: Vec<Pat>
+    pub tys: Vec<Ty>
+    pub arms: Vec<MatchArm>
+    pub params: Vec<Param>
+    pub fields: Vec<FieldDef>
+    pub variants: Vec<VariantDef>
+    pub field_inits: Vec<FieldInit>
+    pub generic_params: Vec<GenericParam>
+    pub id_pool: Vec<u32>
+    pub parse_errors: Vec<str>
+}
+
+pub fn Ast.new(move src: str) -> Ast {
+    let est = src.len() / 16 + 16
+    Ast {
+        src
+        items: Vec.with_capacity<Item>(est / 4 + 8)
+        root_items: Vec.with_capacity<u32>(est / 4 + 8)
+        fns: Vec.with_capacity<FnDecl>(est / 8 + 8)
+        structs: Vec.with_capacity<StructDecl>(16)
+        enums: Vec.with_capacity<EnumDecl>(16)
+        traits: Vec.with_capacity<TraitDecl>(8)
+        impls: Vec.with_capacity<ImplDecl>(16)
+        consts: Vec.with_capacity<ConstDecl>(16)
+        type_aliases: Vec.with_capacity<TypeAliasDecl>(8)
+        uses: Vec.with_capacity<UseDecl>(16)
+        mods: Vec.with_capacity<ModDecl>(8)
+        stmts: Vec.with_capacity<Stmt>(est)
+        exprs: Vec.with_capacity<Expr>(est * 2)
+        pats: Vec.with_capacity<Pat>(est / 2 + 8)
+        tys: Vec.with_capacity<Ty>(est / 2 + 8)
+        arms: Vec.with_capacity<MatchArm>(32)
+        params: Vec.with_capacity<Param>(est / 4 + 8)
+        fields: Vec.with_capacity<FieldDef>(32)
+        variants: Vec.with_capacity<VariantDef>(32)
+        field_inits: Vec.with_capacity<FieldInit>(32)
+        generic_params: Vec.with_capacity<GenericParam>(16)
+        id_pool: Vec.with_capacity<u32>(est * 2)
+        parse_errors: []
+    }
+}
+
+pub fn Ast.push_ids(mut ast: Ast, xs: Vec<u32>) -> IdRange {
+    let start = ast.id_pool.len().to_u32()
+    let len = xs.len().to_u32()
+    for x in xs {
+        ast.id_pool.push(x)
+    }
+    IdRange { start, len }
+}
+
+pub fn Ast.push_expr(mut ast: Ast, e: Expr) -> u32 {
+    let id = ast.exprs.len().to_u32()
+    ast.exprs.push(e)
+    id
+}
+
+pub fn Ast.push_stmt(mut ast: Ast, s: Stmt) -> u32 {
+    let id = ast.stmts.len().to_u32()
+    ast.stmts.push(s)
+    id
+}
+
+pub fn Ast.push_pat(mut ast: Ast, p: Pat) -> u32 {
+    let id = ast.pats.len().to_u32()
+    ast.pats.push(p)
+    id
+}
+
+pub fn Ast.push_ty(mut ast: Ast, t: Ty) -> u32 {
+    let id = ast.tys.len().to_u32()
+    ast.tys.push(t)
+    id
+}
+
+pub fn Ast.push_item(mut ast: Ast, it: Item) -> u32 {
+    let id = ast.items.len().to_u32()
+    ast.items.push(it)
+    id
+}
