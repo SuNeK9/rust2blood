@@ -257,7 +257,23 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
                 }
             }
         }
-        .Lit { expr } => emit_expr(mut ctx, ast, sema, expr)
+        .Lit { expr } => {
+            if expr != NO_ID && expr.to_u64() < ast.exprs.len() {
+                if ast.exprs[expr.to_u64()].kind is .StrLit { span, is_raw } {
+                    let sraw = span_str(ast.src, span)
+                    if sraw.contains("$") {
+                        let sbuf = std.bytes.Bytes.with_capacity(sraw.len() + 8)
+                        let saved = std.mem.replace(mut ctx.out, sbuf)
+                        emit_str_lit(mut ctx, sraw, is_raw)
+                        let rendered = ctx.out.to_str() catch { std.Malformed => sraw }
+                        ctx.out = saved
+                        ctx.out.push_str(escape_all_dollars(rendered))
+                        return
+                    }
+                }
+            }
+            emit_expr(mut ctx, ast, sema, expr)
+        }
         .Range { lo: _, hi: _, inclusive: _ } => {
             ctx.out.push_byte('_')
         }
@@ -342,9 +358,11 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
             if is_range_pat {
                 ctx.out.push_str("std.Range")
             } else if pclean.contains("::") {
-                ctx.out.push_str(pclean.replace("::", "."))
+                let converted = pclean.replace("::", ".")
+                ctx.out.push_str(collapse_dep_crate_path(ctx, converted))
             } else {
-                ctx.out.push_str(replace_self_ty(strip_generic_args(lower_pat_path(praw, ctx.current_self_ty)), self_base))
+                let base_pat = replace_self_ty(strip_generic_args(lower_pat_path(praw, ctx.current_self_ty)), self_base)
+                ctx.out.push_str(qualify_dep_ident(ctx, base_pat))
             }
             ctx.out.push_str(" { ")
             for i in 0..fields.len {
@@ -886,6 +904,30 @@ pub fn strip_str_continuations(raw: str) -> str {
     out.to_str() catch { std.Malformed => raw.clone() }
 }
 
+priv fn escape_all_dollars(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == '$' {
+            if i + 1 < n && s.byte(i + 1) == '$' {
+                out.push_byte('$')
+                out.push_byte('$')
+                i += 2
+                continue
+            }
+            out.push_byte('$')
+            out.push_byte('$')
+            i += 1
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() catch { std.Malformed => s.clone() }
+}
+
 priv fn escape_blood_dollar(s: str) -> str {
     let has_di = false
     let n = s.len()
@@ -1237,6 +1279,9 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
             }
             if i == 0 && parts[i] == "Self" && !ctx.current_self_ty.is_empty() {
                 ctx.out.push_str(ctx.current_self_ty)
+            } else if i == 0 && (parts[0].replace("-", "_") == ctx.opts.namespace_name || parts[0] == "crate") {
+                ctx.out.push_str(collapse_dep_crate_path(ctx, converted))
+                return
             } else if i == 0 && ctx.dep_crates.contains(parts[0].replace("-", "_")) {
                 ctx.out.push_str(collapse_dep_crate_path(ctx, converted))
                 return
@@ -1674,7 +1719,34 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
             ctx.out.push_str(").to_i64()")
             return
         }
+        "std::hash::Hasher" | "core::hash::Hasher" => {
+            ctx.out.push_str("std.hash.Hasher(")
+            emit_arg_list(mut ctx, ast, sema, args, "")
+            ctx.out.push_byte(')')
+            return
+        }
         _ => {}
+    }
+    // Map `u128::`/`usize::` -> `std.u64.*` and `i128::`/`isize::` -> `std.i64.*` for associated calls.
+    if raw_callee.starts_with("u128::") || raw_callee.starts_with("usize::") {
+        let off: u64 = if raw_callee.starts_with("u128::") { 6 } else { 7 }
+        let m_v: view str = raw_callee[off..raw_callee.len()]
+        ctx.out.push_str("std.u64.")
+        ctx.out.push_str(escape_blood_ident(m_v.to_owned()))
+        ctx.out.push_byte('(')
+        emit_arg_list(mut ctx, ast, sema, args, "")
+        ctx.out.push_byte(')')
+        return
+    }
+    if raw_callee.starts_with("i128::") || raw_callee.starts_with("isize::") {
+        let off: u64 = if raw_callee.starts_with("i128::") { 6 } else { 7 }
+        let m_v: view str = raw_callee[off..raw_callee.len()]
+        ctx.out.push_str("std.i64.")
+        ctx.out.push_str(escape_blood_ident(m_v.to_owned()))
+        ctx.out.push_byte('(')
+        emit_arg_list(mut ctx, ast, sema, args, "")
+        ctx.out.push_byte(')')
+        return
     }
     // Lower tuple struct constructors such as `Self(2)` or `A(1, 2)` to `A { f0: 2 }`.
     let resolved_ctor = if raw_callee == "Self" && !ctx.current_self_ty.is_empty() {

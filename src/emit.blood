@@ -1031,6 +1031,12 @@ priv fn is_rust_only_std_bound(t: str) -> bool {
         || t == "Read" || t == "BufRead" || t == "Seek" || t == "Extend"
         || t == "FromIterator" || t == "ExactSizeIterator" || t == "DoubleEndedIterator"
         || t == "Drop" || t == "Error" || t == "Write" || t == "Index" || t == "IndexMut"
+        || t == "fmt::Display" || t == "fmt::Debug" || t == "fmt::Write"
+        || t == "std::fmt::Display" || t == "std::fmt::Debug" || t == "std::fmt::Write"
+        || t == "core::fmt::Display" || t == "core::fmt::Debug" || t == "core::fmt::Write"
+        || t == "fmt.Display" || t == "fmt.Debug" || t == "fmt.Write"
+        || t == "hash::Hash" || t == "std::hash::Hash" || t == "core::hash::Hash"
+        || t == "hash.Hash"
     {
         return true
     }
@@ -2658,6 +2664,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
         }
         if !sig_fails.is_empty() {
             let valid_fails: Vec<str> = []
+            let seen_fails = Set.new<str>()
             for ft in sig_fails {
                 let ft_t = ft.trim()
                 if !ft_t.is_empty() && ft_t != "()" && ft_t != "str" && ft_t != "bool"
@@ -2665,8 +2672,14 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
                     && ft_t != "u8" && ft_t != "u16" && ft_t != "u32" && ft_t != "u64"
                     && ft_t != "f32" && ft_t != "f64"
                     && !ft_t.starts_with("(") && !ft_t.starts_with("[")
-                    && !ft_t.contains("<") && !ft_t.contains(">") {
-                    valid_fails.push(ft_t)
+                    && !ft_t.contains("<") && !ft_t.contains(">")
+                {
+                    let qft = qualify_dep_ident(ctx, expand_generic_type_aliases(ctx, replace_self_ty(ft_t, owner_ty)))
+                    let qft_t = qft.trim()
+                    if !qft_t.is_empty() && !qft_t.contains("<") && !qft_t.contains(">") && !seen_fails.contains(qft_t) {
+                        let _ = seen_fails.insert(qft_t.clone())
+                        valid_fails.push(qft_t)
+                    }
                 }
             }
             if !valid_fails.is_empty() {
@@ -2728,17 +2741,18 @@ priv fn emit_stub_fn(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, fn_d: FnDecl,
         ctx.out.push_str("priv fn ")
     }
     ctx.out.push_str(blood_name)
-    if fn_d.generics.len > 0 {
-        emit_generics(mut ctx, ast, sema, fn_d.generics)
-    } else if owner_generics.len > 0 {
-        emit_generics(mut ctx, ast, sema, owner_generics)
-    }
+    emit_merged_generics(mut ctx, ast, sema, owner_generics, fn_d.generics)
     ctx.out.push_byte('(')
     emit_param_list(mut ctx, ast, sema, fn_d.params, owner_ty)
     ctx.out.push_byte(')')
     if fn_d.ret_ty != NO_ID {
         ctx.out.push_str(" -> ")
+        let ret_buf = std.bytes.Bytes.with_capacity(32)
+        let saved_ret = std.mem.replace(mut ctx.out, ret_buf)
         ctx.emit_type(ast, sema, fn_d.ret_ty)
+        let ret_raw = ctx.out.to_str() catch { std.Malformed => "" }
+        ctx.out = saved_ret
+        ctx.out.push_str(replace_self_ty(ret_raw, owner_ty))
     }
     ctx.out.push_str(" {\n")
     ctx.indent += 1
@@ -3207,6 +3221,8 @@ priv fn parse_use_tree_into(mut ctx: EmitCtx, sema: SemaResult, prefix: str, tre
         let key = "${root_crate}.${escape_blood_ident(orig_name)}"
         if ctx.reexport_map.get_view(key) is .Some(target) {
             ctx.dep_imports.insert(local_name, target.to_owned())
+        } else if is_self_ns && ctx.prelude_import_map.get_view(orig_name) is .Some(ptarget) {
+            ctx.dep_imports.insert(local_name, ptarget.to_owned())
         } else if !is_self_ns {
             ctx.dep_imports.insert(local_name, key)
         }
@@ -3385,10 +3401,48 @@ pub fn qualify_dep_ident(ctx: EmitCtx, raw: str) -> str {
 
 pub fn collapse_dep_crate_path(ctx: EmitCtx, dot_path: str) -> str {
     let parts = dot_path.split(".")
+    if parts.len() == 0 {
+        return dot_path.clone()
+    }
+    let root = parts[0].replace("-", "_")
+    // Same-crate prefix or `crate.` prefix: strip root and intermediate lowercase submodule segments.
+    if root == ctx.opts.namespace_name || root == "crate" {
+        if parts.len() == 1 {
+            return dot_path.clone()
+        }
+        let out = std.bytes.Bytes.with_capacity(dot_path.len())
+        let skip_lower = true
+        let wrote: u64 = 0
+        let first_kept = ""
+        for i in 1..parts.len() {
+            let seg = parts[i]
+            let is_last = i + 1 == parts.len()
+            if skip_lower && !is_last && !seg.is_empty() && seg.byte(0) >= 'a' && seg.byte(0) <= 'z' {
+                continue
+            }
+            skip_lower = false
+            let eseg = escape_blood_ident(seg)
+            if wrote == 0 {
+                first_kept = eseg.clone()
+            } else {
+                out.push_byte('.')
+            }
+            out.push_str(eseg)
+            wrote += 1
+        }
+        let stripped = out.to_str() catch { std.Malformed => dot_path.clone() }
+        if !first_kept.is_empty() && ctx.dep_imports.get_view(first_kept) is .Some(qtarget) {
+            if stripped == first_kept {
+                return qtarget.to_owned()
+            }
+            let tail_v: view str = stripped[first_kept.len()..stripped.len()]
+            return "${qtarget}${tail_v}"
+        }
+        return stripped
+    }
     if parts.len() < 3 {
         return resolve_reexport_key(ctx, dot_path)
     }
-    let root = parts[0].replace("-", "_")
     if !ctx.dep_crates.contains(root) {
         return dot_path.clone()
     }

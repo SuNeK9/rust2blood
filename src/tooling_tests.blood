@@ -660,3 +660,33 @@ test "e2e wave 33 cross crate supertrait associated type inheritance" {
         assert ws_rep.check_ok
     }
 }
+
+test "e2e wave 34 flat paths root private use and fails qualification" {
+    provide { std.sys.Host } {
+        let base = "/tmp/r2b_wave34_ws_test"
+        let in_dir = "${base}/in"
+        let out_dir = "${base}/out"
+        let a_src = "${in_dir}/crate_a/src"
+        let b_src = "${in_dir}/crate_b/src"
+        std.sys.Fs.make_dir_all(a_src) catch { _ => {} }
+        std.sys.Fs.make_dir_all(b_src) catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[workspace]\nmembers = [\"crate_a\", \"crate_b\"]\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_a/Cargo.toml", "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\n") catch { _ => {} }
+        std.sys.write_text("${a_src}/lib.rs", "pub mod sub;\n") catch { _ => {} }
+        std.sys.write_text("${a_src}/sub.rs", "pub struct Foo { pub v: u32 }\npub enum MyErr { Bad }\npub fn helper() -> u32 { 9 }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_b/Cargo.toml", "[package]\nname = \"crate_b\"\nversion = \"0.1.0\"\n[dependencies]\ncrate_a = { path = \"../crate_a\" }\n") catch { _ => {} }
+        std.sys.write_text("${b_src}/lib.rs", "mod child;\nuse crate_a::sub::{Foo, MyErr, helper};\n") catch { _ => {} }
+        std.sys.write_text("${b_src}/child.rs", "use crate::{Foo, MyErr, helper};\npub fn use_root(x: Foo) -> Result<u32, MyErr> { Ok(x.v + helper()) }\npub fn match_flat(x: crate_a::sub::Foo) -> u32 { match x { crate_a::sub::Foo { v } => v } }\n") catch { _ => {} }
+
+        let ws_rep = run_workspace(in_dir, out_dir, WorkspaceOptions {
+            namespace_name: "ws_root",
+            check: true,
+        }) catch { _ => { assert false; return } }
+        let code_c = std.sys.Fs.read_text("${out_dir}/crate_b/src/child.blood") catch { _ => "" }
+        assert code_c.contains("x: crate_a.Foo")
+        assert code_c.contains("Result<u32, crate_a.MyErr>")
+        assert code_c.contains("crate_a.helper()")
+        assert !code_c.contains("crate_a.sub.Foo")
+        assert ws_rep.check_ok
+    }
+}

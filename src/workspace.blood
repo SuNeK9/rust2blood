@@ -973,7 +973,7 @@ priv fn ws_alias_type_str(
 }
 
 priv fn ws_is_prelude_file(rel: str) -> bool {
-    rel == "lib.rs" || rel == "mod.rs" || rel.ends_with("/mod.rs")
+    rel == "lib.rs" || rel == "main.rs" || rel == "mod.rs" || rel.ends_with("/mod.rs")
         || rel == "prelude.rs" || rel.ends_with("/prelude.rs")
 }
 
@@ -1431,8 +1431,9 @@ pub fn run_workspace(
                                             let dot = rk.find(".") catch { NotFound => rk.len() }
                                             if dot < rk.len() {
                                                 let lv: view str = rk[(dot + 1)..rk.len()]
-                                                if ws_is_upper_ident(lv.to_owned()) {
-                                                    pre_imp_list.push("${lv}=${rv}")
+                                                let lvs = lv.to_owned()
+                                                if !lvs.is_empty() {
+                                                    pre_imp_list.push("${lvs}=${rv}")
                                                 }
                                             }
                                         }

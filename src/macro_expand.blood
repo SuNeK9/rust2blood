@@ -101,6 +101,16 @@ priv fn me_lex_strs(src: str) -> Vec<str> {
         if tk.kind is .Eof {
             break
         }
+        // Desugar Rust `///` / `//!` doc comments into `#[doc = ""]` so `$(#[$attr:meta])*` matches.
+        if tk.kind is .DocComment {
+            out.push("#")
+            out.push("[")
+            out.push("doc")
+            out.push("=")
+            out.push("\"\"")
+            out.push("]")
+            continue
+        }
         let s = span_str(src, tok_span(tk))
         if !s.is_empty() {
             out.push(s)
