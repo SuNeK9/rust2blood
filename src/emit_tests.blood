@@ -2544,3 +2544,15 @@ test "emit and e2e runtime blood test wave 27 destructured params and std fs" {
         assert res.stdout.contains("passed=1")
     }
 }
+
+test "emit wave 28 1-arg writeln and empty let init safety" {
+    let src = """
+    pub fn write_nl(mut s: String) {
+        let _ = writeln!(s);
+    }
+    """
+    let out = transpile_source(src, TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("s.push(\"\\n\")")
+    assert !out.code.contains("let _ = \n")
+}

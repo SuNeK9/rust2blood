@@ -205,14 +205,17 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
                 }
                 let rhs_s = rhs_v.to_owned()
                 let full_nm = name_v.to_owned()
+                let is_same_crate_alias = full_nm.starts_with("${opts.namespace_name}.")
                 if clean_p.is_empty() {
                     ng_aliases.insert(full_nm.clone(), rhs_s.clone())
-                    let dpos = full_nm.find(".") catch { NotFound => full_nm.len() }
-                    if dpos < full_nm.len() {
-                        let short_v: view str = full_nm[(dpos + 1)..full_nm.len()]
-                        let short_nm = short_v.to_owned()
-                        if !ng_aliases.contains_str(short_nm) {
-                            ng_aliases.insert(short_nm, rhs_s)
+                    if is_same_crate_alias {
+                        let dpos = full_nm.find(".") catch { NotFound => full_nm.len() }
+                        if dpos < full_nm.len() {
+                            let short_v: view str = full_nm[(dpos + 1)..full_nm.len()]
+                            let short_nm = short_v.to_owned()
+                            if !ng_aliases.contains_str(short_nm) {
+                                ng_aliases.insert(short_nm, rhs_s)
+                            }
                         }
                     }
                 } else {
@@ -221,16 +224,18 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
                         defaults: clean_d.clone()
                         rhs: rhs_s.clone()
                     })
-                    let dpos = full_nm.find(".") catch { NotFound => full_nm.len() }
-                    if dpos < full_nm.len() {
-                        let short_v: view str = full_nm[(dpos + 1)..full_nm.len()]
-                        let short_nm = short_v.to_owned()
-                        if !g_aliases.contains_str(short_nm) {
-                            g_aliases.insert(short_nm, GenericTypeAlias {
-                                params: move clean_p
-                                defaults: move clean_d
-                                rhs: rhs_s
-                            })
+                    if is_same_crate_alias {
+                        let dpos = full_nm.find(".") catch { NotFound => full_nm.len() }
+                        if dpos < full_nm.len() {
+                            let short_v: view str = full_nm[(dpos + 1)..full_nm.len()]
+                            let short_nm = short_v.to_owned()
+                            if !g_aliases.contains_str(short_nm) {
+                                g_aliases.insert(short_nm, GenericTypeAlias {
+                                    params: move clean_p
+                                    defaults: move clean_d
+                                    rhs: rhs_s
+                                })
+                            }
                         }
                     }
                 }
@@ -420,28 +425,105 @@ pub fn EmitCtx.emit_type(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty_id: u3
         ctx.out.push_str("()")
         return
     }
-    // Preserve crate/submodule alias prefixes (e.g. `b::Stmt`) before `map_rust_type` strips `::`.
-    if ast.tys[ty_id.to_u64()].kind is .Path { path, args } {
-        let raw_path = span_str(ast.src, path)
-        if raw_path.contains("::") {
-            let sep = raw_path.find("::") catch { NotFound => raw_path.len() }
-            if sep < raw_path.len() {
-                let head_v: view str = raw_path[0..sep]
-                let head = head_v.trim().replace("-", "_")
-                let dcrate = if ctx.dep_crates.contains(head) {
-                    head.clone()
-                } else if ctx.dep_mod_aliases.get_view(head) is .Some(mapped_c) {
-                    mapped_c.to_owned()
-                } else {
-                    ""
+    let tk = ast.tys[ty_id.to_u64()].kind
+    // Recurse structurally so `alias::Type` / `dep::submod::Type` are preserved inside refs, slices, tuples, arrays, and generic args.
+    match tk {
+        .Ref { is_mut: _, inner } => {
+            ctx.emit_type(ast, sema, inner)
+            return
+        }
+        .Slice { elem } => {
+            ctx.out.push_byte('[')
+            ctx.emit_type(ast, sema, elem)
+            ctx.out.push_byte(']')
+            return
+        }
+        .Array { elem, len_expr: _ } => {
+            ctx.out.push_str("Vec<")
+            ctx.emit_type(ast, sema, elem)
+            ctx.out.push_byte('>')
+            return
+        }
+        .Tuple { elems } => {
+            if elems.len == 0 {
+                ctx.out.push_str("()")
+                return
+            }
+            ctx.out.push_byte('(')
+            for ei in 0..elems.len {
+                if ei > 0 { ctx.out.push_str(", ") }
+                let eidx = (elems.start + ei).to_u64()
+                if eidx < ast.id_pool.len() {
+                    ctx.emit_type(ast, sema, ast.id_pool[eidx])
                 }
-                if !dcrate.is_empty() {
-                    let leaf = strip_self_prefix(raw_path)
-                    let qkey = "${dcrate}.${escape_blood_ident(leaf)}"
-                    let resolved = resolve_reexport_key(ctx, qkey)
-                    if args.len == 0 {
-                        ctx.out.push_str(resolved)
+            }
+            ctx.out.push_byte(')')
+            return
+        }
+        .Path { path, args } => {
+            let raw_path = span_str(ast.src, path)
+            if raw_path.contains("::") {
+                let sep = raw_path.find("::") catch { NotFound => raw_path.len() }
+                if sep < raw_path.len() {
+                    let head_v: view str = raw_path[0..sep]
+                    let head = head_v.trim().replace("-", "_")
+                    let dcrate = if ctx.dep_crates.contains(head) {
+                        head.clone()
+                    } else if ctx.dep_mod_aliases.get_view(head) is .Some(mapped_c) {
+                        mapped_c.to_owned()
+                    } else {
+                        ""
+                    }
+                    if !dcrate.is_empty() {
+                        let leaf = strip_self_prefix(raw_path)
+                        let qkey = "${dcrate}.${escape_blood_ident(leaf)}"
+                        let resolved = resolve_reexport_key(ctx, qkey)
+                        if args.len == 0 {
+                            if ctx.non_generic_aliases.get_view(resolved) is .Some(ng_rhs) {
+                                ctx.out.push_str(ng_rhs)
+                            } else {
+                                ctx.out.push_str(resolved)
+                            }
+                            return
+                        }
+                        let abuf = std.bytes.Bytes.with_capacity(64)
+                        let saved = std.mem.replace(mut ctx.out, abuf)
+                        let emitted_a: u64 = 0
+                        for ai in 0..args.len {
+                            let aidx = (args.start + ai).to_u64()
+                            if aidx < ast.id_pool.len() {
+                                let aid = ast.id_pool[aidx]
+                                if aid != NO_ID && aid.to_u64() < ast.tys.len() {
+                                    if emitted_a > 0 { ctx.out.push_str(", ") }
+                                    ctx.emit_type(ast, sema, aid)
+                                    emitted_a += 1
+                                }
+                            }
+                        }
+                        let astr = ctx.out.to_str() catch { std.Malformed => "" }
+                        ctx.out = saved
+                        let combined = if astr.is_empty() { resolved } else { "${resolved}<${astr}>" }
+                        let cleaned_c = strip_lifetimes_in_bound(combined)
+                        ctx.out.push_str(expand_generic_type_aliases(ctx, cleaned_c))
                         return
+                    }
+                }
+            } else if args.len > 0 {
+                // Recurse through generic arguments for `Option<b::Expr>`, `Vec<b::Stmt>`, etc.
+                let base_name = escape_blood_ident(raw_path)
+                let is_known_generic = base_name == "Option" || base_name == "Result" || base_name == "Vec"
+                    || base_name == "ThinVec" || base_name == "Map" || base_name == "HashMap"
+                    || base_name == "FxHashMap" || base_name == "FxIndexMap" || base_name == "IndexMap"
+                    || base_name == "Set" || base_name == "HashSet" || base_name == "FxHashSet"
+                    || base_name == "FxIndexSet" || base_name == "IndexSet" || base_name == "BTreeMap"
+                    || base_name == "BTreeSet" || base_name == "VecDeque"
+                if is_known_generic {
+                    let mapped_base = match base_name {
+                        "ThinVec" | "VecDeque" => "Vec"
+                        "HashMap" | "FxHashMap" | "FxIndexMap" | "IndexMap" => "Map"
+                        "BTreeMap" => "std.OrderedMap"
+                        "HashSet" | "FxHashSet" | "FxIndexSet" | "IndexSet" | "BTreeSet" => "Set"
+                        _ => base_name
                     }
                     let abuf = std.bytes.Bytes.with_capacity(64)
                     let saved = std.mem.replace(mut ctx.out, abuf)
@@ -459,13 +541,17 @@ pub fn EmitCtx.emit_type(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty_id: u3
                     }
                     let astr = ctx.out.to_str() catch { std.Malformed => "" }
                     ctx.out = saved
-                    let combined = if astr.is_empty() { resolved } else { "${resolved}<${astr}>" }
-                    let cleaned_c = strip_lifetimes_in_bound(combined)
-                    ctx.out.push_str(expand_generic_type_aliases(ctx, cleaned_c))
+                    ctx.out.push_str(mapped_base)
+                    if !astr.is_empty() {
+                        ctx.out.push_byte('<')
+                        ctx.out.push_str(astr)
+                        ctx.out.push_byte('>')
+                    }
                     return
                 }
             }
         }
+        _ => {}
     }
     let raw_mapped = map_rust_type(ast, sema, ty_id)
     let no_lt = strip_lifetimes_in_bound(raw_mapped)
@@ -480,9 +566,9 @@ pub fn EmitCtx.emit_type(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty_id: u3
     if expanded == "Self" && !ctx.current_self_ty.is_empty() {
         ctx.out.push_str(ctx.current_self_ty)
     } else if !ctx.current_self_ty.is_empty() && expanded.contains("Self") {
-        ctx.out.push_str(qualify_dep_ident(ctx, replace_self_ty(expanded, ctx.current_self_ty)))
+        ctx.out.push_str(expand_generic_type_aliases(ctx, qualify_dep_ident(ctx, replace_self_ty(expanded, ctx.current_self_ty))))
     } else {
-        ctx.out.push_str(qualify_dep_ident(ctx, expanded))
+        ctx.out.push_str(expand_generic_type_aliases(ctx, qualify_dep_ident(ctx, expanded)))
     }
 }
 
@@ -2819,6 +2905,31 @@ pub fn qualify_dep_ident(ctx: EmitCtx, raw: str) -> str {
                     }
                 }
                 if ctx.dep_imports.get_view(tok) is .Some(qname) {
+                    if !next_lt {
+                        if ctx.non_generic_aliases.get_view(qname) is .Some(ng_rhs) {
+                            out.push_str(ng_rhs)
+                            i = j
+                            continue
+                        }
+                        if ctx.generic_aliases.get_view(qname) is .Some(ga) {
+                            let all_default = !ga.params.is_empty() && ga.defaults.len() == ga.params.len()
+                            for di in 0..ga.defaults.len() {
+                                if ga.defaults[di].is_empty() {
+                                    all_default = false
+                                    break
+                                }
+                            }
+                            if all_default {
+                                let exp = ga.rhs.clone()
+                                for di in 0..ga.params.len() {
+                                    exp = subst_ident_word(exp, ga.params[di], ga.defaults[di])
+                                }
+                                out.push_str(exp)
+                                i = j
+                                continue
+                            }
+                        }
+                    }
                     out.push_str(qname)
                     i = j
                     continue
@@ -3039,7 +3150,23 @@ priv fn expand_generic_type_aliases(ctx: EmitCtx, raw: str) -> str {
                 let tok_v: view str = cur[i..j]
                 let tok = tok_v.to_owned()
                 if j < n && cur.byte(j) == '<' {
-                    if ctx.generic_aliases.get_view(tok) is .Some(alias) {
+                    let alias_lookup_key = tok.clone()
+                    let had_pkg_prefix = false
+                    if i > 0 && cur.byte(i - 1) == '.' {
+                        let pstart = i - 1
+                        while pstart > 0 && is_ident_byte(cur.byte(pstart - 1)) {
+                            pstart -= 1
+                        }
+                        if pstart < i - 1 {
+                            let pkg_v: view str = cur[pstart..(i - 1)]
+                            let full_k = "${pkg_v}.${tok}"
+                            if ctx.generic_aliases.contains_str(full_k) {
+                                alias_lookup_key = full_k
+                                had_pkg_prefix = true
+                            }
+                        }
+                    }
+                    if ctx.generic_aliases.get_view(alias_lookup_key) is .Some(alias) {
                         let depth: u64 = 0
                         let gt = n
                         for k in j..n {
@@ -3070,7 +3197,7 @@ priv fn expand_generic_type_aliases(ctx: EmitCtx, raw: str) -> str {
                                 }
                             }
                             // Drop orphaned `<pkg>.` qualifier immediately before an expanded alias.
-                            if i > 0 && cur.byte(i - 1) == '.' && (expanded.starts_with("fn(") || expanded.starts_with("(") || expanded.starts_with("[") || expanded.starts_with("Result<") || expanded.starts_with("Option<") || expanded.starts_with("Vec<") || expanded.starts_with("Map<") || expanded.starts_with("Set<") || expanded.contains(".")) {
+                            if had_pkg_prefix || (i > 0 && cur.byte(i - 1) == '.' && (expanded.starts_with("fn(") || expanded.starts_with("(") || expanded.starts_with("[") || expanded.starts_with("Result<") || expanded.starts_with("Option<") || expanded.starts_with("Vec<") || expanded.starts_with("Map<") || expanded.starts_with("Set<") || expanded.contains("."))) {
                                 let cur_out = out.to_str() catch { std.Malformed => "" }
                                 let trim_end = cur_out.len()
                                 if trim_end > 0 && cur_out.byte(trim_end - 1) == '.' {

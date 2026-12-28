@@ -870,6 +870,83 @@ priv fn ws_resolve_reexport(
     .None
 }
 
+priv fn ws_alias_type_str(
+    ast: Ast,
+    sema: SemaResult,
+    ty_id: u32,
+    file_mod_aliases: Map<str, str>,
+    file_sym_imports: Map<str, str>,
+    member_set: Set<str>,
+) -> str {
+    if ty_id == NO_ID || ty_id.to_u64() >= ast.tys.len() {
+        return "()"
+    }
+    let tk = ast.tys[ty_id.to_u64()].kind
+    match tk {
+        .Ref { is_mut: _, inner } => ws_alias_type_str(ast, sema, inner, file_mod_aliases, file_sym_imports, member_set)
+        .Slice { elem } => "[${ws_alias_type_str(ast, sema, elem, file_mod_aliases, file_sym_imports, member_set)}]"
+        .Array { elem, len_expr: _ } => "Vec<${ws_alias_type_str(ast, sema, elem, file_mod_aliases, file_sym_imports, member_set)}>"
+        .Tuple { elems } => {
+            if elems.len == 0 {
+                return "()"
+            }
+            let buf = std.bytes.Bytes.with_capacity(32)
+            buf.push_byte('(')
+            for ei in 0..elems.len {
+                if ei > 0 { buf.push_str(", ") }
+                let eidx = (elems.start + ei).to_u64()
+                if eidx < ast.id_pool.len() {
+                    buf.push_str(ws_alias_type_str(ast, sema, ast.id_pool[eidx], file_mod_aliases, file_sym_imports, member_set))
+                }
+            }
+            buf.push_byte(')')
+            ws_bytes_str(move buf)
+        }
+        .Path { path, args } => {
+            let raw_path = span_str(ast.src, path)
+            let resolved_head = ""
+            if raw_path.contains("::") {
+                let sep = raw_path.find("::") catch { NotFound => raw_path.len() }
+                if sep < raw_path.len() {
+                    let head_v: view str = raw_path[0..sep]
+                    let head = head_v.trim().replace("-", "_")
+                    let dcrate = if member_set.contains(head) {
+                        head
+                    } else if file_mod_aliases.get_view(head) is .Some(mc) {
+                        mc.to_owned()
+                    } else {
+                        ""
+                    }
+                    if !dcrate.is_empty() {
+                        resolved_head = "${dcrate}.${escape_blood_ident(strip_self_prefix(raw_path))}"
+                    }
+                }
+            } else if file_sym_imports.get_view(raw_path) is .Some(qsym) {
+                resolved_head = qsym.to_owned()
+            }
+            if !resolved_head.is_empty() {
+                if args.len == 0 {
+                    return resolved_head
+                }
+                let abuf = std.bytes.Bytes.with_capacity(32)
+                abuf.push_str(resolved_head)
+                abuf.push_byte('<')
+                for ai in 0..args.len {
+                    if ai > 0 { abuf.push_str(", ") }
+                    let aidx = (args.start + ai).to_u64()
+                    if aidx < ast.id_pool.len() {
+                        abuf.push_str(ws_alias_type_str(ast, sema, ast.id_pool[aidx], file_mod_aliases, file_sym_imports, member_set))
+                    }
+                }
+                abuf.push_byte('>')
+                return ws_bytes_str(move abuf)
+            }
+            strip_lifetimes_in_bound(map_rust_type(ast, sema, ty_id))
+        }
+        _ => strip_lifetimes_in_bound(map_rust_type(ast, sema, ty_id))
+    }
+}
+
 priv fn ws_is_prelude_file(rel: str) -> bool {
     rel == "lib.rs" || rel == "mod.rs" || rel.ends_with("/mod.rs")
         || rel == "prelude.rs" || rel.ends_with("/prelude.rs")
@@ -1100,6 +1177,50 @@ pub fn run_workspace(
                 let sema = analyze_ast(ast)
                 let file_rx = Map.new<str, str>()
                 let file_ev = Map.new<str, Vec<str>>()
+                let file_mod_aliases = Map.new<str, str>()
+                let file_sym_imports = Map.new<str, str>()
+                // Pre-scan file `use` items for mod aliases (`use dep as alias;`) and symbol imports.
+                for ui in 0..ast.uses.len() {
+                    let up = span_str(ast.src, ast.uses[ui].path).trim()
+                    if up.starts_with("::") {
+                        let v: view str = up[2..up.len()]
+                        up = v.trim()
+                    }
+                    let sep = up.find("::") catch { NotFound => up.len() }
+                    if sep >= up.len() {
+                        let as_pos = up.find(" as ") catch { NotFound => up.len() }
+                        if as_pos < up.len() {
+                            let lv: view str = up[0..as_pos]
+                            let rv: view str = up[(as_pos + 4)..up.len()]
+                            let root = lv.trim().replace("-", "_")
+                            let alias = rv.trim()
+                            if root != mpkg && member_set.contains(root) && !alias.is_empty() && alias != "_" {
+                                file_mod_aliases.insert(alias, root)
+                            }
+                        }
+                    } else {
+                        let root_v: view str = up[0..sep]
+                        let root = root_v.trim().replace("-", "_")
+                        if root != mpkg && member_set.contains(root) {
+                            let rest_v: view str = up[(sep + 2)..up.len()]
+                            let tmp_rx = Map.new<str, str>()
+                            let tmp_gl: Vec<str> = []
+                            ws_collect_pub_use_syms(rest_v.trim(), mpkg, root, mut tmp_rx, mut tmp_gl)
+                            for (rk, rv) in tmp_rx.entries() {
+                                let dot = rk.find(".") catch { NotFound => rk.len() }
+                                if dot < rk.len() {
+                                    let lv: view str = rk[(dot + 1)..rk.len()]
+                                    let lnm = lv.to_owned()
+                                    if ws_is_upper_ident(lnm) {
+                                        file_sym_imports.insert(lnm, rv.clone())
+                                    } else {
+                                        file_mod_aliases.insert(lnm, root.clone())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 for ii in 0..ast.root_items.len() {
                     let iid = ast.root_items[ii]
                     ws_collect_index_item(ast, iid, member_set, mpkg, mut defs, mut def_list, mut file_ev, mut file_rx, mut globs)
@@ -1139,7 +1260,7 @@ pub fn run_workspace(
                                 if ta.ty != NO_ID {
                                     let (tparams, tnames) = ws_extract_type_alias_params(ast, sema, ta)
                                     let anm = escape_blood_ident(span_str(ast.src, ta.name))
-                                    let rhs = strip_lifetimes_in_bound(map_rust_type(ast, sema, ta.ty))
+                                    let rhs = strip_lifetimes_in_bound(ws_alias_type_str(ast, sema, ta.ty, file_mod_aliases, file_sym_imports, member_set))
                                     if !rhs.is_empty() && !rhs.contains("Self") && rhs != anm && rhs != "_" {
                                         raw_aliases.push((anm, tparams, tnames, rhs))
                                     }
@@ -1277,7 +1398,23 @@ pub fn run_workspace(
                 }
                 if crate_aliases.get_view(d) is .Some(alist) {
                     for ai in 0..alist.len() {
-                        ta_list.push(alist[ai].clone())
+                        let aentry = alist[ai].clone()
+                        ta_list.push(aentry.clone())
+                        // Ensure any transitive crate referenced in the alias RHS is added as a dep (cycle-safe).
+                        let p1 = aentry.find("|") catch { NotFound => aentry.len() }
+                        if p1 < aentry.len() {
+                            let rest_v: view str = aentry[(p1 + 1)..aentry.len()]
+                            let p2 = rest_v.find("|") catch { NotFound => rest_v.len() }
+                            if p2 < rest_v.len() {
+                                let rhs_v: view str = rest_v[(p2 + 1)..rest_v.len()]
+                                for mi in 0..member_pkgs.len() {
+                                    let mp = member_pkgs[mi]
+                                    if mp != mpkg && rhs_v.contains("${mp}.") && !ws_contains(sibling_deps, mp) && !ws_can_reach(dep_graph, mp, mpkg) {
+                                        sibling_deps.push(mp.clone())
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 if reexport_keys_by_crate.get_view(d) is .Some(keys) {

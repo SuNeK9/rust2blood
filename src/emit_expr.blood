@@ -113,8 +113,17 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
                 ctx.emit_type(ast, sema, ty)
             }
             if init != NO_ID {
-                ctx.out.push_str(" = ")
+                let ibuf = std.bytes.Bytes.with_capacity(64)
+                let saved_i = std.mem.replace(mut ctx.out, ibuf)
                 emit_expr(mut ctx, ast, sema, init)
+                let rendered_init = ctx.out.to_str() catch { std.Malformed => "" }
+                ctx.out = saved_i
+                ctx.out.push_str(" = ")
+                if rendered_init.trim().is_empty() {
+                    ctx.out.push_str("()")
+                } else {
+                    ctx.out.push_str(rendered_init)
+                }
                 record_pat_local(mut ctx, ast, sema, pat, ty, init)
             } else {
                 let dty = if ty != NO_ID { map_rust_type(ast, sema, ty) } else { "" }
@@ -1180,7 +1189,7 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
     }
     if raw.contains("::") {
         let no_lt = strip_lifetimes_in_bound(raw)
-        let converted = replace_self_ty(clean_turbofish_str(no_lt.replace("::<", "<").replace("::", ".")), ctx.current_self_ty)
+        let converted = qualify_dep_ident(ctx, replace_self_ty(clean_turbofish_str(no_lt.replace("::<", "<").replace("::", ".")), ctx.current_self_ty))
         let parts = converted.split(".")
         if parts.len() == 2 && parts[0] == "_" {
             ctx.out.push_str("Default.")
