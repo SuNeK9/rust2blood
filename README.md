@@ -54,7 +54,7 @@ Measured results (host `Linux 7.4.0`, `AMD Ryzen 5 7600 6-Core Processor`, `runs
 | `medium_module` | 139 | 2,685 | **4.461 ms** (31,159 LOC/s) | FAIL (unsupported syntax) | FAIL (no Tree-sitter) |
 | `large_numeric_2201loc` | 2,201 | 34,895 | **6.328 ms** (347,819 LOC/s) | FAIL | FAIL (no Tree-sitter) |
 
-In-process throughput (`rust2blood bench /tmp/large_numeric.rs --iters 100`): **142.68 ms** for 100 iterations of 2,199 lines (**1,541,947 LOC/s**, 200 functions translated per iteration).
+In-process throughput (`rust2blood bench /tmp/large_numeric.rs --iters 100`, externally timed with Python `time.perf_counter`): **142.68 ms** for 100 iterations of 2,199 lines (**1,541,947 LOC/s**, 200 functions translated per iteration).
 
 ### Live Verification Summary
 

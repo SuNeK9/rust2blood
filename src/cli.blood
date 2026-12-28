@@ -193,9 +193,8 @@ priv fn cli_write_out(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } 
 priv fn format_translate_json(res: TranspileOutput, ns: str) -> str {
     let out = std.bytes.Bytes.with_capacity(512)
     out.push_str("{\"namespace\": ")
-    out.push_byte('"')
-    out.push_str(ns)
-    out.push_str("\", \"translated\": ")
+    ws_escape_json_into(mut out, ns)
+    out.push_str(", \"translated\": ")
     out.push_u64(res.translated_count)
     out.push_str(", \"blocked\": ")
     out.push_u64(res.blocked_count)

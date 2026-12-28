@@ -43,7 +43,7 @@ priv fn ws_bytes_str(move b: std.bytes.Bytes) -> str {
     b.to_str() catch { std.Malformed { .. } => "" }
 }
 
-priv fn ws_escape_json_into(mut out: std.bytes.Bytes, s: str) {
+pub fn ws_escape_json_into(mut out: std.bytes.Bytes, s: str) {
     out.push_byte('"')
     for i in 0..s.len() {
         let ch = s.byte(i)
