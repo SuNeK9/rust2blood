@@ -3043,3 +3043,19 @@ test "emit and e2e blood check wave 39 extern blocks c ffi nonzero prim from and
         check_emitted_pkg("wave39_extern_ffi_nonzero_cow", src)?
     }
 }
+
+test "emit and e2e blood check wave 39b extern fn with attr parens" {
+    let src = """
+    extern "C" {
+        #[cfg(unix)]
+        #[allow(clashing_extern_declarations)]
+        pub fn c_unix_fn(x: c_int) -> c_int;
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("pub fn c_unix_fn(x: i32) -> i32")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave39b_extern_attr_parens", src)?
+    }
+}

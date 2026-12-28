@@ -4034,25 +4034,32 @@ pub fn emit_extern_block_stubs(mut ctx: EmitCtx, raw: str) {
             let fname = escape_blood_ident(span_str(d, tok_span(toks[ti + 1])))
             if !fname.is_empty() && !ctx.emitted_fns.contains(fname) {
                 let _ = ctx.emitted_fns.insert(fname.clone())
-                // Parse signature cleanly by replacing C variadic `...` and wrapping with `{ loop {} }`.
-                let lp = d.find("(") catch { NotFound => d.len() }
+                // Use the token stream to find the parameter list `(...)` strictly after `fn <name>`.
+                let fn_start = toks[ti].start.to_u64()
+                let lp = d.len()
                 let rp = d.len()
-                if lp < d.len() {
-                    let pd: u64 = 0
-                    for k in lp..d.len() {
-                        let ch = d.byte(k)
-                        if ch == '(' { pd += 1 }
-                        else if ch == ')' {
-                            if pd > 0 { pd -= 1 }
-                            if pd == 0 { rp = k; break }
+                let pd: u64 = 0
+                for ki in (ti + 2)..n {
+                    let kk = toks[ki].kind
+                    if kk is .Eof { break }
+                    if kk is .LParen {
+                        if pd == 0 {
+                            lp = toks[ki].start.to_u64()
+                        }
+                        pd += 1
+                    } else if kk is .RParen && pd > 0 {
+                        pd -= 1
+                        if pd == 0 {
+                            rp = toks[ki].start.to_u64()
+                            break
                         }
                     }
                 }
-                if lp < rp && rp < d.len() {
+                if fn_start < lp && lp < rp && rp < d.len() {
                     let params_v: view str = d[(lp + 1)..rp]
                     let clean_params = ext_strip_variadic(params_v.to_owned())
                     let after_v: view str = d[(rp + 1)..d.len()]
-                    let head_v: view str = d[toks[ti].start.to_u64()..lp]
+                    let head_v: view str = d[fn_start..lp]
                     let stub_src = "${head_v}(${clean_params})${after_v} { loop {} }"
                     let sub_ast = parse_rust(move stub_src)
                     if sub_ast.parse_errors.is_empty() && sub_ast.fns.len() == 1 {
