@@ -16,6 +16,7 @@ pub struct WorkspaceOptions {
     pub emit_tests: bool = true
     pub emit_docs: bool = true
     pub strict: bool = false
+    pub jobs: u64 = 0
 }
 
 pub struct WorkspaceFileReport {
@@ -1268,6 +1269,163 @@ priv fn ws_clone_macro_defs(src: Vec<MacroRuleDef>) -> Vec<MacroRuleDef> {
     out
 }
 
+priv struct ParsedFileData {
+    rel: str
+    unit: str
+    pub_mods: Vec<str>
+    ast: Ast
+    sema: SemaResult
+}
+
+priv struct RawFileInput {
+    rel: str
+    unit: str
+    src: str
+}
+
+priv struct MemberParseJob {
+    member_idx: u64
+    mdir: str
+    mpkg: str
+    mabs: str
+    raw_deps: Vec<str>
+    raw_files: Vec<RawFileInput>
+}
+
+priv struct ParsedMemberData {
+    member_idx: u64
+    mdir: str
+    mpkg: str
+    mabs: str
+    raw_deps: Vec<str>
+    files: Vec<ParsedFileData>
+}
+
+priv struct EmittedFileData {
+    blood_abs: str
+    code: str
+}
+
+priv struct MemberEmitJob {
+    member_idx: u64
+    mpkg: str
+    mout: str
+    emit_tests: bool
+    emit_docs: bool
+    strict: bool
+    files: Vec<ParsedFileData>
+    t_opts: TranspileOptions
+}
+
+priv struct MemberEmitResult {
+    member_idx: u64
+    file_count: u64
+    translated: u64
+    blocked: u64
+    emitted_files: Vec<EmittedFileData>
+    reports: Vec<WorkspaceFileReport>
+}
+
+priv fn ws_effective_jobs(jobs: u64, member_count: u64) -> u64 {
+    if member_count <= 1 || jobs == 1 {
+        return 1
+    }
+    let want = if jobs == 0 { 8 } else { jobs }
+    if want > member_count { member_count } else { want }
+}
+
+priv fn ws_parse_member_bucket(move jobs: Vec<MemberParseJob>) -> Vec<ParsedMemberData> {
+    let out: Vec<ParsedMemberData> = []
+    for ji in 0..jobs.len() {
+        let job = jobs[ji]
+        let pfiles: Vec<ParsedFileData> = []
+        for fi in 0..job.raw_files.len() {
+            let rf = job.raw_files[fi]
+            let pmods = ws_extract_pub_mod_decls(rf.src)
+            let ast = parse_rust(rf.src.clone())
+            let sema = analyze_ast(ast)
+            pfiles.push(ParsedFileData {
+                rel: rf.rel.clone(),
+                unit: rf.unit.clone(),
+                pub_mods: pmods,
+                ast,
+                sema,
+            })
+        }
+        out.push(ParsedMemberData {
+            member_idx: job.member_idx,
+            mdir: job.mdir.clone(),
+            mpkg: job.mpkg.clone(),
+            mabs: job.mabs.clone(),
+            raw_deps: job.raw_deps.clone(),
+            files: pfiles,
+        })
+    }
+    out
+}
+
+priv fn ws_emit_member_bucket(move jobs: Vec<MemberEmitJob>) -> Vec<MemberEmitResult> {
+    let out: Vec<MemberEmitResult> = []
+    for ji in 0..jobs.len() {
+        let job = jobs[ji]
+        let out_src = std.path.join(job.mout, "src")
+        let ctx = EmitCtx.new(job.t_opts.clone())
+        let total_translated: u64 = 0
+        let total_blocked: u64 = 0
+        let seen_fns = Set.new<str>()
+        let seen_types = Set.new<str>()
+        let seen_consts = Set.new<str>()
+        let efiles: Vec<EmittedFileData> = []
+        let reports: Vec<WorkspaceFileReport> = []
+        for fi in 0..job.files.len() {
+            let pf = job.files[fi]
+            let blood_rel = "${job.mpkg}/src/${pf.unit}.blood"
+            let blood_abs = std.path.join(out_src, "${pf.unit}.blood")
+            let result = transpile_parsed_with_ctx(mut ctx, pf.ast, pf.sema)
+            ctx.reset_for_file()
+            let deduped = dedup_workspace_code(result.code, pf.unit, mut seen_fns, mut seen_types, mut seen_consts)
+            efiles.push(EmittedFileData {
+                blood_abs,
+                code: deduped,
+            })
+            total_translated += result.translated_count
+            total_blocked += result.blocked_count
+            let status = if result.blocked_count == 0 && result.parse_errors.len() == 0 {
+                "translated"
+            } else {
+                "partial"
+            }
+            let first_err = if result.parse_errors.len() > 0 {
+                result.parse_errors[0].clone()
+            } else if result.diagnostics.len() > 0 {
+                result.diagnostics[0].clone()
+            } else {
+                ""
+            }
+            reports.push(WorkspaceFileReport {
+                unit: pf.unit.clone(),
+                rel_path: pf.rel.clone(),
+                blood_file: blood_rel,
+                blood_namespace: job.mpkg.clone(),
+                translated_count: result.translated_count,
+                blocked_count: result.blocked_count,
+                parse_error_count: result.parse_errors.len(),
+                status,
+                error: first_err,
+            })
+        }
+        out.push(MemberEmitResult {
+            member_idx: job.member_idx,
+            file_count: job.files.len(),
+            translated: total_translated,
+            blocked: total_blocked,
+            emitted_files: efiles,
+            reports,
+        })
+    }
+    out
+}
+
 priv fn run_single_crate_into(
     input_path: str,
     out_dir: str,
@@ -1300,6 +1458,25 @@ priv fn run_single_crate_into(
     let seen_fns = Set.new<str>()
     let seen_types = Set.new<str>()
     let seen_consts = Set.new<str>()
+    let crate_t_opts = TranspileOptions {
+        namespace_name: pkg_name.clone(),
+        emit_tests: opts.emit_tests,
+        emit_docs: opts.emit_docs,
+        strict: opts.strict,
+        dep_crates: dep_crates.clone(),
+        reexports: reexports.clone(),
+        dep_exports: dep_exports.clone(),
+        dep_type_aliases: dep_type_aliases.clone(),
+        known_enum_variants: known_enum_variants.clone(),
+        prelude_imports: prelude_imports.clone(),
+        prelude_variants: prelude_variants.clone(),
+        dep_pub_mods: dep_pub_mods.clone(),
+        macro_defs: ws_clone_macro_defs(macro_defs),
+        known_trait_assocs: known_trait_assocs.clone(),
+        mod_reexports: mod_reexports.clone(),
+        local_defs: local_defs.clone(),
+    }
+    let ctx = EmitCtx.new(crate_t_opts)
 
     for i in 0..rel_files.len() {
         let rel = rel_files[i]
@@ -1316,25 +1493,10 @@ priv fn run_single_crate_into(
         }
         let blood_abs = std.path.join(out_src, "${unit}.blood")
         let src = std.sys.Fs.read_text(abs)?
-        let t_opts = TranspileOptions {
-            namespace_name: pkg_name.clone(),
-            emit_tests: opts.emit_tests,
-            emit_docs: opts.emit_docs,
-            strict: opts.strict,
-            dep_crates: dep_crates.clone(),
-            reexports: reexports.clone(),
-            dep_exports: dep_exports.clone(),
-            dep_type_aliases: dep_type_aliases.clone(),
-            known_enum_variants: known_enum_variants.clone(),
-            prelude_imports: prelude_imports.clone(),
-            prelude_variants: prelude_variants.clone(),
-            dep_pub_mods: dep_pub_mods.clone(),
-            macro_defs: ws_clone_macro_defs(macro_defs),
-            known_trait_assocs: known_trait_assocs.clone(),
-            mod_reexports: mod_reexports.clone(),
-            local_defs: local_defs.clone(),
-        }
-        let result = transpile_source(move src, t_opts)
+        let ast = parse_rust(move src)
+        let sema = analyze_ast(ast)
+        let result = transpile_parsed_with_ctx(mut ctx, ast, sema)
+        ctx.reset_for_file()
         let deduped = dedup_workspace_code(result.code, unit, mut seen_fns, mut seen_types, mut seen_consts)
         std.sys.write_text(blood_abs, deduped)?
         total_translated += result.translated_count
@@ -1370,7 +1532,7 @@ pub fn run_workspace(
     input_path: str,
     out_dir: str,
     opts: WorkspaceOptions,
-) -> WorkspaceReport needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+) -> WorkspaceReport needs { std.sys.Fs, std.sys.Process, std.sys.Threads } fails { std.sys.IoError, std.Malformed } {
     let ws_root = input_path.clone()
     if input_path.ends_with("Cargo.toml") {
         let content = std.sys.Fs.read_text(input_path)?
@@ -1405,20 +1567,126 @@ pub fn run_workspace(
         let mod_reexports_list: Vec<str> = []
         let dep_graph = Map.new<str, Vec<str>>()
         let reexport_keys_by_crate = Map.new<str, Vec<str>>()
-        // Pass 0.5: pre-scan `pub use dep::submod;` across all crates so Pass 1 bakes canonical crate prefixes.
-        let pre_mod_reexports = Map.new<str, str>()
+        // Stage 1: read sources on main thread, then parse + sema in RAM in parallel via pure std.sys.Threads workers.
+        let num_workers = ws_effective_jobs(opts.jobs, members.len())
+        let parse_jobs: Vec<MemberParseJob> = []
         for i in 0..members.len() {
             let mdir = members[i]
             let mpkg = member_pkgs[i].clone()
             let mabs = std.path.join(ws_root, mdir)
-            let (_, mrels) = ws_discover_rs_files(mabs)?
+            let cargo_txt = std.sys.Fs.read_text(std.path.join(mabs, "Cargo.toml"))?
+            let raw_deps = ws_parse_cargo_deps(cargo_txt)
+            let (msrc_root, mrels) = ws_discover_rs_files(mabs)?
+            let rfiles: Vec<RawFileInput> = []
             for fi in 0..mrels.len() {
                 let rel = mrels[fi]
                 if !opts.emit_tests && is_test_rs_file(rel) {
                     continue
                 }
-                let fsrc = std.sys.Fs.read_text(std.path.join(std.path.join(mabs, "src"), rel))?
-                let ast = parse_rust(move fsrc)
+                let fsrc = std.sys.Fs.read_text(std.path.join(msrc_root, rel))?
+                let raw_unit = ws_strip_rs_ext(rel.replace("/", "_"))
+                let unit = ws_sanitize_unit_name(raw_unit)
+                rfiles.push(RawFileInput {
+                    rel: rel.clone(),
+                    unit,
+                    src: move fsrc,
+                })
+            }
+            parse_jobs.push(MemberParseJob {
+                member_idx: i,
+                mdir: mdir.clone(),
+                mpkg,
+                mabs,
+                raw_deps,
+                raw_files: rfiles,
+            })
+        }
+        // Sort indices descending by file count (LPT scheduling) and bin-pack across workers.
+        let p_order: Vec<u64> = []
+        for i in 0..parse_jobs.len() { p_order.push(i) }
+        for i in 0..p_order.len() {
+            let best = i
+            for j in (i + 1)..p_order.len() {
+                if parse_jobs[p_order[j]].raw_files.len() > parse_jobs[p_order[best]].raw_files.len() {
+                    best = j
+                }
+            }
+            if best != i {
+                let tmp = p_order[i]
+                p_order[i] = p_order[best]
+                p_order[best] = tmp
+            }
+        }
+        let p_buckets: Vec<Vec<MemberParseJob>> = []
+        let p_loads: Vec<u64> = []
+        for _ in 0..num_workers {
+            p_buckets.push([])
+            p_loads.push(0)
+        }
+        let p_assign: Vec<u64> = []
+        for _ in 0..parse_jobs.len() { p_assign.push(0) }
+        for oi in 0..p_order.len() {
+            let jidx = p_order[oi]
+            let min_w: u64 = 0
+            for w in 1..num_workers {
+                if p_loads[w] < p_loads[min_w] {
+                    min_w = w
+                }
+            }
+            p_loads[min_w] += parse_jobs[jidx].raw_files.len() + 1
+            p_assign[jidx] = min_w
+        }
+        let pj_cursor: u64 = 0
+        Vec.drain_with(move parse_jobs, { move pj =>
+            let bw = p_assign[pj_cursor]
+            pj_cursor += 1
+            p_buckets[bw].push(move pj)
+        })
+        let parsed_unordered: Vec<ParsedMemberData> = []
+        if num_workers <= 1 {
+            Vec.drain_with(move p_buckets, { move b =>
+                if !b.is_empty() {
+                    let res = ws_parse_member_bucket(move b)
+                    Vec.drain_with(move res, { move r => parsed_unordered.push(move r) })
+                }
+            })
+        } else {
+            let handles: Vec<std.sys.Thread<Vec<ParsedMemberData>>> = Vec.new_linear<std.sys.Thread<Vec<ParsedMemberData>>>()
+            Vec.drain_with(move p_buckets, { move b =>
+                if !b.is_empty() {
+                    match std.sys.Thread.spawn(move b, std.sys.Thread.Options {}, { move bucket => ws_parse_member_bucket(move bucket) }) {
+                        .Ok(th) => handles.push(move th)
+                        .Err(spawn_err) => {
+                            let res = ws_parse_member_bucket(move spawn_err.arg)
+                            Vec.drain_with(move res, { move r => parsed_unordered.push(move r) })
+                        }
+                    }
+                }
+            })
+            Vec.drain_with(move handles, { move th =>
+                let res = std.sys.Thread.join(move th)
+                Vec.drain_with(move res, { move r => parsed_unordered.push(move r) })
+            })
+        }
+        // Reassemble parsed members in exact deterministic `0..members.len()` order (zero-clone).
+        let parsed_by_idx: Vec<ParsedMemberData> = []
+        let pu_slots: Vec<Option<ParsedMemberData>> = []
+        for _ in 0..members.len() { pu_slots.push(.None) }
+        Vec.drain_with(move parsed_unordered, { move pm =>
+            let idx = pm.member_idx
+            pu_slots[idx] = .Some(move pm)
+        })
+        Vec.drain_with(move pu_slots, { move opt =>
+            if opt is .Some(pm) {
+                parsed_by_idx.push(move pm)
+            }
+        })
+        // Stage 2: Pass 0.5 + Pass 1 + Pass 1b purely in RAM over `parsed_by_idx`.
+        let pre_mod_reexports = Map.new<str, str>()
+        for i in 0..parsed_by_idx.len() {
+            let mpkg = parsed_by_idx[i].mpkg.clone()
+            for fi in 0..parsed_by_idx[i].files.len() {
+                let ast = parsed_by_idx[i].files[fi].ast
                 for ii in 0..ast.root_items.len() {
                     let iid = ast.root_items[ii]
                     if iid.to_u64() < ast.items.len() {
@@ -1455,12 +1723,9 @@ pub fn run_workspace(
                 }
             }
         }
-        for i in 0..members.len() {
-            let mdir = members[i]
-            let mpkg = member_pkgs[i].clone()
-            let mabs = std.path.join(ws_root, mdir)
-            let cargo_txt = std.sys.Fs.read_text(std.path.join(mabs, "Cargo.toml"))?
-            let raw_deps = ws_parse_cargo_deps(cargo_txt)
+        for i in 0..parsed_by_idx.len() {
+            let mpkg = parsed_by_idx[i].mpkg.clone()
+            let raw_deps = parsed_by_idx[i].raw_deps
             let sdeps: Vec<str> = []
             for j in 0..raw_deps.len() {
                 let d = raw_deps[j]
@@ -1475,27 +1740,24 @@ pub fn run_workspace(
             let pre_imp_list: Vec<str> = []
             let pre_var_list: Vec<str> = []
             let pub_mod_list: Vec<str> = []
+            let pub_mod_seen = Set.new<str>()
             let macro_list: Vec<MacroRuleDef> = []
             let tkey_list: Vec<str> = []
             let globs: Vec<str> = []
             let rx_keys: Vec<str> = []
             let raw_aliases: Vec<(str, Vec<str>, Vec<str>, str)> = []
-            let (_, mrels) = ws_discover_rs_files(mabs)?
-            for fi in 0..mrels.len() {
-                let rel = mrels[fi]
-                if !opts.emit_tests && is_test_rs_file(rel) {
-                    continue
-                }
+            for fi in 0..parsed_by_idx[i].files.len() {
+                let rel = parsed_by_idx[i].files[fi].rel
                 let is_prelude = ws_is_prelude_file(rel)
-                let fsrc = std.sys.Fs.read_text(std.path.join(std.path.join(mabs, "src"), rel))?
-                let pmods = ws_extract_pub_mod_decls(fsrc)
+                let pmods = parsed_by_idx[i].files[fi].pub_mods
                 for pmi in 0..pmods.len() {
-                    if !ws_contains(pub_mod_list, pmods[pmi]) {
+                    if !pub_mod_seen.contains(pmods[pmi]) {
+                        let _ = pub_mod_seen.insert(pmods[pmi].clone())
                         pub_mod_list.push(pmods[pmi].clone())
                     }
                 }
-                let ast = parse_rust(move fsrc)
-                let sema = analyze_ast(ast)
+                let ast = parsed_by_idx[i].files[fi].ast
+                let sema = parsed_by_idx[i].files[fi].sema
                 let file_rx = Map.new<str, str>()
                 let file_ev = Map.new<str, Vec<str>>()
                 let file_mod_aliases = Map.new<str, str>()
@@ -1869,18 +2131,12 @@ pub fn run_workspace(
             if crate_enum_variants.get_view(mpkg) is .Some(ev) {
                 for ei in 0..ev.len() { ev_list.push(ev[ei].clone()) }
             }
-            let (_, mrels) = ws_discover_rs_files(mabs)?
             let changed = false
-            for fi in 0..mrels.len() {
-                let rel = mrels[fi]
-                if !opts.emit_tests && is_test_rs_file(rel) {
+            for fi in 0..parsed_by_idx[i].files.len() {
+                let ast = parsed_by_idx[i].files[fi].ast
+                if !ast.src.contains("!") {
                     continue
                 }
-                let fsrc = std.sys.Fs.read_text(std.path.join(std.path.join(mabs, "src"), rel))?
-                if !fsrc.contains("!") {
-                    continue
-                }
-                let ast = parse_rust(move fsrc)
                 for ii in 0..ast.root_items.len() {
                     let iid = ast.root_items[ii]
                     if iid.to_u64() < ast.items.len() && ast.items[iid.to_u64()].kind is .Unsupported(_) {
@@ -1977,14 +2233,15 @@ pub fn run_workspace(
             crate_trait_assocs.insert(mpkg.clone(), t_entries)
         }
 
+        // Stage 3: build per-crate EmitJobs and transpile + dedup in parallel (reusing 1 EmitCtx per crate).
+        let emit_opts_list: Vec<TranspileOptions> = []
+        let emit_mouts: Vec<str> = []
         let reports: Vec<WorkspaceFileReport> = []
         let total_files: u64 = 0
         let total_translated: u64 = 0
         let total_blocked: u64 = 0
-        for i in 0..members.len() {
-            let mdir = members[i]
-            let mpkg = member_pkgs[i].clone()
-            let mabs = std.path.join(ws_root, mdir)
+        for i in 0..parsed_by_idx.len() {
+            let mpkg = parsed_by_idx[i].mpkg.clone()
             let sibling_deps: Vec<str> = []
             if dep_graph.get_view(mpkg) is .Some(base_deps) {
                 for j in 0..base_deps.len() {
@@ -2243,11 +2500,162 @@ pub fn run_workspace(
             if crate_def_lists.get_view(mpkg) is .Some(sdl) {
                 for di in 0..sdl.len() { self_local_defs.push(sdl[di].clone()) }
             }
-            let (mf, mt, mb) = run_single_crate_into(mabs, mout, mpkg.clone(), sibling_deps, rx_list, exp_list, ta_list, ev_list, pre_imps, pre_vars, pm_list, m_defs, ta_assoc_list, mod_reexports_list.clone(), self_local_defs, opts, mut reports, mpkg)?
-            total_files += mf
-            total_translated += mt
-            total_blocked += mb
+            let t_opts = TranspileOptions {
+                namespace_name: mpkg.clone(),
+                emit_tests: opts.emit_tests,
+                emit_docs: opts.emit_docs,
+                strict: opts.strict,
+                dep_crates: sibling_deps,
+                reexports: rx_list,
+                dep_exports: exp_list,
+                dep_type_aliases: ta_list,
+                known_enum_variants: ev_list,
+                prelude_imports: pre_imps,
+                prelude_variants: pre_vars,
+                dep_pub_mods: pm_list,
+                macro_defs: m_defs,
+                known_trait_assocs: ta_assoc_list,
+                mod_reexports: mod_reexports_list.clone(),
+                local_defs: self_local_defs,
+            }
+            emit_opts_list.push(t_opts)
+            emit_mouts.push(mout)
         }
+        let emit_jobs: Vec<MemberEmitJob> = []
+        let e_opts_slots: Vec<Option<TranspileOptions>> = []
+        Vec.drain_with(move emit_opts_list, { move o => e_opts_slots.push(.Some(move o)) })
+        let ej_idx: u64 = 0
+        Vec.drain_with(move parsed_by_idx, { move pm =>
+            let opt_t = std.mem.replace(mut e_opts_slots[ej_idx], .None)
+            if opt_t is .Some(to) {
+                emit_jobs.push(MemberEmitJob {
+                    member_idx: ej_idx,
+                    mpkg: move pm.mpkg,
+                    mout: emit_mouts[ej_idx].clone(),
+                    emit_tests: opts.emit_tests,
+                    emit_docs: opts.emit_docs,
+                    strict: opts.strict,
+                    files: move pm.files,
+                    t_opts: move to,
+                })
+            }
+            ej_idx += 1
+        })
+        // LPT bin-pack emit jobs across `num_workers` workers.
+        let e_order: Vec<u64> = []
+        for i in 0..emit_jobs.len() { e_order.push(i) }
+        for i in 0..e_order.len() {
+            let best = i
+            for j in (i + 1)..e_order.len() {
+                if emit_jobs[e_order[j]].files.len() > emit_jobs[e_order[best]].files.len() {
+                    best = j
+                }
+            }
+            if best != i {
+                let tmp = e_order[i]
+                e_order[i] = e_order[best]
+                e_order[best] = tmp
+            }
+        }
+        let e_buckets: Vec<Vec<MemberEmitJob>> = []
+        let e_loads: Vec<u64> = []
+        for _ in 0..num_workers {
+            e_buckets.push([])
+            e_loads.push(0)
+        }
+        let e_assign: Vec<u64> = []
+        for _ in 0..emit_jobs.len() { e_assign.push(0) }
+        for oi in 0..e_order.len() {
+            let jidx = e_order[oi]
+            let min_w: u64 = 0
+            for w in 1..num_workers {
+                if e_loads[w] < e_loads[min_w] {
+                    min_w = w
+                }
+            }
+            e_loads[min_w] += emit_jobs[jidx].files.len() + 1
+            e_assign[jidx] = min_w
+        }
+        let ej_cursor: u64 = 0
+        Vec.drain_with(move emit_jobs, { move ej =>
+            let bw = e_assign[ej_cursor]
+            ej_cursor += 1
+            e_buckets[bw].push(move ej)
+        })
+        let emit_unordered: Vec<MemberEmitResult> = []
+        if num_workers <= 1 {
+            Vec.drain_with(move e_buckets, { move b =>
+                if !b.is_empty() {
+                    let res = ws_emit_member_bucket(move b)
+                    Vec.drain_with(move res, { move r => emit_unordered.push(move r) })
+                }
+            })
+        } else {
+            let handles: Vec<std.sys.Thread<Vec<MemberEmitResult>>> = Vec.new_linear<std.sys.Thread<Vec<MemberEmitResult>>>()
+            Vec.drain_with(move e_buckets, { move b =>
+                if !b.is_empty() {
+                    match std.sys.Thread.spawn(move b, std.sys.Thread.Options {}, { move bucket => ws_emit_member_bucket(move bucket) }) {
+                        .Ok(th) => handles.push(move th)
+                        .Err(spawn_err) => {
+                            let res = ws_emit_member_bucket(move spawn_err.arg)
+                            Vec.drain_with(move res, { move r => emit_unordered.push(move r) })
+                        }
+                    }
+                }
+            })
+            Vec.drain_with(move handles, { move th =>
+                let res = std.sys.Thread.join(move th)
+                Vec.drain_with(move res, { move r => emit_unordered.push(move r) })
+            })
+        }
+        // Reassemble emitted results in exact deterministic `0..members.len()` order (zero-clone).
+        let eu_slots: Vec<Option<MemberEmitResult>> = []
+        for _ in 0..members.len() { eu_slots.push(.None) }
+        Vec.drain_with(move emit_unordered, { move er =>
+            let idx = er.member_idx
+            eu_slots[idx] = .Some(move er)
+        })
+        let eu_i: u64 = 0
+        Vec.drain_with(move eu_slots, { move opt_er =>
+            if opt_er is .Some(er) {
+                let mpkg = member_pkgs[eu_i].clone()
+                let mout = std.path.join(out_dir, mpkg)
+                let out_src = std.path.join(mout, "src")
+                std.sys.Fs.make_dir_all(out_src)?
+                Vec.drain_with(move er.emitted_files, { move ef =>
+                    std.sys.write_text(ef.blood_abs, ef.code)?
+                })
+                total_files += er.file_count
+                total_translated += er.translated
+                total_blocked += er.blocked
+                Vec.drain_with(move er.reports, { move rr =>
+                    reports.push(move rr)
+                })
+                let dep_crates_for_pkg: Vec<str> = []
+                if dep_graph.get_view(mpkg) is .Some(ds) {
+                    for di in 0..ds.len() { dep_crates_for_pkg.push(ds[di].clone()) }
+                }
+                let trans_seen_w = Set.new<str>()
+                trans_seen_w.insert(mpkg.clone())
+                for di in 0..dep_crates_for_pkg.len() { trans_seen_w.insert(dep_crates_for_pkg[di].clone()) }
+                let bfs_w: u64 = 0
+                while bfs_w < dep_crates_for_pkg.len() {
+                    let cd = dep_crates_for_pkg[bfs_w]
+                    bfs_w += 1
+                    if dep_graph.get_view(cd) is .Some(nds) {
+                        for ni in 0..nds.len() {
+                            let nd = nds[ni].clone()
+                            if nd != mpkg && !trans_seen_w.contains(nd) && !ws_can_reach(dep_graph, nd, mpkg) {
+                                trans_seen_w.insert(nd.clone())
+                                dep_crates_for_pkg.push(nd)
+                            }
+                        }
+                    }
+                }
+                std.sys.write_text(std.path.join(mout, "package.blood"), ws_emit_package_blood(mpkg, dep_crates_for_pkg))?
+            }
+            eu_i += 1
+        })
         std.sys.write_text(std.path.join(out_dir, "workspace.blood"), ws_emit_workspace_blood(member_pkgs))?
         let check_ok = true
         let check_output = ""

@@ -100,6 +100,16 @@ pub struct EmitCtx {
     pub struct_impl_assocs: Map<str, Map<str, str>>
     pub fn_param_assoc_substs: Map<str, str>
     pub is_foreign_impl: bool
+    pub base_dep_mod_aliases: Map<str, str>
+    pub base_generic_aliases: Map<str, GenericTypeAlias>
+    pub base_non_generic_aliases: Map<str, str>
+    pub base_macro_defs: Map<str, MacroRuleDef>
+    pub base_trait_assocs_map: Map<str, Vec<str>>
+    pub dirty_dep_mod_aliases: bool
+    pub dirty_generic_aliases: bool
+    pub dirty_non_generic_aliases: bool
+    pub dirty_macro_defs: bool
+    pub dirty_trait_assocs: bool
     pub opts: TranspileOptions
 }
 
@@ -332,8 +342,32 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
     for li in 0..opts.local_defs.len() {
         let _ = local_def_set.insert(opts.local_defs[li].clone())
     }
+    let base_dma = Map.new<str, str>()
+    for (k, v) in init_dep_mod_aliases.entries() {
+        base_dma.insert(k.clone(), v.clone())
+    }
+    let base_ga = Map.new<str, GenericTypeAlias>()
+    for (k, v) in g_aliases.entries() {
+        base_ga.insert(k.clone(), GenericTypeAlias {
+            params: v.params.clone()
+            defaults: v.defaults.clone()
+            rhs: v.rhs.clone()
+        })
+    }
+    let base_nga = Map.new<str, str>()
+    for (k, v) in ng_aliases.entries() {
+        base_nga.insert(k.clone(), v.clone())
+    }
+    let base_md = Map.new<str, MacroRuleDef>()
+    for (k, v) in mdef_map.entries() {
+        base_md.insert(k.clone(), clone_macro_def(v))
+    }
+    let base_ta = Map.new<str, Vec<str>>()
+    for (k, v) in ta_map.entries() {
+        base_ta.insert(k.clone(), v.clone())
+    }
     EmitCtx {
-        out: std.bytes.Bytes.with_capacity(4096)
+        out: std.bytes.Bytes.with_capacity(65536)
         indent: 0
         locals: Map.new<str, str>()
         mut_vars: Set.new<str>()
@@ -386,6 +420,16 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         struct_impl_assocs: Map.new<str, Map<str, str>>()
         fn_param_assoc_substs: Map.new<str, str>()
         is_foreign_impl: false
+        base_dep_mod_aliases: base_dma
+        base_generic_aliases: base_ga
+        base_non_generic_aliases: base_nga
+        base_macro_defs: base_md
+        base_trait_assocs_map: base_ta
+        dirty_dep_mod_aliases: false
+        dirty_generic_aliases: false
+        dirty_non_generic_aliases: false
+        dirty_macro_defs: false
+        dirty_trait_assocs: false
         opts: TranspileOptions {
             namespace_name: opts.namespace_name.clone()
             emit_tests: opts.emit_tests
@@ -400,6 +444,84 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
             prelude_variants: pre_var_vec
             dep_pub_mods: pm_vec
         }
+    }
+}
+
+pub fn EmitCtx.reset_for_file(mut ctx: EmitCtx) {
+    ctx.out.clear()
+    ctx.indent = 0
+    ctx.locals.clear()
+    ctx.mut_vars.clear()
+    ctx.current_fn_ret = ""
+    ctx.current_self_ty = ""
+    ctx.current_fn_uses_stdio = false
+    ctx.current_fn_uses_env = false
+    ctx.current_fn_uses_fs = false
+    ctx.current_fn_has_fail = false
+    ctx.blocked_reason = ""
+    ctx.diagnostics.clear()
+    ctx.temp_counter = 0
+    ctx.assoc_consts.clear()
+    ctx.inline_mods.clear()
+    ctx.emitted_fns.clear()
+    ctx.emitted_types.clear()
+    ctx.emitted_consts.clear()
+    ctx.fn_bound_substs.clear()
+    ctx.into_params.clear()
+    ctx.wildcard_enum_variants.clear()
+    ctx.dep_imports.clear()
+    ctx.local_mod_aliases.clear()
+    ctx.uses_io_error = false
+    ctx.uses_fmt_error = false
+    ctx.uses_std_write = false
+    ctx.impl_assoc_types.clear()
+    ctx.hoisted_fns.clear()
+    ctx.local_fn_renames.clear()
+    ctx.destructured_params.clear()
+    ctx.builtin_impl_members.clear()
+    ctx.current_fn_name = ""
+    ctx.static_assert_counter = 0
+    ctx.self_ident = "val"
+    ctx.return_as_break = false
+    ctx.macro_expand_depth = 0
+    ctx.struct_impl_assocs.clear()
+    ctx.fn_param_assoc_substs.clear()
+    ctx.is_foreign_impl = false
+    if ctx.dirty_dep_mod_aliases {
+        let m = Map.new<str, str>()
+        for (k, v) in ctx.base_dep_mod_aliases.entries() { m.insert(k.clone(), v.clone()) }
+        ctx.dep_mod_aliases = m
+        ctx.dirty_dep_mod_aliases = false
+    }
+    if ctx.dirty_generic_aliases {
+        let m = Map.new<str, GenericTypeAlias>()
+        for (k, v) in ctx.base_generic_aliases.entries() {
+            m.insert(k.clone(), GenericTypeAlias {
+                params: v.params.clone()
+                defaults: v.defaults.clone()
+                rhs: v.rhs.clone()
+            })
+        }
+        ctx.generic_aliases = m
+        ctx.dirty_generic_aliases = false
+    }
+    if ctx.dirty_non_generic_aliases {
+        let m = Map.new<str, str>()
+        for (k, v) in ctx.base_non_generic_aliases.entries() { m.insert(k.clone(), v.clone()) }
+        ctx.non_generic_aliases = m
+        ctx.dirty_non_generic_aliases = false
+    }
+    if ctx.dirty_macro_defs {
+        let m = Map.new<str, MacroRuleDef>()
+        for (k, v) in ctx.base_macro_defs.entries() { m.insert(k.clone(), clone_macro_def(v)) }
+        ctx.macro_defs = m
+        ctx.dirty_macro_defs = false
+    }
+    if ctx.dirty_trait_assocs {
+        let m = Map.new<str, Vec<str>>()
+        for (k, v) in ctx.base_trait_assocs_map.entries() { m.insert(k.clone(), v.clone()) }
+        ctx.trait_assocs_map = m
+        ctx.dirty_trait_assocs = false
     }
 }
 
@@ -1998,6 +2120,7 @@ priv fn collect_same_file_trait_assocs(mut ctx: EmitCtx, ast: Ast) {
         }
         if !acc.is_empty() && !ctx.trait_assocs_map.contains_str(root) {
             ctx.trait_assocs_map.insert(root.clone(), acc)
+            ctx.dirty_trait_assocs = true
         }
     }
 }
@@ -3631,8 +3754,10 @@ priv fn collect_ctx_items(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, item_id:
                 }
                 if (ut == "std::io::Error" || ut == "io::Error" || (ut.contains("std::io::") && ut.contains("Error") && !ut.contains("Error as "))) && !is_local_symbol(sema, "Error") && !ctx.non_generic_aliases.contains_str("Error") {
                     ctx.non_generic_aliases.insert("Error", "std.sys.IoError")
+                    ctx.dirty_non_generic_aliases = true
                 } else if (ut == "std::fmt::Error" || ut == "core::fmt::Error" || ut == "fmt::Error" || ut == "std::error::Error" || ut == "core::error::Error" || ((ut.contains("std::fmt::") || ut.contains("core::fmt::")) && ut.contains("Error") && !ut.contains("Error as "))) && !is_local_symbol(sema, "Error") && !ctx.non_generic_aliases.contains_str("Error") {
                     ctx.non_generic_aliases.insert("Error", "str")
+                    ctx.dirty_non_generic_aliases = true
                 }
                 if (ut == "std::io::Result" || ut == "io::Result") && !is_local_symbol(sema, "Result") && !ctx.generic_aliases.contains_str("Result") {
                     ctx.generic_aliases.insert("Result", GenericTypeAlias {
@@ -3640,14 +3765,18 @@ priv fn collect_ctx_items(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, item_id:
                         defaults: [""]
                         rhs: "Result<T, std.sys.IoError>"
                     })
+                    ctx.dirty_generic_aliases = true
                 } else if (ut == "std::fmt::Result" || ut == "core::fmt::Result" || ut == "fmt::Result") && !is_local_symbol(sema, "Result") && !ctx.non_generic_aliases.contains_str("Result") {
                     ctx.non_generic_aliases.insert("Result", "Result<(), str>")
+                    ctx.dirty_non_generic_aliases = true
                 }
                 if (ut == "std::hash::Hasher" || ut == "core::hash::Hasher" || ((ut.contains("std::hash::") || ut.contains("core::hash::")) && ut.contains("Hasher") && !ut.contains("Hasher as "))) && !is_local_symbol(sema, "Hasher") && !ctx.non_generic_aliases.contains_str("Hasher") {
                     ctx.non_generic_aliases.insert("Hasher", "std.hash.Hasher")
+                    ctx.dirty_non_generic_aliases = true
                 }
                 if (ut == "std::any::Any" || ut == "core::any::Any" || ((ut.contains("std::any::") || ut.contains("core::any::")) && ut.contains("Any") && !ut.contains("Any as "))) && !is_local_symbol(sema, "Any") && !ctx.non_generic_aliases.contains_str("Any") {
                     ctx.non_generic_aliases.insert("Any", "std.ffi.Ptr<u8>")
+                    ctx.dirty_non_generic_aliases = true
                 }
                 if !ctx.dep_crates.is_empty() || !ctx.enum_variants_map.is_empty() || !ctx.prelude_import_map.is_empty() || !ctx.prelude_variant_map.is_empty() {
                     register_use_dep_imports(mut ctx, sema, ut)
@@ -3663,6 +3792,7 @@ priv fn collect_ctx_items(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, item_id:
                     let qkey = "${ctx.opts.namespace_name}.${anm}"
                     if !anm.is_empty() && !arhs.is_empty() && !arhs.contains("Self") && arhs != anm && !arhs.contains(anm) && !ctx.non_generic_aliases.contains_str(anm) && !ctx.non_generic_aliases.contains_str(qkey) {
                         ctx.non_generic_aliases.insert(anm, arhs)
+                        ctx.dirty_non_generic_aliases = true
                     }
                 }
             }
@@ -3670,6 +3800,7 @@ priv fn collect_ctx_items(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, item_id:
         .Unsupported(_) => {
             if parse_macro_rules_def(ast.src, ast.items[item_id.to_u64()].span, ctx.opts.namespace_name, false) is .Some(mdef) {
                 ctx.macro_defs.insert(mdef.name.clone(), mdef)
+                ctx.dirty_macro_defs = true
             }
         }
         _ => {}
@@ -3772,6 +3903,7 @@ priv fn parse_use_tree_into_rel(mut ctx: EmitCtx, sema: SemaResult, prefix: str,
                 let pm = pmods[mi]
                 if !is_local_symbol(sema, pm) && !ctx.dep_mod_aliases.contains_str(pm) {
                     ctx.dep_mod_aliases.insert(pm.clone(), root_crate.clone())
+                    ctx.dirty_dep_mod_aliases = true
                 }
             }
         }
@@ -3849,6 +3981,7 @@ priv fn parse_use_tree_into_rel(mut ctx: EmitCtx, sema: SemaResult, prefix: str,
                 let _ = ctx.local_mod_aliases.insert(mod_alias)
             } else {
                 ctx.dep_mod_aliases.insert(mod_alias, root_crate.clone())
+                ctx.dirty_dep_mod_aliases = true
             }
         } else if !parent_seg.is_empty() && parent_seg.byte(0) >= 'A' && parent_seg.byte(0) <= 'Z' && !is_local_symbol(sema, mod_alias) && !(is_crate_rel && ctx.local_def_set.contains(mod_alias)) {
             let key = "${root_crate}.${escape_blood_ident(parent_seg)}"
@@ -3895,6 +4028,7 @@ priv fn parse_use_tree_into_rel(mut ctx: EmitCtx, sema: SemaResult, prefix: str,
             let _ = ctx.local_mod_aliases.insert(local_name.clone())
         } else {
             ctx.dep_mod_aliases.insert(local_name.clone(), root_crate.clone())
+            ctx.dirty_dep_mod_aliases = true
         }
     }
     if !is_local_symbol(sema, local_name) && !(is_crate_rel && ctx.local_def_set.contains(local_name)) {
@@ -3945,6 +4079,7 @@ priv fn register_use_dep_imports(mut ctx: EmitCtx, sema: SemaResult, use_path: s
             let alias = rhs_v.trim()
             if !alias.is_empty() && alias != "_" && ctx.dep_crates.contains(root_alias_src) {
                 ctx.dep_mod_aliases.insert(alias, root_alias_src)
+                ctx.dirty_dep_mod_aliases = true
             }
         }
         return
@@ -4563,6 +4698,7 @@ priv fn emit_type_alias_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ta_id
             defaults: move empty_defaults
             rhs: rhs
         })
+        ctx.dirty_generic_aliases = true
     }
 }
 
@@ -4850,9 +4986,7 @@ priv fn expand_generic_type_aliases(ctx: EmitCtx, raw: str) -> str {
     cur
 }
 
-pub fn transpile_ast(ast: Ast, opts: TranspileOptions) -> TranspileOutput {
-    let sema = analyze_ast(ast)
-    let ctx = EmitCtx.new(opts)
+pub fn transpile_parsed_with_ctx(mut ctx: EmitCtx, ast: Ast, sema: SemaResult) -> TranspileOutput {
     // Pre-collect associated constants and inline module names (recursing into inline mods).
     for item_id in ast.root_items {
         collect_ctx_items(mut ctx, ast, sema, item_id)
@@ -4893,11 +5027,17 @@ pub fn transpile_ast(ast: Ast, opts: TranspileOptions) -> TranspileOutput {
         fns: reports
         translated_count
         blocked_count
-        diagnostics: ctx.diagnostics
+        diagnostics: ctx.diagnostics.clone()
         parse_errors: ast.parse_errors.clone()
         uses_stdio
         uses_env
     }
+}
+
+pub fn transpile_ast(ast: Ast, opts: TranspileOptions) -> TranspileOutput {
+    let sema = analyze_ast(ast)
+    let ctx = EmitCtx.new(opts)
+    transpile_parsed_with_ctx(mut ctx, ast, sema)
 }
 
 pub fn transpile_source(move src: str, opts: TranspileOptions) -> TranspileOutput {

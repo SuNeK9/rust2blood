@@ -250,7 +250,7 @@ test "workspace parses cargo deps and links cross crate use imports" {
 }
 
 test "e2e multi crate cargo workspace blood check" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let base = "/tmp/r2b_wave18_ws_test"
         let in_dir = "${base}/in"
         let out_dir = "${base}/out"
@@ -278,7 +278,7 @@ test "e2e multi crate cargo workspace blood check" {
 }
 
 test "e2e multi crate workspace builtin str impls and local Path struct" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let base = "/tmp/r2b_wave19_ws_test"
         let in_dir = "${base}/in"
         let out_dir = "${base}/out"
@@ -308,7 +308,7 @@ test "e2e multi crate workspace builtin str impls and local Path struct" {
 }
 
 test "e2e 3 crate workspace pub use and glob reexport forwarding blood check" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let base = "/tmp/r2b_wave20_reexport_ws"
         let in_dir = "${base}/in"
         let out_dir = "${base}/out"
@@ -338,7 +338,7 @@ test "e2e 3 crate workspace pub use and glob reexport forwarding blood check" {
 }
 
 test "e2e 3 crate workspace submodule reexport glob use and cross crate generic type alias" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let base = "/tmp/r2b_wave21_ws_test"
         let in_dir = "${base}/in"
         let out_dir = "${base}/out"
@@ -368,7 +368,7 @@ test "e2e 3 crate workspace submodule reexport glob use and cross crate generic 
 }
 
 test "e2e workspace generic trait bound qualification blood check" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let base = "/tmp/r2b_wave23_bound_ws"
         let in_dir = "${base}/in"
         let out_dir = "${base}/out"
@@ -393,7 +393,7 @@ test "e2e workspace generic trait bound qualification blood check" {
 }
 
 test "e2e wave 24 crate reexport submod alias enum variants and non generic type alias" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let base = "/tmp/r2b_wave24_ws_test"
         let in_dir = "${base}/in"
         let out_dir = "${base}/out"
@@ -422,7 +422,7 @@ test "e2e wave 24 crate reexport submod alias enum variants and non generic type
 }
 
 test "e2e wave 25 crate alias prelude inheritance same crate alias and default type param" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let base = "/tmp/r2b_wave25_ws_test"
         let in_dir = "${base}/in"
         let out_dir = "${base}/out"
@@ -452,7 +452,7 @@ test "e2e wave 25 crate alias prelude inheritance same crate alias and default t
 }
 
 test "e2e wave 26 alias prefix preservation in type pos and no crate.fn alias" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let base = "/tmp/r2b_wave26_ws_test"
         let in_dir = "${base}/in"
         let out_dir = "${base}/out"
@@ -484,7 +484,7 @@ test "e2e wave 26 alias prefix preservation in type pos and no crate.fn alias" {
 }
 
 test "e2e wave 28 recursive emit_type alias isolation and 3 crate alias forwarding" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let base = "/tmp/r2b_wave28_ws_test"
         let in_dir = "${base}/in"
         let out_dir = "${base}/out"
@@ -517,7 +517,7 @@ test "e2e wave 28 recursive emit_type alias isolation and 3 crate alias forwardi
 }
 
 test "e2e wave 29 prelude enum vars pub mod globs and self crate glob reexports" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let base = "/tmp/r2b_wave29_ws_test"
         let in_dir = "${base}/in"
         let out_dir = "${base}/out"
@@ -547,7 +547,7 @@ test "e2e wave 29 prelude enum vars pub mod globs and self crate glob reexports"
 }
 
 test "e2e wave 30 use self submod and local mod alias stripping" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let base = "/tmp/r2b_wave30_ws_test"
         let in_dir = "${base}/in"
         let out_dir = "${base}/out"
@@ -577,7 +577,7 @@ test "e2e wave 30 use self submod and local mod alias stripping" {
 }
 
 test "e2e wave 31 method call receiver never shadowed by dep mod alias" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let base = "/tmp/r2b_wave31_ws_test"
         let in_dir = "${base}/in"
         let out_dir = "${base}/out"
@@ -605,7 +605,7 @@ test "e2e wave 31 method call receiver never shadowed by dep mod alias" {
 }
 
 test "e2e wave 32 cross crate macro_export expansion and indexing" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let base = "/tmp/r2b_wave32_ws_test"
         let in_dir = "${base}/in"
         let out_dir = "${base}/out"
@@ -636,7 +636,7 @@ test "e2e wave 32 cross crate macro_export expansion and indexing" {
 }
 
 test "e2e wave 33 cross crate supertrait associated type inheritance" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let base = "/tmp/r2b_wave33_ws_test"
         let in_dir = "${base}/in"
         let out_dir = "${base}/out"
@@ -662,7 +662,7 @@ test "e2e wave 33 cross crate supertrait associated type inheritance" {
 }
 
 test "e2e wave 34 flat paths root private use and fails qualification" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let base = "/tmp/r2b_wave34_ws_test"
         let in_dir = "${base}/in"
         let out_dir = "${base}/out"
@@ -692,7 +692,7 @@ test "e2e wave 34 flat paths root private use and fails qualification" {
 }
 
 test "e2e wave 35 enum reexport chained aliases and flat struct lit" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let base = "/tmp/r2b_wave35_ws_test"
         let in_dir = "${base}/in"
         let out_dir = "${base}/out"
@@ -720,7 +720,7 @@ test "e2e wave 35 enum reexport chained aliases and flat struct lit" {
 }
 
 test "e2e wave 35b self named alias never recurses" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let base = "/tmp/r2b_wave35b_ws_test"
         let in_dir = "${base}/in"
         let out_dir = "${base}/out"
@@ -745,7 +745,7 @@ test "e2e wave 35b self named alias never recurses" {
 }
 
 test "e2e wave 36 cross crate alias chaining enum reexport and submod helper" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let base = "/tmp/r2b_wave36_ws_test"
         let in_dir = "${base}/in"
         let out_dir = "${base}/out"
@@ -776,7 +776,7 @@ test "e2e wave 36 cross crate alias chaining enum reexport and submod helper" {
 }
 
 test "e2e wave 37 order independent enum glob reexport and mod reexport" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let base = "/tmp/r2b_wave37_ws_test"
         let in_dir = "${base}/in"
         let out_dir = "${base}/out"
@@ -807,7 +807,7 @@ test "e2e wave 37 order independent enum glob reexport and mod reexport" {
 }
 
 test "e2e wave 38 bare local ty mod reexport use and crate as alias in type alias" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let base = "/tmp/r2b_wave38_ws_test"
         let in_dir = "${base}/in"
         let out_dir = "${base}/out"
@@ -841,7 +841,7 @@ test "e2e wave 38 bare local ty mod reexport use and crate as alias in type alia
 }
 
 test "e2e wave 39 reexported enum variant 3 seg and extern block indexing" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let base = "/tmp/r2b_wave39_ws_test"
         let in_dir = "${base}/in"
         let out_dir = "${base}/out"
@@ -871,7 +871,7 @@ test "e2e wave 39 reexported enum variant 3 seg and extern block indexing" {
 }
 
 test "e2e wave 40 local def guard prelude crate alias mod reexport and alias method" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let base = "/tmp/r2b_wave40_ws_test"
         let in_dir = "${base}/in"
         let out_dir = "${base}/out"
@@ -906,7 +906,7 @@ test "e2e wave 40 local def guard prelude crate alias mod reexport and alias met
 }
 
 test "e2e wave 41 braced local def guard bare alias lit default param and mod glob" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let base = "/tmp/r2b_wave41_ws_test"
         let in_dir = "${base}/in"
         let out_dir = "${base}/out"
@@ -944,7 +944,7 @@ test "e2e wave 41 braced local def guard bare alias lit default param and mod gl
 }
 
 test "e2e wave 42 pat alias foreign impl and enum self use" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let base = "/tmp/r2b_wave42_ws_test"
         let in_dir = "${base}/in"
         let out_dir = "${base}/out"
@@ -976,7 +976,7 @@ test "e2e wave 42 pat alias foreign impl and enum self use" {
 }
 
 test "e2e wave 42b qualified generic alias never reexpands and resolves fn value" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let base = "/tmp/r2b_wave42b_ws_test"
         let in_dir = "${base}/in"
         let out_dir = "${base}/out"
@@ -1007,7 +1007,7 @@ test "e2e wave 42b qualified generic alias never reexpands and resolves fn value
 }
 
 test "e2e wave 43 braced self as alias in type aliases and crate alias mod reexport" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let base = "/tmp/r2b_wave43_ws_test"
         let in_dir = "${base}/in"
         let out_dir = "${base}/out"
@@ -1041,7 +1041,7 @@ test "e2e wave 43 braced self as alias in type aliases and crate alias mod reexp
 }
 
 test "e2e wave 44 qualified non-generic alias chained pat alias and enum glob reexport" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let base = "/tmp/r2b_wave44_ws_test"
         let in_dir = "${base}/in"
         let out_dir = "${base}/out"
@@ -1075,7 +1075,7 @@ test "e2e wave 44 qualified non-generic alias chained pat alias and enum glob re
 }
 
 test "e2e wave 45 transitive deps smart wrappers impl assoc and mod alias call" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let base = "/tmp/r2b_wave45_ws_test"
         let in_dir = "${base}/in"
         let out_dir = "${base}/out"
@@ -1111,7 +1111,7 @@ test "e2e wave 45 transitive deps smart wrappers impl assoc and mod alias call" 
 }
 
 test "e2e wave 46 impl target emit mod reexport pass1 submod pub use and iter item" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let base = "/tmp/r2b_wave46_ws_test"
         let in_dir = "${base}/in"
         let out_dir = "${base}/out"
@@ -1149,7 +1149,7 @@ test "e2e wave 46 impl target emit mod reexport pass1 submod pub use and iter it
 }
 
 test "e2e wave 47 enum struct pat dep qual and type reexport forwarding" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let base = "/tmp/r2b_wave47_ws_test"
         let in_dir = "${base}/in"
         let out_dir = "${base}/out"
@@ -1176,5 +1176,82 @@ test "e2e wave 47 enum struct pat dep qual and type reexport forwarding" {
         assert code_c.contains("Vec<crate_a.Vid>")
         assert code_c.contains("crate_a.VisRes.out()")
         assert ws_rep.check_ok
+    }
+}
+
+test "e2e wave 48 parallel jobs 1 vs jobs 4 bit identical workspace output" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave48_par_test"
+        let in_dir = "${base}/in"
+        let out_j1 = "${base}/out_j1"
+        let out_j4 = "${base}/out_j4"
+        let names: Vec<str> = ["crate_a", "crate_b", "crate_c", "crate_d", "crate_e", "crate_f"]
+        std.sys.Fs.make_dir_all(in_dir) catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[workspace]\nmembers = [\"crate_a\", \"crate_b\", \"crate_c\", \"crate_d\", \"crate_e\", \"crate_f\"]\n") catch { _ => {} }
+        for ni in 0..names.len() {
+            let nm = names[ni]
+            let sdir = "${in_dir}/${nm}/src"
+            std.sys.Fs.make_dir_all(sdir) catch { _ => {} }
+            let dep_line = if ni > 0 { "\n[dependencies]\ncrate_a = { path = \"../crate_a\" }\n" } else { "\n" }
+            std.sys.write_text("${in_dir}/${nm}/Cargo.toml", "[package]\nname = \"${nm}\"\nversion = \"0.1.0\"${dep_line}") catch { _ => {} }
+            if ni == 0 {
+                // File 1 imports std::io::Error; sibling file 2 must NOT inherit that per-file alias.
+                std.sys.write_text("${sdir}/lib.rs", "pub mod a_io;\npub mod a_plain;\npub struct Base { pub v: i32 }\n") catch { _ => {} }
+                std.sys.write_text("${sdir}/a_io.rs", "use std::io::Error;\npub fn fail_io() -> Result<(), Error> { Ok(()) }\n") catch { _ => {} }
+                std.sys.write_text("${sdir}/a_plain.rs", "pub struct Error { pub code: i32 }\npub fn ok_err(e: Error) -> i32 { e.code }\n") catch { _ => {} }
+            } else {
+                std.sys.write_text("${sdir}/lib.rs", "use crate_a::Base;\npub fn read_base(b: Base) -> i32 { b.v }\n") catch { _ => {} }
+            }
+        }
+        let rep1 = run_workspace(in_dir, out_j1, WorkspaceOptions {
+            namespace_name: "ws_root",
+            check: true,
+            jobs: 1,
+        }) catch { _ => { assert false; return } }
+        let rep4 = run_workspace(in_dir, out_j4, WorkspaceOptions {
+            namespace_name: "ws_root",
+            check: true,
+            jobs: 4,
+        }) catch { _ => { assert false; return } }
+        assert rep1.check_ok
+        assert rep4.check_ok
+        assert rep1.total_files == rep4.total_files
+        assert rep1.total_translated == rep4.total_translated
+        assert rep1.total_blocked == rep4.total_blocked
+        assert rep1.files.len() == rep4.files.len()
+        for fi in 0..rep1.files.len() {
+            assert rep1.files[fi].blood_file == rep4.files[fi].blood_file
+            let t1 = std.sys.Fs.read_text("${out_j1}/${rep1.files[fi].blood_file}") catch { _ => "" }
+            let t4 = std.sys.Fs.read_text("${out_j4}/${rep4.files[fi].blood_file}") catch { _ => "" }
+            assert t1 == t4
+        }
+        // Verify reset_for_file did not leak std::io::Error from a_io.rs into a_plain.rs.
+        let plain_out = std.sys.Fs.read_text("${out_j4}/crate_a/src/a_plain.blood") catch { _ => "" }
+        assert !plain_out.contains("std.sys.IoError")
+        assert plain_out.contains("e: Error")
+    }
+}
+
+test "e2e wave 48 threads denied inline fallback" {
+    provide { std.sys.Host, std.sys.Threads.Denied } {
+        let base = "/tmp/r2b_wave48_denied_test"
+        let in_dir = "${base}/in"
+        let out_dir = "${base}/out"
+        let a_src = "${in_dir}/crate_a/src"
+        let b_src = "${in_dir}/crate_b/src"
+        std.sys.Fs.make_dir_all(a_src) catch { _ => {} }
+        std.sys.Fs.make_dir_all(b_src) catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[workspace]\nmembers = [\"crate_a\", \"crate_b\"]\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_a/Cargo.toml", "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\n") catch { _ => {} }
+        std.sys.write_text("${a_src}/lib.rs", "pub struct Item { pub n: i32 }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_b/Cargo.toml", "[package]\nname = \"crate_b\"\nversion = \"0.1.0\"\n[dependencies]\ncrate_a = { path = \"../crate_a\" }\n") catch { _ => {} }
+        std.sys.write_text("${b_src}/lib.rs", "use crate_a::Item;\npub fn get_n(it: Item) -> i32 { it.n }\n") catch { _ => {} }
+        let rep = run_workspace(in_dir, out_dir, WorkspaceOptions {
+            namespace_name: "ws_root",
+            check: true,
+            jobs: 4,
+        }) catch { _ => { assert false; return } }
+        assert rep.check_ok
+        assert rep.total_files == 2
     }
 }
