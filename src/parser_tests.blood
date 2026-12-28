@@ -131,3 +131,45 @@ pub fn map_pair<T: Clone, const N: usize>(xs: Vec<Vec<T>>) -> usize {
     assert ast.structs[0].is_tuple
     assert ast.fns.len() == 1
 }
+
+test "parse rust 1.101 hardening cases" {
+    let src = """
+pub const trait ConstIter {}
+pub type EventNotify = eficall! { fn(u32) -> i32 };
+pub type Alias<T> = Option<T> where T: Sized;
+pub struct AttrGen<T, #[allow(unused)] A = u32>(T, A);
+pub fn fns(
+    a: unsafe extern "C" fn(x: i32) -> i32,
+    b: extern "C" fn() -> (),
+) -> i32 {
+    macro_rules! local_mac { ($$x:expr) => { $$x }; }
+    unsafe extern "C" { fn ext_fn(); }
+    let r = try {
+        let p = &raw const a;
+        let _ = &raw mut b;
+        let _ = p;
+        let v = match 1 {
+            0 => { 10 }
+            (1) => 20,
+            x if let Some(y) = Some(x) && y > 0 => y,
+            _ => 0,
+        };
+        let _ = if true { (1, 2) } else { (3, 4) }.0;
+        let _ = match Some(5) { Some(z) => z, None => 0 }.abs();
+        v
+    };
+    r
+}
+pub fn match_struct_pat(s: S) -> i32 {
+    match s {
+        S {
+            #[cfg(feature = "a")]
+            a,
+            b,
+        } => a + b,
+    }
+}
+"""
+    let ast = parse_rust(src)
+    assert ast.parse_errors.len() == 0
+}

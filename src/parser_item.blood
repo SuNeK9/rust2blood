@@ -14,8 +14,9 @@ pub fn Parser.parse_item(mut p: Parser) -> u32 {
     loop {
         match p.peek_kind() {
             .KwConst => {
-                // Distinguish `const fn` from `const X: T = ...`
-                if p.peek_kind_at(1) is .KwFn || p.peek_kind_at(1) is .KwUnsafe {
+                // Distinguish `const fn` / `const trait` / `const impl` from `const X: T = ...`
+                let n1 = p.peek_kind_at(1)
+                if n1 is .KwFn || n1 is .KwUnsafe || n1 is .KwTrait || n1 is .KwImpl {
                     is_const = true
                     let _ = p.bump()
                 } else {
@@ -530,6 +531,7 @@ pub fn Parser.parse_type_alias_decl(mut p: Parser, start: u32, vis: Visibility) 
     }
     p.skip_where_clause()
     let ty = if p.eat(.Eq) { p.parse_type() } else { NO_ID }
+    p.skip_where_clause()
     p.eat(.Semi)
     let span = p.span_from(start)
     let tid = p.ast.type_aliases.len().to_u32()
@@ -612,8 +614,29 @@ pub fn Parser.parse_block(mut p: Parser, is_unsafe: bool) -> u32 {
             stmts.push(sid)
             continue
         }
+        // Local `macro_rules! name { ... }` definition
+        if k is .Ident && p.tok_text_view(p.peek()) == "macro_rules" && p.peek_kind_at(1) is .Bang {
+            let _ = p.bump()
+            let _ = p.bump()
+            if p.peek_kind() is .Ident || p.peek_kind() is .RawIdent {
+                let _ = p.bump()
+            }
+            match p.peek_kind() {
+                .LBrace => p.skip_balanced(.LBrace, .RBrace)
+                .LParen => {
+                    p.skip_balanced(.LParen, .RParen)
+                    p.eat(.Semi)
+                }
+                .LBracket => {
+                    p.skip_balanced(.LBracket, .RBracket)
+                    p.eat(.Semi)
+                }
+                _ => {}
+            }
+            continue
+        }
         // Local item statement (skip inline `const { ... }` block expressions)
-        if Parser.starts_item(k) && !(k is .KwConst && p.peek_kind_at(1) is .LBrace) {
+        if (Parser.starts_item(k) || (k is .KwUnsafe && p.peek_kind_at(1) is .KwExtern)) && !(k is .KwConst && p.peek_kind_at(1) is .LBrace) {
             let it = p.parse_item()
             if it != NO_ID {
                 let sid = p.ast.push_stmt(Stmt { kind: .Item { item: it }, span: p.ast.items[it.to_u64()].span })
@@ -680,7 +703,7 @@ pub fn Parser.parse_let_stmt(mut p: Parser) -> u32 {
 
 pub fn Parser.starts_item(k: TokKind) -> bool {
     match k {
-        .KwFn | .KwStruct | .KwEnum | .KwTrait | .KwImpl | .KwConst | .KwStatic | .KwType | .KwUse | .KwMod | .KwPub => true
+        .KwFn | .KwStruct | .KwEnum | .KwTrait | .KwImpl | .KwConst | .KwStatic | .KwType | .KwUse | .KwMod | .KwPub | .KwExtern => true
         _ => false
     }
 }

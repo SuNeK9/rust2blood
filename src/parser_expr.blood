@@ -51,7 +51,7 @@ pub fn Parser.parse_expr_mode(mut p: Parser, min_bp: u32, stop_after_block: bool
     let start = p.peek().start
     let lhs = p.parse_prefix_expr()
     if stop_after_block && p.expr_ends_with_block(lhs) {
-        return lhs
+        return p.parse_block_postfix(lhs, start)
     }
     lhs = p.parse_postfix(lhs, start)
     loop {
@@ -151,7 +151,14 @@ pub fn Parser.parse_prefix_expr(mut p: Parser) -> u32 {
     }
     if k is .And {
         let _ = p.bump()
-        let op: UnOp = if p.eat(.KwMut) { .RefMut } else { .Ref }
+        let op: UnOp = if p.peek_kind() is .Ident && p.tok_text_view(p.peek()) == "raw" && (p.peek_kind_at(1) is .KwConst || p.peek_kind_at(1) is .KwMut) {
+            let _ = p.bump()
+            if p.eat(.KwMut) { .RefMut } else { let _ = p.bump(); .Ref }
+        } else if p.eat(.KwMut) {
+            .RefMut
+        } else {
+            .Ref
+        }
         let operand = p.parse_expr(25)
         return p.ast.push_expr(Expr { kind: .Unary { op, operand }, span: p.span_from(start) })
     }
@@ -277,6 +284,10 @@ pub fn Parser.parse_prefix_expr(mut p: Parser) -> u32 {
         let _ = p.bump()
         return p.parse_block(false)
     }
+    if k is .Ident && p.tok_text_view(p.peek()) == "try" && p.peek_kind_at(1) is .LBrace {
+        let _ = p.bump()
+        return p.parse_block(false)
+    }
     // Control flow
     if k is .KwIf {
         return p.parse_if_expr(start)
@@ -361,6 +372,47 @@ pub fn Parser.parse_labeled_expr(mut p: Parser, start: u32, label: Span) -> u32 
             p.parse_prefix_expr()
         }
     }
+}
+
+priv fn Parser.parse_block_postfix(mut p: Parser, init: u32, start: u32) -> u32 {
+    let lhs = init
+    loop {
+        let k = p.peek_kind()
+        if k is .Dot {
+            let _ = p.bump()
+            let name = if p.peek_kind() is .IntLit {
+                tok_span(p.bump())
+            } else {
+                p.parse_ident_span()
+            }
+            let turbofish = if p.peek_kind() is .ColonColon && p.peek_kind_at(1) is .Lt {
+                let _ = p.bump()
+                p.parse_type_args()
+            } else {
+                empty_range()
+            }
+            if p.peek_kind() is .LParen {
+                let args = p.parse_call_args()
+                lhs = p.ast.push_expr(Expr {
+                    kind: .MethodCall { receiver: lhs, method: name, turbofish, args }
+                    span: p.span_from(start)
+                })
+            } else {
+                lhs = p.ast.push_expr(Expr {
+                    kind: .Field { target: lhs, field: name }
+                    span: p.span_from(start)
+                })
+            }
+            continue
+        }
+        if k is .Question {
+            let _ = p.bump()
+            lhs = p.ast.push_expr(Expr { kind: .TryOp { expr: lhs }, span: p.span_from(start) })
+            continue
+        }
+        break
+    }
+    lhs
 }
 
 pub fn Parser.parse_postfix(mut p: Parser, init: u32, start: u32) -> u32 {
@@ -717,9 +769,9 @@ pub fn Parser.parse_match_expr(mut p: Parser, start: u32) -> u32 {
         }
         let a_start = p.peek().start
         let pat = p.parse_pat()
-        let guard = if p.eat(.KwIf) { p.parse_expr(0) } else { NO_ID }
+        let guard = if p.eat(.KwIf) { p.parse_cond_expr() } else { NO_ID }
         p.expect(.FatArrow, "expected `=>` in match arm")
-        let body = p.parse_expr(0)
+        let body = p.parse_expr_mode(0, true)
         let aid = p.ast.arms.len().to_u32()
         p.ast.arms.push(MatchArm { pat, guard, body, span: p.span_from(a_start) })
         arms.push(aid)

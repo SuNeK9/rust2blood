@@ -387,6 +387,9 @@ pub fn Parser.parse_generics(mut p: Parser) -> IdRange {
     }
     let ids = Vec.new<u32>()
     while !p.is_eof() && !(p.peek_kind() is .Gt) && !(p.peek_kind() is .Shr) {
+        if p.peek_kind() is .Pound {
+            let _ = p.parse_attrs_and_docs()
+        }
         if p.peek_kind() is .Lifetime {
             let _ = p.bump()
             // Skip lifetime bounds like 'a: 'b + 'c
@@ -506,6 +509,9 @@ pub fn Parser.parse_type_args(mut p: Parser) -> IdRange {
     }
     let ids = Vec.new<u32>()
     while !p.is_eof() && !(p.peek_kind() is .Gt) && !(p.peek_kind() is .Shr) {
+        if p.peek_kind() is .Pound {
+            let _ = p.parse_attrs_and_docs()
+        }
         if p.peek_kind() is .Lifetime {
             let _ = p.bump()
             if !p.eat(.Comma) {
@@ -586,6 +592,9 @@ pub fn Parser.parse_type(mut p: Parser) -> u32 {
     // Reference &T / &mut T / &'a T / &'a mut T
     if k is .And {
         let _ = p.bump()
+        if p.peek_kind() is .Pound {
+            let _ = p.parse_attrs_and_docs()
+        }
         if p.peek_kind() is .Lifetime {
             let _ = p.bump()
         }
@@ -639,8 +648,8 @@ pub fn Parser.parse_type(mut p: Parser) -> u32 {
             return p.ast.push_ty(Ty { kind: .Infer, span: p.span_from(start) })
         }
     }
-    // Function pointer fn(A, B) -> R
-    if k is .KwFn || (k is .KwUnsafe && p.peek_kind_at(1) is .KwFn) || (k is .KwExtern && p.peek_kind_at(1) is .StrLit) {
+    // Function pointer fn(A, B) -> R, extern "C" fn(...), unsafe extern "C" fn(...)
+    if k is .KwFn || (k is .KwUnsafe && (p.peek_kind_at(1) is .KwFn || p.peek_kind_at(1) is .KwExtern)) || k is .KwExtern {
         if k is .KwUnsafe { let _ = p.bump() }
         if p.eat(.KwExtern) {
             if p.peek_kind() is .StrLit { let _ = p.bump() }
@@ -701,7 +710,10 @@ pub fn Parser.parse_type(mut p: Parser) -> u32 {
             let ret = if p.eat(.Arrow) { p.parse_type() } else { NO_ID }
             // Consume any trailing `+ Send + Sync + 'static` bounds
             while p.eat(.Plus) {
-                if p.peek_kind() is .Lifetime {
+                if p.peek_kind() is .Pound {
+            let _ = p.parse_attrs_and_docs()
+        }
+        if p.peek_kind() is .Lifetime {
                     let _ = p.bump()
                 } else {
                     let _ = p.parse_type()
@@ -753,9 +765,18 @@ pub fn Parser.parse_type(mut p: Parser) -> u32 {
         }
         return p.ast.push_ty(Ty { kind: .Path { path: tail, args }, span: p.span_from(start) })
     }
-    // Path type with optional generic args (or Fn(A) -> R bound syntax)
+    // Path type with optional generic args (or macro call `mac!(...)` / `mac!{...}`)
     if k is .ColonColon || Parser.is_path_segment_tok(k) {
         let path = p.parse_path_span()
+        if p.eat(.Bang) {
+            match p.peek_kind() {
+                .LBrace => p.skip_balanced(.LBrace, .RBrace)
+                .LParen => p.skip_balanced(.LParen, .RParen)
+                .LBracket => p.skip_balanced(.LBracket, .RBracket)
+                _ => {}
+            }
+            return p.ast.push_ty(Ty { kind: .Infer, span: p.span_from(start) })
+        }
         let args = if p.peek_kind() is .Lt {
             p.parse_type_args()
         } else if p.peek_kind() is .ColonColon && p.peek_kind_at(1) is .Lt {
@@ -886,6 +907,10 @@ pub fn Parser.parse_single_pat(mut p: Parser) -> u32 {
             let fids = Vec.new<u32>()
             let has_rest = false
             while !p.is_eof() && !(p.peek_kind() is .RBrace) {
+                if p.peek_kind() is .Pound && p.peek_kind_at(1) is .LBracket {
+                    let _ = p.parse_attrs_and_docs()
+                    continue
+                }
                 if p.eat(.DotDot) {
                     has_rest = true
                     p.eat(.Comma)
