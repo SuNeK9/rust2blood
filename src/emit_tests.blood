@@ -1180,3 +1180,140 @@ test "e2e blood check wave 8a matches range tuple rest and turbofish" {
         check_emitted_pkg("wave8a_syntax_fixes", src)?
     }
 }
+
+test "emit wave 8b matches rest uninit let const_ cfg dup fn_bound slice pat at_or" {
+    let src = """
+    const _: () = ();
+    const _: () = ();
+
+    pub enum Tok {
+        WS,
+        Block { doc: Option<u32> },
+    }
+
+    pub fn is_trivia(t: Tok) -> bool {
+        matches!(t, Tok::WS | Tok::Block { doc: None, .. })
+    }
+
+    pub fn deferred_let(flag: bool) -> i32 {
+        let x: i32;
+        if flag {
+            x = 1;
+        } else {
+            x = 2;
+        }
+        x
+    }
+
+    pub fn outline<F: FnOnce() -> R + Send, R>(f: F) -> R {
+        f()
+    }
+
+    pub fn slice_tail(s: &[u8]) -> &[u8] {
+        let _r = 1..;
+        &s[1..]
+    }
+
+    pub fn slice_match(xs: &[i32]) -> i32 {
+        match xs {
+            [] => 0,
+            [a] => *a,
+            [a, b, ..] => *a + *b,
+        }
+    }
+
+    pub fn pat_lower_mod(x: u32) -> i32 {
+        match x {
+            sym::bin => 1,
+            _ => 0,
+        }
+    }
+
+    pub fn pat_at_or(c: u8) -> u8 {
+        match c {
+            ch @ (b'a' | b'b') => ch,
+            _ => 0,
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn os_tag() -> u32 { 1 }
+
+    #[cfg(not(windows))]
+    pub fn os_tag() -> u32 { 2 }
+
+    pub struct Hash64 { pub v: u64 }
+    impl fmt::Display for Hash64 {
+        fn fmt(&self) -> u64 { self.v }
+    }
+    impl fmt::LowerHex for Hash64 {
+        fn fmt(&self) -> u64 { self.v }
+    }
+    """
+    let out = transpile_source(src, TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert !out.code.contains("const _:")
+    assert out.code.contains("_STATIC_ASSERT_0")
+    assert out.code.contains("_STATIC_ASSERT_1")
+    assert out.code.contains(".Block { doc: .None, .. }")
+    assert out.code.contains("let x: i32 = 0")
+    assert out.code.contains("pub fn outline<R>(f: () -> R) -> R")
+    assert out.code.contains("1..std.u64.MAX")
+    assert out.code.contains(".len() == 0")
+    assert out.code.contains("sym.bin")
+    assert !out.code.contains(" .bin =>")
+    assert !out.code.contains("ch @ ")
+    assert out.code.contains("pub fn os_tag() -> u32")
+    assert !out.code.contains("os_tag() -> u32 {\n    1")
+    assert out.code.contains("Hash64.to_str")
+    assert out.code.contains("Hash64.fmt")
+}
+
+test "e2e blood check wave 8b deferred let const_ cfg windows and fn bound" {
+    let src = """
+    const _: i32 = 0;
+    const _: i32 = 1;
+
+    pub fn deferred(flag: bool) -> i32 {
+        let x: i32;
+        if flag {
+            x = 10;
+        } else {
+            x = 20;
+        }
+        x
+    }
+
+    pub fn outline<F: FnOnce() -> R, R>(f: F) -> R {
+        f()
+    }
+
+    #[cfg(windows)]
+    pub fn os_val() -> u32 { 1 }
+
+    #[cfg(not(windows))]
+    pub fn os_val() -> u32 { 2 }
+
+    pub struct HashVal { pub v: u64 }
+    impl fmt::Display for HashVal {
+        fn fmt(&self) -> u64 { self.v }
+    }
+    impl fmt::LowerHex for HashVal {
+        fn fmt(&self) -> u64 { self.v }
+    }
+    impl fmt::UpperHex for HashVal {
+        fn fmt(&self) -> u64 { self.v }
+    }
+
+    pub fn open_range(xs: &[i32]) -> i32 {
+        match xs {
+            [] => 0,
+            [a] => *a,
+            [a, b, ..] => *a + *b,
+        }
+    }
+    """
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave8b_codegen_fixes", src)?
+    }
+}

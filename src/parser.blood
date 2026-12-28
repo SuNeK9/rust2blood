@@ -269,6 +269,7 @@ pub fn Parser.parse_attr_body(mut p: Parser, mut flags: DeriveFlags) {
                 continue
             }
             if name == "cfg" && p.eat(.LParen) {
+                let cfg_start = p.peek().start
                 let pdepth: u64 = 1
                 let saw_test = false
                 let saw_other = false
@@ -293,8 +294,18 @@ pub fn Parser.parse_attr_body(mut p: Parser, mut flags: DeriveFlags) {
                         let _ = p.bump()
                     }
                 }
+                let cfg_end = p.prev_end()
+                let cfg_txt = span_str(p.ast.src, Span { start: cfg_start, end: cfg_end })
                 if saw_test && !saw_other {
                     flags.is_cfg_test = true
+                }
+                let cfg_norm = cfg_txt.replace(" ", "").replace("\n", "").replace("\t", "")
+                if cfg_norm == "windows)" || cfg_norm == "not(unix))"
+                    || cfg_norm == "target_os=\"windows\")" || cfg_norm == "target_os=\"macos\")"
+                    || cfg_norm == "target_os=\"ios\")" || cfg_norm == "target_os=\"freebsd\")"
+                    || cfg_norm == "target_os=\"netbsd\")" || cfg_norm == "target_os=\"openbsd\")"
+                    || cfg_norm == "target_os=\"android\")" || cfg_norm == "target_arch=\"wasm32\")" {
+                    flags.is_non_linux_cfg = true
                 }
                 continue
             }

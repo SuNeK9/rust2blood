@@ -21,6 +21,7 @@ pub struct DeriveFlags {
     pub default_impl: bool = false
     pub is_test: bool = false
     pub is_cfg_test: bool = false
+    pub is_non_linux_cfg: bool = false
 }
 
 pub fn empty_derives() -> DeriveFlags {
