@@ -60,7 +60,6 @@ priv fn keyword_kind(s: str) -> TokKind {
         "super" => .KwSuper
         "true" => .KwTrue
         "false" => .KwFalse
-        "union" => .KwUnion
         _ => .Ident
     }
 }

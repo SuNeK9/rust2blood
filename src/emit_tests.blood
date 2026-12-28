@@ -470,3 +470,49 @@ test "e2e blood check issue 5 impl const self and tuple ctor and enum variant St
         check_emitted_pkg("issue5_impl_self_const", src)?
     }
 }
+
+test "e2e blood check issue 6 struct destructuring patterns" {
+    let src = """
+    pub struct A { pub a: f32, pub b: f32, pub c: f32, pub d: f32 }
+    pub fn f(v: A) -> f32 {
+        let A { a, b, c, d } = v;
+        a + b + c + d
+    }
+    pub fn g(v: A) -> f32 {
+        let A { a, b, c, d } = v;
+        a + b + c + d
+    }
+    pub fn h(v: A) -> f32 {
+        let A { a: first, b, .. } = v;
+        first + b
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("let A { a, b, c, d } = v")
+    assert out.code.contains("let A { a: first, b, .. } = v")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue6_struct_pat", src)?
+    }
+}
+
+test "e2e blood check issue 7 contextual keyword union" {
+    let src = """
+    pub fn union(a: i32, b: i32) -> i32 {
+        let union = a + b;
+        union
+    }
+    pub struct SetVal { pub bits: u64 }
+    impl SetVal {
+        pub fn union(&self, other: SetVal) -> SetVal {
+            SetVal { bits: self.bits | other.bits }
+        }
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.translated_count == 2
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue7_union_ident", src)?
+    }
+}

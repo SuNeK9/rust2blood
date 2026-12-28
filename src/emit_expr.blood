@@ -140,7 +140,7 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
         }
         .TupleStruct { path, elems } => {
             let praw = span_str(ast.src, path)
-            ctx.out.push_str(lower_pat_path(praw))
+            ctx.out.push_str(lower_pat_path(praw, ctx.current_self_ty))
             ctx.out.push_byte('(')
             for i in 0..elems.len {
                 if i > 0 {
@@ -155,15 +155,26 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
         }
         .Struct { path, fields, has_rest } => {
             let praw = span_str(ast.src, path)
-            ctx.out.push_str(lower_pat_path(praw))
+            ctx.out.push_str(lower_pat_path(praw, ctx.current_self_ty))
             ctx.out.push_str(" { ")
             for i in 0..fields.len {
                 if i > 0 {
                     ctx.out.push_str(", ")
                 }
                 let idx = fields.start + i
-                if idx.to_u64() < ast.id_pool.len() {
-                    emit_pat(mut ctx, ast, sema, ast.id_pool[idx.to_u64()])
+                if idx.to_u64() >= ast.id_pool.len() {
+                    continue
+                }
+                let fid = ast.id_pool[idx.to_u64()]
+                if fid.to_u64() >= ast.field_inits.len() {
+                    continue
+                }
+                let fi = ast.field_inits[fid.to_u64()]
+                let fname = escape_blood_ident(span_str(ast.src, fi.name))
+                ctx.out.push_str(fname)
+                if !fi.shorthand && fi.value != NO_ID {
+                    ctx.out.push_str(": ")
+                    emit_pat(mut ctx, ast, sema, fi.value)
                 }
             }
             if has_rest {
@@ -176,7 +187,7 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
         }
         .Path { path } => {
             let praw = span_str(ast.src, path)
-            ctx.out.push_str(lower_pat_path(praw))
+            ctx.out.push_str(lower_pat_path(praw, ctx.current_self_ty))
         }
         .Or { alts } => {
             for i in 0..alts.len {
@@ -206,7 +217,10 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
     }
 }
 
-priv fn lower_pat_path(praw: str) -> str {
+priv fn lower_pat_path(praw: str, current_self_ty: str) -> str {
+    if praw == "Self" && !current_self_ty.is_empty() {
+        return current_self_ty.clone()
+    }
     let seg = strip_self_prefix(praw)
     match seg {
         "Some" => ".Some"

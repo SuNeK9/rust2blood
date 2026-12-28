@@ -94,6 +94,20 @@ pub fn Parser.parse_item(mut p: Parser) -> u32 {
             NO_ID
         }
         _ => {
+            // Contextual `union Name { ... }` item declaration
+            if p.peek_kind() is .Ident && p.tok_text_view(p.peek()) == "union" && p.peek_kind_at(1) is .Ident {
+                let _ = p.bump()
+                let uname = p.parse_ident_span()
+                let _ = p.parse_generics()
+                p.skip_where_clause()
+                if p.peek_kind() is .LBrace {
+                    p.skip_balanced(.LBrace, .RBrace)
+                }
+                return p.ast.push_item(Item {
+                    kind: .Unsupported(uname)
+                    span: p.span_from(start)
+                })
+            }
             // Macro invocation at item position (e.g. `macro_rules!`, `bitflags!`, etc.)
             if Parser.is_path_segment_tok(p.peek_kind()) {
                 let path = p.parse_path_span()
