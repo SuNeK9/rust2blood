@@ -203,3 +203,76 @@ test "verify generates byte slice bool and boundary integer probes" {
     assert vrs.contains("&[255u8]")
     assert !vrs.contains(".to_bits()")
 }
+
+test "workspace parses cargo deps and links cross crate use imports" {
+    let cargo = """
+    [package]
+    name = "crate_b"
+    version = "0.1.0"
+
+    [dependencies]
+    rustc-span = { path = "../rustc_span" }
+    crate_a = "0.1.0"
+    foo.path = "../foo"
+    bar = { workspace = true }
+
+    [dev-dependencies]
+    ignored_dev = "1.0"
+    """
+    let deps = ws_parse_cargo_deps(cargo)
+    assert deps.len() == 4
+    assert deps[0] == "rustc_span"
+    assert deps[1] == "crate_a"
+    assert deps[2] == "foo"
+    assert deps[3] == "bar"
+
+    let src = """
+    use rustc_span::{self, Span, Symbol, def_id::{DefId, LocalDefId as LId}};
+    use std::vec::Vec;
+    pub fn use_types(s: Span, d: DefId, l: LId) -> Span {
+        let _ = (d, l);
+        s
+    }
+    pub fn direct_path() -> u32 {
+        rustc_span::def_id::make_id()
+    }
+    """
+    let out = transpile_source(src, TranspileOptions {
+        namespace_name: "consumer",
+        dep_crates: ["rustc_span"],
+    })
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("s: rustc_span.Span")
+    assert out.code.contains("d: rustc_span.DefId")
+    assert out.code.contains("l: rustc_span.LocalDefId")
+    assert out.code.contains("-> rustc_span.Span")
+    assert out.code.contains("rustc_span.make_id()")
+}
+
+test "e2e multi crate cargo workspace blood check" {
+    provide { std.sys.Host } {
+        let base = "/tmp/r2b_wave18_ws_test"
+        let in_dir = "${base}/in"
+        let out_dir = "${base}/out"
+        let a_src = "${in_dir}/crate_a/src"
+        let b_src = "${in_dir}/crate_b/src"
+        std.sys.Fs.make_dir_all(a_src) catch { _ => {} }
+        std.sys.Fs.make_dir_all(b_src) catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[workspace]\nmembers = [\"crate_a\", \"crate_b\"]\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_a/Cargo.toml", "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\n") catch { _ => {} }
+        std.sys.write_text("${a_src}/lib.rs", "pub struct Span { pub lo: u32 }\npub fn make_span(x: u32) -> Span { Span { lo: x } }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crate_b/Cargo.toml", "[package]\nname = \"crate_b\"\nversion = \"0.1.0\"\n[dependencies]\ncrate_a = { path = \"../crate_a\" }\n") catch { _ => {} }
+        std.sys.write_text("${b_src}/lib.rs", "use crate_a::{Span, make_span};\npub fn run(x: u32) -> Span { make_span(x) }\n") catch { _ => {} }
+
+        let ws_rep = run_workspace(in_dir, out_dir, WorkspaceOptions {
+            namespace_name: "ws_root",
+            check: true,
+        }) catch { _ => { assert false; return } }
+        let ws_blood = std.sys.Fs.read_text("${out_dir}/workspace.blood") catch { _ => "" }
+        let pkg_b = std.sys.Fs.read_text("${out_dir}/crate_b/package.blood") catch { _ => "" }
+        assert ws_blood.contains("\"crate_a\"")
+        assert ws_blood.contains("\"crate_b\"")
+        assert pkg_b.contains("Dep { name: \"crate_a\", source: .Path { path: \"../crate_a\" } }")
+        assert ws_rep.check_ok
+    }
+}

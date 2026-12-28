@@ -428,19 +428,148 @@ priv fn dedup_workspace_code(
     out.to_str() catch { std.Malformed => code.clone() }
 }
 
-pub fn run_workspace(
+priv fn ws_sort_strs(mut xs: Vec<str>) {
+    let n = xs.len()
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if xs[j] < xs[i] {
+                let tmp = xs[i].clone()
+                xs[i] = xs[j].clone()
+                xs[j] = tmp
+            }
+        }
+    }
+}
+
+pub fn ws_parse_cargo_deps(cargo_toml: str) -> Vec<str> {
+    let deps: Vec<str> = []
+    let seen = Set.new<str>()
+    let in_deps = false
+    let lines = cargo_toml.lines()
+    for i in 0..lines.len() {
+        let t = lines[i].trim()
+        if t.is_empty() || t.starts_with("#") {
+            continue
+        }
+        if t.starts_with("[") && t.ends_with("]") {
+            in_deps = t == "[dependencies]"
+            continue
+        }
+        if !in_deps {
+            continue
+        }
+        let eq_pos = t.find("=") catch { NotFound => t.len() }
+        if eq_pos >= t.len() {
+            continue
+        }
+        let lhs_v: view str = t[0..eq_pos]
+        let lhs = lhs_v.trim()
+        let dot_pos = lhs.find(".") catch { NotFound => lhs.len() }
+        let name_v: view str = lhs[0..dot_pos]
+        let raw_name = name_v.trim()
+        if raw_name.is_empty() {
+            continue
+        }
+        let norm = raw_name.replace("-", "_")
+        if !seen.contains(norm) {
+            seen.insert(norm.clone())
+            deps.push(norm)
+        }
+    }
+    deps
+}
+
+priv fn ws_discover_workspace_members(root_dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let members: Vec<str> = []
+    if std.sys.Fs.exists(std.path.join(root_dir, "src"))? {
+        return members
+    }
+    let entries = std.sys.Fs.list(root_dir)?
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if name.starts_with(".") || name == "target" {
+            continue
+        }
+        let sub = std.path.join(root_dir, name)
+        let has_cargo = std.sys.Fs.exists(std.path.join(sub, "Cargo.toml"))?
+        let has_src = std.sys.Fs.exists(std.path.join(sub, "src"))?
+        if has_cargo && has_src {
+            members.push(name.clone())
+        }
+    }
+    ws_sort_strs(mut members)
+    members
+}
+
+priv fn ws_emit_package_blood(name: str, deps: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("Package {\n    name: \"")
+    out.push_str(name)
+    out.push_str("\"\n    version: \"0.1.0\"\n")
+    if !deps.is_empty() {
+        out.push_str("    deps: [\n")
+        for i in 0..deps.len() {
+            out.push_str("        Dep { name: \"")
+            out.push_str(deps[i])
+            out.push_str("\", source: .Path { path: \"../")
+            out.push_str(deps[i])
+            out.push_str("\" } }\n")
+        }
+        out.push_str("    ]\n")
+    }
+    out.push_str("}\n")
+    ws_bytes_str(move out)
+}
+
+priv fn ws_emit_workspace_blood(members: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("Workspace {\n    members: [\n")
+    for i in 0..members.len() {
+        out.push_str("        \"")
+        out.push_str(members[i])
+        out.push_str("\"\n")
+    }
+    out.push_str("    ]\n}\n")
+    ws_bytes_str(move out)
+}
+
+priv fn ws_run_blood_check(out_dir: str) -> (bool, str) needs { std.sys.Process } {
+    let cmd = std.sys.command("blood")
+    cmd.args = ["check"]
+    cmd.cwd = out_dir.clone()
+    let ok = true
+    let msg = try {
+        let cres = std.sys.Process.run(cmd)?
+        cres.stdout
+    } catch {
+        std.sys.Nonzero { .. } => {
+            ok = false
+            "blood check failed"
+        }
+        std.sys.IoError { .. } => {
+            ok = false
+            "blood check io error"
+        }
+    }
+    (ok, msg)
+}
+
+priv fn run_single_crate_into(
     input_path: str,
     out_dir: str,
+    pkg_name: str,
+    dep_crates: Vec<str>,
     opts: WorkspaceOptions,
-) -> WorkspaceReport needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    mut reports: Vec<WorkspaceFileReport>,
+    file_prefix: str,
+) -> (u64, u64, u64) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let (src_root, rel_files) = ws_discover_rs_files(input_path)?
     let out_src = std.path.join(out_dir, "src")
     std.sys.Fs.make_dir_all(out_src)?
 
-    let pkg_blood = "Package {\n    name: \"${opts.namespace_name}\"\n    version: \"0.1.0\"\n}\n"
+    let pkg_blood = ws_emit_package_blood(pkg_name, dep_crates.clone())
     std.sys.write_text(std.path.join(out_dir, "package.blood"), pkg_blood)?
 
-    let reports: Vec<WorkspaceFileReport> = []
     let total_translated: u64 = 0
     let total_blocked: u64 = 0
     let seen_fns = Set.new<str>()
@@ -455,14 +584,19 @@ pub fn run_workspace(
         let abs = std.path.join(src_root, rel)
         let raw_unit = ws_strip_rs_ext(rel.replace("/", "_"))
         let unit = ws_sanitize_unit_name(raw_unit)
-        let blood_rel = "src/${unit}.blood"
+        let blood_rel = if file_prefix.is_empty() {
+            "src/${unit}.blood"
+        } else {
+            "${file_prefix}/src/${unit}.blood"
+        }
         let blood_abs = std.path.join(out_src, "${unit}.blood")
         let src = std.sys.Fs.read_text(abs)?
         let t_opts = TranspileOptions {
-            namespace_name: opts.namespace_name.clone(),
+            namespace_name: pkg_name.clone(),
             emit_tests: opts.emit_tests,
             emit_docs: opts.emit_docs,
             strict: opts.strict,
+            dep_crates: dep_crates.clone(),
         }
         let result = transpile_source(move src, t_opts)
         let deduped = dedup_workspace_code(result.code, unit, mut seen_fns, mut seen_types, mut seen_consts)
@@ -485,7 +619,7 @@ pub fn run_workspace(
             unit: unit,
             rel_path: rel.clone(),
             blood_file: blood_rel,
-            blood_namespace: opts.namespace_name.clone(),
+            blood_namespace: pkg_name.clone(),
             translated_count: result.translated_count,
             blocked_count: result.blocked_count,
             parse_error_count: result.parse_errors.len(),
@@ -493,32 +627,90 @@ pub fn run_workspace(
             error: first_err,
         })
     }
+    (rel_files.len(), total_translated, total_blocked)
+}
+
+pub fn run_workspace(
+    input_path: str,
+    out_dir: str,
+    opts: WorkspaceOptions,
+) -> WorkspaceReport needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let ws_root = input_path.clone()
+    if input_path.ends_with("Cargo.toml") {
+        let content = std.sys.Fs.read_text(input_path)?
+        if content.contains("[workspace]") {
+            ws_root = std.path.parent(input_path) catch { NotFound { .. } => "." }
+        }
+    }
+    let members = ws_discover_workspace_members(ws_root)?
+    if !members.is_empty() {
+        std.sys.Fs.make_dir_all(out_dir)?
+        let member_set = Set.new<str>()
+        let member_pkgs: Vec<str> = []
+        for i in 0..members.len() {
+            let pkg = ws_sanitize_unit_name(members[i])
+            member_set.insert(pkg.clone())
+            member_pkgs.push(pkg)
+        }
+        let reports: Vec<WorkspaceFileReport> = []
+        let total_files: u64 = 0
+        let total_translated: u64 = 0
+        let total_blocked: u64 = 0
+        for i in 0..members.len() {
+            let mdir = members[i]
+            let mpkg = member_pkgs[i].clone()
+            let mabs = std.path.join(ws_root, mdir)
+            let cargo_path = std.path.join(mabs, "Cargo.toml")
+            let cargo_txt = std.sys.Fs.read_text(cargo_path)?
+            let raw_deps = ws_parse_cargo_deps(cargo_txt)
+            let sibling_deps: Vec<str> = []
+            for j in 0..raw_deps.len() {
+                let d = raw_deps[j]
+                if d != mpkg && member_set.contains(d) {
+                    sibling_deps.push(d.clone())
+                }
+            }
+            let mout = std.path.join(out_dir, mpkg)
+            let (mf, mt, mb) = run_single_crate_into(mabs, mout, mpkg.clone(), sibling_deps, opts, mut reports, mpkg)?
+            total_files += mf
+            total_translated += mt
+            total_blocked += mb
+        }
+        std.sys.write_text(std.path.join(out_dir, "workspace.blood"), ws_emit_workspace_blood(member_pkgs))?
+        let check_ok = true
+        let check_output = ""
+        if opts.check {
+            let (ok, msg) = ws_run_blood_check(out_dir)
+            check_ok = ok
+            check_output = msg
+        }
+        let report = WorkspaceReport {
+            files: move reports,
+            total_files: total_files,
+            total_translated: total_translated,
+            total_blocked: total_blocked,
+            check_ok: check_ok,
+            check_output: check_output,
+        }
+        std.sys.write_text(std.path.join(out_dir, "translation.json"), format_workspace_report_json(report))?
+        return report
+    }
+
+    let empty_deps: Vec<str> = []
+    let reports: Vec<WorkspaceFileReport> = []
+    let (total_files, total_translated, total_blocked) = run_single_crate_into(input_path, out_dir, opts.namespace_name.clone(), empty_deps, opts, mut reports, "")?
 
     let check_ok: bool = true
     let check_output: str = ""
     if opts.check {
-        let cmd = std.sys.command("blood")
-        cmd.args = ["check"]
-        cmd.cwd = out_dir.clone()
-        let msg = try {
-            let cres = std.sys.Process.run(cmd)?
-            cres.stdout
-        } catch {
-            std.sys.Nonzero { .. } => {
-                check_ok = false
-                "blood check failed"
-            }
-            std.sys.IoError { .. } => {
-                check_ok = false
-                "blood check io error"
-            }
-        }
+        let (ok, msg) = ws_run_blood_check(out_dir)
+        check_ok = ok
         check_output = msg
     }
 
     let report = WorkspaceReport {
         files: move reports,
-        total_files: rel_files.len(),
+        total_files: total_files,
         total_translated: total_translated,
         total_blocked: total_blocked,
         check_ok: check_ok,

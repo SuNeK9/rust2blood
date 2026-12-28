@@ -1118,12 +1118,23 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
             }
             if i == 0 && parts[i] == "Self" && !ctx.current_self_ty.is_empty() {
                 ctx.out.push_str(ctx.current_self_ty)
+            } else if i == 0 && ctx.dep_crates.contains(parts[0].replace("-", "_")) {
+                ctx.out.push_str(collapse_dep_crate_path(ctx, converted))
+                return
+            } else if i == 0 {
+                if ctx.dep_imports.get_view(parts[0]) is .Some(qname) {
+                    ctx.out.push_str(qname)
+                } else {
+                    ctx.out.push_str(escape_blood_ident(parts[i]))
+                }
             } else {
                 ctx.out.push_str(escape_blood_ident(parts[i]))
             }
         }
     } else {
         if ctx.wildcard_enum_variants.get_view(raw) is .Some(qname) {
+            ctx.out.push_str(qname)
+        } else if ctx.dep_imports.get_view(raw) is .Some(qname) {
             ctx.out.push_str(qname)
         } else {
             ctx.out.push_str(escape_blood_ident(raw))
@@ -1834,16 +1845,28 @@ priv fn emit_struct_lit(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, path: Span
         // Resolve `Self::Variant` / `Enum::Variant` without mapping variant names like `String` to `str`.
         let converted = praw.replace("::", ".")
         let parts = converted.split(".")
-        for i in 0..parts.len() {
-            if i > 0 {
-                ctx.out.push_byte('.')
-            }
-            if i == 0 && parts[i] == "Self" && !ctx.current_self_ty.is_empty() {
-                ctx.out.push_str(ctx.current_self_ty)
-            } else {
-                ctx.out.push_str(escape_blood_ident(parts[i]))
+        if parts.len() >= 1 && ctx.dep_crates.contains(parts[0].replace("-", "_")) {
+            ctx.out.push_str(collapse_dep_crate_path(ctx, converted))
+        } else {
+            for i in 0..parts.len() {
+                if i > 0 {
+                    ctx.out.push_byte('.')
+                }
+                if i == 0 && parts[i] == "Self" && !ctx.current_self_ty.is_empty() {
+                    ctx.out.push_str(ctx.current_self_ty)
+                } else if i == 0 {
+                    if ctx.dep_imports.get_view(parts[0]) is .Some(qname) {
+                        ctx.out.push_str(qname)
+                    } else {
+                        ctx.out.push_str(escape_blood_ident(parts[i]))
+                    }
+                } else {
+                    ctx.out.push_str(escape_blood_ident(parts[i]))
+                }
             }
         }
+    } else if ctx.dep_imports.get_view(praw) is .Some(qname) {
+        ctx.out.push_str(qname)
     } else {
         ctx.out.push_str(escape_blood_ident(praw))
     }

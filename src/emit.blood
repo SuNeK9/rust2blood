@@ -5,6 +5,7 @@ pub struct TranspileOptions {
     pub emit_tests: bool = true
     pub emit_docs: bool = true
     pub strict: bool = false
+    pub dep_crates: Vec<str> = []
 }
 
 pub struct FnReport {
@@ -48,6 +49,8 @@ pub struct EmitCtx {
     pub emitted_consts: Set<str>
     pub fn_bound_substs: Map<str, str>
     pub wildcard_enum_variants: Map<str, str>
+    pub dep_crates: Set<str>
+    pub dep_imports: Map<str, str>
     pub static_assert_counter: u64
     pub self_ident: str
     pub return_as_break: bool
@@ -55,6 +58,13 @@ pub struct EmitCtx {
 }
 
 pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
+    let dep_set = Set.new<str>()
+    let dep_vec: Vec<str> = []
+    for i in 0..opts.dep_crates.len() {
+        let dc = opts.dep_crates[i].replace("-", "_")
+        dep_set.insert(dc.clone())
+        dep_vec.push(dc)
+    }
     EmitCtx {
         out: std.bytes.Bytes.with_capacity(4096)
         indent: 0
@@ -75,6 +85,8 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         emitted_consts: Set.new<str>()
         fn_bound_substs: Map.new<str, str>()
         wildcard_enum_variants: Map.new<str, str>()
+        dep_crates: dep_set
+        dep_imports: Map.new<str, str>()
         static_assert_counter: 0
         self_ident: "val"
         return_as_break: false
@@ -83,6 +95,7 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
             emit_tests: opts.emit_tests
             emit_docs: opts.emit_docs
             strict: opts.strict
+            dep_crates: dep_vec
         }
     }
 }
@@ -223,9 +236,9 @@ pub fn EmitCtx.emit_type(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty_id: u3
     if mapped == "Self" && !ctx.current_self_ty.is_empty() {
         ctx.out.push_str(ctx.current_self_ty)
     } else if !ctx.current_self_ty.is_empty() && mapped.contains("Self") {
-        ctx.out.push_str(replace_self_ty(mapped, ctx.current_self_ty))
+        ctx.out.push_str(qualify_dep_ident(ctx, replace_self_ty(mapped, ctx.current_self_ty)))
     } else {
-        ctx.out.push_str(mapped)
+        ctx.out.push_str(qualify_dep_ident(ctx, mapped))
     }
 }
 
@@ -1337,7 +1350,7 @@ priv fn emit_param_list(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, params: Id
                 } else {
                     bty
                 }
-                let final_ty = strip_lifetimes_in_bound(mapped_bty)
+                let final_ty = qualify_dep_ident(ctx, strip_lifetimes_in_bound(mapped_bty))
                 let is_ref = if p.ty != NO_ID && p.ty.to_u64() < ast.tys.len() {
                     ast.tys[p.ty.to_u64()].kind is .Ref { is_mut: _, inner: _ }
                 } else {
@@ -1637,7 +1650,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     ctx.current_fn_has_fail = !sig_fails.is_empty()
     ctx.blocked_reason = ""
     let ret_str = if fn_d.ret_ty != NO_ID {
-        let r = strip_lifetimes_in_bound(map_rust_type(ast, sema, fn_d.ret_ty))
+        let r = qualify_dep_ident(ctx, strip_lifetimes_in_bound(map_rust_type(ast, sema, fn_d.ret_ty)))
         if r == "Self" && !owner_ty.is_empty() {
             owner_ty.clone()
         } else if !owner_ty.is_empty() && r.contains("Self") {
@@ -1978,10 +1991,188 @@ priv fn collect_ctx_items(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, item_id:
                         }
                     }
                 }
+                if !ctx.dep_crates.is_empty() {
+                    register_use_dep_imports(mut ctx, sema, ut)
+                }
             }
         }
         _ => {}
     }
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn is_local_symbol(sema: SemaResult, name: str) -> bool {
+    sema.structs.contains_str(name)
+        || sema.enums.contains_str(name)
+        || sema.consts.contains_str(name)
+        || sema.fn_sigs.contains_str(name)
+}
+
+priv fn parse_use_tree_into(mut ctx: EmitCtx, sema: SemaResult, prefix: str, tree: str, root_crate: str) {
+    let t = tree.trim()
+    if t.is_empty() || t == "*" {
+        return
+    }
+    let lb = t.find("{") catch { NotFound => t.len() }
+    if lb < t.len() {
+        let head_v: view str = t[0..lb]
+        let head = head_v.trim()
+        if head.ends_with("::") {
+            let hv: view str = head[0..(head.len() - 2)]
+            head = hv.trim()
+        }
+        let next_prefix = if prefix.is_empty() {
+            head.clone()
+        } else if head.is_empty() {
+            prefix.clone()
+        } else {
+            "${prefix}::${head}"
+        }
+        let rb = t.len()
+        let depth: u64 = 0
+        for i in lb..t.len() {
+            let b = t.byte(i)
+            if b == '{' { depth += 1 }
+            else if b == '}' {
+                if depth > 0 { depth -= 1 }
+                if depth == 0 {
+                    rb = i
+                    break
+                }
+            }
+        }
+        if rb > lb {
+            let inner_v: view str = t[(lb + 1)..rb]
+            let inner = inner_v.to_owned()
+            let sub_depth: u64 = 0
+            let start: u64 = 0
+            for i in 0..inner.len() {
+                let b = inner.byte(i)
+                if b == '{' { sub_depth += 1 }
+                else if b == '}' && sub_depth > 0 { sub_depth -= 1 }
+                else if b == ',' && sub_depth == 0 {
+                    let part_v: view str = inner[start..i]
+                    parse_use_tree_into(mut ctx, sema, next_prefix, part_v.trim(), root_crate)
+                    start = i + 1
+                }
+            }
+            if start < inner.len() {
+                let tail_v: view str = inner[start..inner.len()]
+                parse_use_tree_into(mut ctx, sema, next_prefix, tail_v.trim(), root_crate)
+            }
+        }
+        return
+    }
+    let as_pos = t.find(" as ") catch { NotFound => t.len() }
+    let orig_part = if as_pos < t.len() {
+        let v: view str = t[0..as_pos]
+        v.trim()
+    } else {
+        t
+    }
+    let alias_part = if as_pos < t.len() {
+        let v: view str = t[(as_pos + 4)..t.len()]
+        v.trim()
+    } else {
+        ""
+    }
+    if orig_part == "self" || orig_part == "*" || orig_part.ends_with("::*") {
+        return
+    }
+    let full = if prefix.is_empty() { orig_part.clone() } else { "${prefix}::${orig_part}" }
+    let orig_name = strip_self_prefix(full)
+    if orig_name.is_empty() || orig_name == "*" || orig_name == "self" {
+        return
+    }
+    let local_name = if !alias_part.is_empty() && alias_part != "_" { alias_part.clone() } else { orig_name.clone() }
+    if !is_local_symbol(sema, local_name) {
+        ctx.dep_imports.insert(local_name, "${root_crate}.${escape_blood_ident(orig_name)}")
+    }
+}
+
+priv fn register_use_dep_imports(mut ctx: EmitCtx, sema: SemaResult, use_path: str) {
+    let t = use_path.trim()
+    if t.starts_with("::") {
+        let v: view str = t[2..t.len()]
+        t = v.trim()
+    }
+    let sep = t.find("::") catch { NotFound => t.len() }
+    if sep >= t.len() {
+        return
+    }
+    let root_v: view str = t[0..sep]
+    let root = root_v.trim().replace("-", "_")
+    if root == "std" || root == "core" || root == "alloc" || root == "self" || root == "super" || root == "crate" {
+        return
+    }
+    if !ctx.dep_crates.contains(root) {
+        return
+    }
+    let rest_v: view str = t[(sep + 2)..t.len()]
+    parse_use_tree_into(mut ctx, sema, "", rest_v.trim(), root)
+}
+
+pub fn qualify_dep_ident(ctx: EmitCtx, raw: str) -> str {
+    if ctx.dep_imports.is_empty() || raw.is_empty() {
+        return raw.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 16)
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let b = raw.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' {
+            let prev_dot = i > 0 && raw.byte(i - 1) == '.'
+            let j = i + 1
+            while j < n && is_ident_byte(raw.byte(j)) {
+                j += 1
+            }
+            let tok_v: view str = raw[i..j]
+            let tok = tok_v.to_owned()
+            let next_single_colon = j < n && raw.byte(j) == ':' && !(j + 1 < n && raw.byte(j + 1) == ':')
+            if !prev_dot && !next_single_colon {
+                if ctx.dep_imports.get_view(tok) is .Some(qname) {
+                    out.push_str(qname)
+                    i = j
+                    continue
+                }
+            }
+            out.push_str(tok)
+            i = j
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() catch { std.Malformed => raw.clone() }
+}
+
+pub fn collapse_dep_crate_path(ctx: EmitCtx, dot_path: str) -> str {
+    let parts = dot_path.split(".")
+    if parts.len() < 3 {
+        return dot_path.clone()
+    }
+    let root = parts[0].replace("-", "_")
+    if !ctx.dep_crates.contains(root) {
+        return dot_path.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(dot_path.len())
+    out.push_str(root)
+    let skip_lower = true
+    for i in 1..parts.len() {
+        let seg = parts[i]
+        let is_last = i + 1 == parts.len()
+        if skip_lower && !is_last && !seg.is_empty() && seg.byte(0) >= 'a' && seg.byte(0) <= 'z' {
+            continue
+        }
+        skip_lower = false
+        out.push_byte('.')
+        out.push_str(escape_blood_ident(seg))
+    }
+    out.to_str() catch { std.Malformed => dot_path.clone() }
 }
 
 pub fn transpile_ast(ast: Ast, opts: TranspileOptions) -> TranspileOutput {
