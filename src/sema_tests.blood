@@ -1,0 +1,437 @@
+namespace rust2blood
+
+priv fn make_span(src: str, needle: str) -> Span {
+    let idx = src.find(needle) catch { _ => 0 }
+    Span { start: idx.to_u32(), end: (idx + needle.len()).to_u32() }
+}
+
+priv fn push_path_ty(mut ast: Ast, path_str: str) -> u32 {
+    let sp = make_span(ast.src, path_str)
+    ast.push_ty(Ty { kind: .Path { path: sp, args: empty_range() }, span: sp })
+}
+
+priv fn push_generic_path_ty(mut ast: Ast, path_str: str, arg_ids: Vec<u32>) -> u32 {
+    let sp = make_span(ast.src, path_str)
+    let args = ast.push_ids(arg_ids)
+    ast.push_ty(Ty { kind: .Path { path: sp, args }, span: sp })
+}
+
+test "escape_blood_ident escapes keywords and strips r#" {
+    assert(escape_blood_ident("region") == "r#region")
+    assert(escape_blood_ident("needs") == "r#needs")
+    assert(escape_blood_ident("fails") == "r#fails")
+    assert(escape_blood_ident("from") == "r#from")
+    assert(escape_blood_ident("test") == "r#test")
+    assert(escape_blood_ident("r#type") == "type")
+    assert(escape_blood_ident("r#view") == "r#view")
+    assert(escape_blood_ident("count") == "count")
+    assert(is_blood_keyword("recur"))
+    assert(!is_blood_keyword("foo"))
+}
+
+test "numeric and abi type predicates" {
+    assert(is_numeric_blood_type("i32"))
+    assert(is_numeric_blood_type("u64"))
+    assert(is_numeric_blood_type("f64"))
+    assert(!is_numeric_blood_type("bool"))
+    assert(!is_numeric_blood_type("str"))
+    assert(is_signed_int_blood_type("i8"))
+    assert(!is_signed_int_blood_type("u8"))
+    assert(is_unsigned_int_blood_type("u16"))
+    assert(is_float_blood_type("f32"))
+    assert(is_abi_numeric_type("bool"))
+    assert(last_path_segment("std::collections::HashMap") == "HashMap")
+    assert(last_path_segment("Vec") == "Vec")
+}
+
+test "map_rust_type handles primitives, collections, refs, tuples, and aliases" {
+    let src = "i32 usize u128 str String Vec HashMap BTreeMap HashSet Option Result Box MyId"
+    let ast = Ast.new(src)
+    let sema = SemaResult.new()
+
+    let t_i32 = push_path_ty(mut ast, "i32")
+    let t_usize = push_path_ty(mut ast, "usize")
+    let t_u128 = push_path_ty(mut ast, "u128")
+    let t_str = push_path_ty(mut ast, "str")
+    let t_string = push_path_ty(mut ast, "String")
+
+    assert(map_rust_type(ast, sema, t_i32) == "i32")
+    assert(map_rust_type(ast, sema, t_usize) == "u64")
+    assert(map_rust_type(ast, sema, t_u128) == "u64")
+    assert(map_rust_type(ast, sema, t_str) == "str")
+    assert(map_rust_type(ast, sema, t_string) == "str")
+
+    let t_vec = push_generic_path_ty(mut ast, "Vec", [t_i32])
+    let t_map = push_generic_path_ty(mut ast, "HashMap", [t_string, t_usize])
+    let t_btree = push_generic_path_ty(mut ast, "BTreeMap", [t_string, t_i32])
+    let t_set = push_generic_path_ty(mut ast, "HashSet", [t_i32])
+    let t_opt = push_generic_path_ty(mut ast, "Option", [t_str])
+    let t_res = push_generic_path_ty(mut ast, "Result", [t_i32, t_string])
+    let t_box = push_generic_path_ty(mut ast, "Box", [t_i32])
+
+    assert(map_rust_type(ast, sema, t_vec) == "Vec<i32>")
+    assert(map_rust_type(ast, sema, t_map) == "Map<str, u64>")
+    assert(map_rust_type(ast, sema, t_btree) == "std.OrderedMap<str, i32>")
+    assert(map_rust_type(ast, sema, t_set) == "Set<i32>")
+    assert(map_rust_type(ast, sema, t_opt) == "Option<str>")
+    assert(map_rust_type(ast, sema, t_res) == "Result<i32, str>")
+    assert(map_rust_type(ast, sema, t_box) == "i32")
+
+    // Reference & slice mapping
+    let sp_str = make_span(ast.src, "str")
+    let t_ref_str = ast.push_ty(Ty { kind: .Ref { is_mut: false, inner: t_str }, span: sp_str })
+    assert(map_rust_type(ast, sema, t_ref_str) == "str")
+    let t_slice = ast.push_ty(Ty { kind: .Slice { elem: t_i32 }, span: sp_str })
+    let t_ref_slice = ast.push_ty(Ty { kind: .Ref { is_mut: false, inner: t_slice }, span: sp_str })
+    assert(map_rust_type(ast, sema, t_ref_slice) == "[i32]")
+
+    // Tuple mapping
+    let tup_args = ast.push_ids([t_i32, t_string])
+    let t_tup = ast.push_ty(Ty { kind: .Tuple { elems: tup_args }, span: sp_str })
+    assert(map_rust_type(ast, sema, t_tup) == "(i32, str)")
+
+    // Type alias resolution
+    sema.type_aliases.insert("MyId", t_usize)
+    let t_alias = push_path_ty(mut ast, "MyId")
+    assert(map_rust_type(ast, sema, t_alias) == "u64")
+}
+
+test "analyze_ast handles structs, enums with discriminants, and copy propagation" {
+    let src = "Point Color Red Green Blue x y i32 u128 10 11"
+    let ast = Ast.new(src)
+
+    let t_i32 = push_path_ty(mut ast, "i32")
+    let f_x = FieldDef {
+        vis: .Pub
+        name: make_span(ast.src, "x")
+        ty: t_i32
+        span: make_span(ast.src, "x")
+    }
+    let f_y = FieldDef {
+        vis: .Pub
+        name: make_span(ast.src, "y")
+        ty: t_i32
+        span: make_span(ast.src, "y")
+    }
+    let fid_x = ast.fields.len().to_u32()
+    ast.fields.push(f_x)
+    let fid_y = ast.fields.len().to_u32()
+    ast.fields.push(f_y)
+    let f_range = ast.push_ids([fid_x, fid_y])
+
+    let s_decl = StructDecl {
+        vis: .Pub
+        derives: empty_derives()
+        name: make_span(ast.src, "Point")
+        generics: empty_range()
+        is_tuple: false
+        is_unit: false
+        fields: f_range
+        doc: Span { start: 0, end: 0 }
+        span: make_span(ast.src, "Point")
+    }
+    let sid = ast.structs.len().to_u32()
+    ast.structs.push(s_decl)
+    let s_item = ast.push_item(Item { kind: .Struct(sid), span: s_decl.span })
+    ast.root_items.push(s_item)
+
+    // Fieldless enum with explicit discriminant 10 on Red -> Green=11
+    let e_ten = ast.push_expr(Expr {
+        kind: .IntLit { span: make_span(ast.src, "10") }
+        span: make_span(ast.src, "10")
+    })
+    let v_red = VariantDef {
+        name: make_span(ast.src, "Red")
+        shape: .Unit
+        discr: e_ten
+        span: make_span(ast.src, "Red")
+    }
+    let v_green = VariantDef {
+        name: make_span(ast.src, "Green")
+        shape: .Unit
+        discr: NO_ID
+        span: make_span(ast.src, "Green")
+    }
+    let vid0 = ast.variants.len().to_u32()
+    ast.variants.push(v_red)
+    let vid1 = ast.variants.len().to_u32()
+    ast.variants.push(v_green)
+    let v_range = ast.push_ids([vid0, vid1])
+
+    let e_decl = EnumDecl {
+        vis: .Pub
+        derives: empty_derives()
+        name: make_span(ast.src, "Color")
+        generics: empty_range()
+        variants: v_range
+        doc: Span { start: 0, end: 0 }
+        span: make_span(ast.src, "Color")
+    }
+    let eid = ast.enums.len().to_u32()
+    ast.enums.push(e_decl)
+    let e_item = ast.push_item(Item { kind: .Enum(eid), span: e_decl.span })
+    ast.root_items.push(e_item)
+
+    let sema = analyze_ast(ast)
+    assert(is_copy_type(sema, "Point"))
+    assert(is_copy_type(sema, "Color"))
+
+    let col_opt = sema.enums.get_view("Color")
+    assert(col_opt is .Some(_))
+    if col_opt is .Some(col) {
+        assert(col.is_fieldless)
+        assert(col.discrs.lookup("Red") == .Some(10))
+        assert(col.discrs.lookup("Green") == .Some(11))
+    }
+}
+
+test "analyze_ast propagates needs_stdio transitively and detects mut_indices" {
+    let src = "caller helper println x y i64"
+    let ast = Ast.new(src)
+    let t_i64 = push_path_ty(mut ast, "i64")
+
+    // helper(mut x: i64) { println!() }
+    let p_x = Param {
+        kind: .Normal
+        is_mut: true
+        pat: NO_ID
+        name: make_span(ast.src, "x")
+        ty: t_i64
+        span: make_span(ast.src, "x")
+    }
+    let pid_x = ast.params.len().to_u32()
+    ast.params.push(p_x)
+    let helper_params = ast.push_ids([pid_x])
+    let println_call = ast.push_expr(Expr {
+        kind: .MacroCall {
+            name: make_span(ast.src, "println")
+            body_start: 0
+            body_end: 0
+            args: empty_range()
+        }
+        span: make_span(ast.src, "println")
+    })
+    let helper_fn = FnDecl {
+        vis: .Pub
+        derives: empty_derives()
+        is_const: false
+        is_unsafe: false
+        is_async: false
+        is_extern: false
+        name: make_span(ast.src, "helper")
+        generics: empty_range()
+        params: helper_params
+        ret_ty: t_i64
+        body: println_call
+        doc: Span { start: 0, end: 0 }
+        span: make_span(ast.src, "helper")
+    }
+    let fid_helper = ast.fns.len().to_u32()
+    ast.fns.push(helper_fn)
+    ast.root_items.push(ast.push_item(Item { kind: .Fn(fid_helper), span: helper_fn.span }))
+
+    // caller(y: i64) -> i64 { helper(y) }
+    let p_y = Param {
+        kind: .Normal
+        is_mut: false
+        pat: NO_ID
+        name: make_span(ast.src, "y")
+        ty: t_i64
+        span: make_span(ast.src, "y")
+    }
+    let pid_y = ast.params.len().to_u32()
+    ast.params.push(p_y)
+    let caller_params = ast.push_ids([pid_y])
+    let callee_path = ast.push_expr(Expr {
+        kind: .Path { path: make_span(ast.src, "helper"), turbofish: empty_range() }
+        span: make_span(ast.src, "helper")
+    })
+    let arg_y = ast.push_expr(Expr {
+        kind: .Path { path: make_span(ast.src, "y"), turbofish: empty_range() }
+        span: make_span(ast.src, "y")
+    })
+    let call_args = ast.push_ids([arg_y])
+    let call_expr = ast.push_expr(Expr {
+        kind: .Call { callee: callee_path, args: call_args }
+        span: make_span(ast.src, "helper")
+    })
+    let caller_fn = FnDecl {
+        vis: .Pub
+        derives: empty_derives()
+        is_const: false
+        is_unsafe: false
+        is_async: false
+        is_extern: false
+        name: make_span(ast.src, "caller")
+        generics: empty_range()
+        params: caller_params
+        ret_ty: t_i64
+        body: call_expr
+        doc: Span { start: 0, end: 0 }
+        span: make_span(ast.src, "caller")
+    }
+    let fid_caller = ast.fns.len().to_u32()
+    ast.fns.push(caller_fn)
+    ast.root_items.push(ast.push_item(Item { kind: .Fn(fid_caller), span: caller_fn.span }))
+
+    let sema = analyze_ast(ast)
+    assert(sema.uses_stdio)
+
+    if sema.fn_sigs.get_view("helper") is .Some(hs) {
+        assert(hs.needs_stdio)
+        assert(hs.is_abi_numeric)
+        assert(hs.mut_indices.len() == 1)
+        assert(hs.mut_indices[0] == 0)
+    } else {
+        assert(false)
+    }
+
+    if sema.fn_sigs.get_view("caller") is .Some(cs) {
+        assert(cs.needs_stdio)
+        assert(cs.mut_indices.len() == 0)
+    } else {
+        assert(false)
+    }
+}
+
+test "infer_expr_type handles literals, casts, locals, and std methods" {
+    let src = "42u32 3.5f32 'a' true \"hi\" items len f64"
+    let ast = Ast.new(src)
+    let sema = SemaResult.new()
+    let locals: Map<str, str> = Map.new<str, str>()
+    locals.insert("items", "Vec<i32>")
+
+    let e_int = ast.push_expr(Expr { kind: .IntLit { span: make_span(ast.src, "42u32") }, span: make_span(ast.src, "42u32") })
+    let e_flt = ast.push_expr(Expr { kind: .FloatLit { span: make_span(ast.src, "3.5f32") }, span: make_span(ast.src, "3.5f32") })
+    let e_chr = ast.push_expr(Expr { kind: .CharLit { span: make_span(ast.src, "'a'") }, span: make_span(ast.src, "'a'") })
+    let e_bool = ast.push_expr(Expr { kind: .BoolLit { val: true }, span: make_span(ast.src, "true") })
+    let e_str = ast.push_expr(Expr { kind: .StrLit { span: make_span(ast.src, "\"hi\""), is_raw: false }, span: make_span(ast.src, "\"hi\"") })
+    let e_items = ast.push_expr(Expr { kind: .Path { path: make_span(ast.src, "items"), turbofish: empty_range() }, span: make_span(ast.src, "items") })
+    let e_len = ast.push_expr(Expr {
+        kind: .MethodCall {
+            receiver: e_items
+            method: make_span(ast.src, "len")
+            turbofish: empty_range()
+            args: empty_range()
+        }
+        span: make_span(ast.src, "len")
+    })
+    let t_f64 = push_path_ty(mut ast, "f64")
+    let e_cast = ast.push_expr(Expr { kind: .Cast { expr: e_int, ty: t_f64 }, span: make_span(ast.src, "f64") })
+
+    assert(infer_expr_type(ast, sema, locals, e_int) == "u32")
+    assert(infer_expr_type(ast, sema, locals, e_flt) == "f32")
+    assert(infer_expr_type(ast, sema, locals, e_chr) == "u32")
+    assert(infer_expr_type(ast, sema, locals, e_bool) == "bool")
+    assert(infer_expr_type(ast, sema, locals, e_str) == "str")
+    assert(infer_expr_type(ast, sema, locals, e_items) == "Vec<i32>")
+    assert(infer_expr_type(ast, sema, locals, e_len) == "u64")
+    assert(infer_expr_type(ast, sema, locals, e_cast) == "f64")
+}
+
+test "analyze_ast detects wide ints, ordered maps, and impl method signatures" {
+    let src = "Counter count inc BTreeMap u128 str i64 self"
+    let ast = Ast.new(src)
+    let t_u128 = push_path_ty(mut ast, "u128")
+    let t_str = push_path_ty(mut ast, "str")
+    let t_i64 = push_path_ty(mut ast, "i64")
+    let t_btree = push_generic_path_ty(mut ast, "BTreeMap", [t_str, t_u128])
+
+    let f_count = FieldDef {
+        vis: .Pub
+        name: make_span(ast.src, "count")
+        ty: t_btree
+        span: make_span(ast.src, "count")
+    }
+    let fid = ast.fields.len().to_u32()
+    ast.fields.push(f_count)
+    let s_decl = StructDecl {
+        vis: .Pub
+        derives: empty_derives()
+        name: make_span(ast.src, "Counter")
+        generics: empty_range()
+        is_tuple: false
+        is_unit: false
+        fields: ast.push_ids([fid])
+        doc: Span { start: 0, end: 0 }
+        span: make_span(ast.src, "Counter")
+    }
+    let sid = ast.structs.len().to_u32()
+    ast.structs.push(s_decl)
+    ast.root_items.push(ast.push_item(Item { kind: .Struct(sid), span: s_decl.span }))
+
+    // impl Counter { pub fn inc(&mut self, delta: i64) -> i64 { delta } }
+    let p_self = Param {
+        kind: .SelfMutRef
+        is_mut: true
+        pat: NO_ID
+        name: make_span(ast.src, "self")
+        ty: NO_ID
+        span: make_span(ast.src, "self")
+    }
+    let p_delta = Param {
+        kind: .Normal
+        is_mut: false
+        pat: NO_ID
+        name: make_span(ast.src, "delta")
+        ty: t_i64
+        span: make_span(ast.src, "count")
+    }
+    let pid0 = ast.params.len().to_u32()
+    ast.params.push(p_self)
+    let pid1 = ast.params.len().to_u32()
+    ast.params.push(p_delta)
+    let m_decl = FnDecl {
+        vis: .Pub
+        derives: empty_derives()
+        is_const: false
+        is_unsafe: false
+        is_async: false
+        is_extern: false
+        name: make_span(ast.src, "inc")
+        generics: empty_range()
+        params: ast.push_ids([pid0, pid1])
+        ret_ty: t_i64
+        body: NO_ID
+        doc: Span { start: 0, end: 0 }
+        span: make_span(ast.src, "inc")
+    }
+    let mfid = ast.fns.len().to_u32()
+    ast.fns.push(m_decl)
+    let m_item = ast.push_item(Item { kind: .Fn(mfid), span: m_decl.span })
+    let t_counter = push_path_ty(mut ast, "Counter")
+    let im_decl = ImplDecl {
+        generics: empty_range()
+        trait_path: Span { start: 0, end: 0 }
+        target_ty: t_counter
+        items: ast.push_ids([m_item])
+        span: make_span(ast.src, "Counter")
+    }
+    let iid = ast.impls.len().to_u32()
+    ast.impls.push(im_decl)
+    ast.root_items.push(ast.push_item(Item { kind: .Impl(iid), span: im_decl.span }))
+
+    let sema = analyze_ast(ast)
+    assert(sema.uses_wide_int)
+    assert(sema.uses_ordered_map)
+    assert(!is_copy_type(sema, "Counter"))
+
+    if sema.method_sigs.get_view("Counter.inc") is .Some(ms) {
+        assert(ms.is_method)
+        assert(ms.owner_type == "Counter")
+        assert(ms.self_kind == .SelfMutRef)
+        assert(ms.param_types.len() == 1)
+        assert(ms.mut_indices.len() == 0)
+        assert(ms.ret_type == "i64")
+        assert(!ms.is_abi_numeric)
+    } else {
+        assert(false)
+    }
+
+    let locals: Map<str, str> = Map.new<str, str>()
+    let e_self = ast.push_expr(Expr {
+        kind: .Path { path: make_span(ast.src, "self"), turbofish: empty_range() }
+        span: make_span(ast.src, "self")
+    })
+    assert(infer_expr_type_in(ast, sema, locals, "Counter", e_self) == "Counter")
+}

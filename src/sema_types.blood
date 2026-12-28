@@ -1,0 +1,364 @@
+namespace rust2blood
+
+/// Metadata for a analyzed Rust struct definition.
+pub struct StructInfo {
+    pub name: str
+    pub fields: Vec<str>
+    pub field_types: Vec<str>
+    pub is_tuple: bool
+    pub is_unit: bool
+    pub is_copy: bool
+    pub is_eq: bool
+    pub has_generics: bool
+}
+
+/// Metadata for an analyzed Rust enum definition.
+pub struct EnumInfo {
+    pub name: str
+    pub is_copy: bool
+    pub is_eq: bool
+    pub is_fieldless: bool
+    pub has_generics: bool
+    pub variants: Vec<str>
+    pub discrs: Map<str, i64>
+}
+
+/// Metadata for an analyzed Rust const or static item.
+pub struct ConstInfo {
+    pub name: str
+    pub blood_ty: str
+    pub is_static: bool
+}
+
+/// Signature metadata for a Rust free function or impl method.
+pub struct FnSigInfo {
+    pub rust_name: str
+    pub blood_name: str
+    pub param_types: Vec<str>
+    pub mut_indices: Vec<u32>
+    pub ret_type: str
+    pub needs_stdio: bool
+    pub needs_env: bool
+    pub fails_types: Vec<str>
+    pub is_pub: bool
+    pub is_method: bool
+    pub self_kind: ParamKind
+    pub owner_type: str
+    pub is_abi_numeric: bool
+}
+
+/// Result of semantic analysis over a parsed Rust AST.
+pub struct SemaResult {
+    pub structs: Map<str, StructInfo>
+    pub enums: Map<str, EnumInfo>
+    pub type_aliases: Map<str, u32>
+    pub consts: Map<str, ConstInfo>
+    pub fn_sigs: Map<str, FnSigInfo>
+    pub method_sigs: Map<str, FnSigInfo>
+    pub uses_wide_int: bool
+    pub uses_ordered_map: bool
+    pub uses_stdio: bool
+    pub uses_env: bool
+}
+
+pub fn SemaResult.new() -> SemaResult {
+    SemaResult {
+        structs: Map.new<str, StructInfo>()
+        enums: Map.new<str, EnumInfo>()
+        type_aliases: Map.new<str, u32>()
+        consts: Map.new<str, ConstInfo>()
+        fn_sigs: Map.new<str, FnSigInfo>()
+        method_sigs: Map.new<str, FnSigInfo>()
+        uses_wide_int: false
+        uses_ordered_map: false
+        uses_stdio: false
+        uses_env: false
+    }
+}
+
+/// Strips a leading `r#` prefix from a Rust raw identifier.
+pub fn strip_raw_ident(raw: str) -> str {
+    if raw.len() >= 2 && raw.starts_with("r#") {
+        let rest: view str = raw[2..raw.len()]
+        return rest.to_owned()
+    }
+    raw.clone()
+}
+
+/// Returns true if `name` is a reserved keyword in Blood v0.0.25.
+pub fn is_blood_keyword(name: str) -> bool {
+    match name {
+        "region" => true
+        "recur" => true
+        "from" => true
+        "needs" => true
+        "fails" => true
+        "provide" => true
+        "layer" => true
+        "service" => true
+        "bundle" => true
+        "linear" => true
+        "view" => true
+        "namespace" => true
+        "test" => true
+        "try" => true
+        "catch" => true
+        "fail" => true
+        "defer" => true
+        "errdefer" => true
+        "is" => true
+        "ensures" => true
+        "requires" => true
+        "scope" => true
+        "fork" => true
+        "race" => true
+        "all" => true
+        "import" => true
+        "export" => true
+        "self" => true
+        _ => false
+    }
+}
+
+/// Escapes identifiers that collide with Blood reserved keywords.
+pub fn escape_blood_ident(raw: str) -> str {
+    let clean = strip_raw_ident(raw)
+    if is_blood_keyword(clean) {
+        let out = "r#"
+        out.push(clean)
+        return out
+    }
+    clean
+}
+
+/// Returns the final `::`-delimited segment of a Rust path.
+pub fn last_path_segment(path: str) -> str {
+    let n = path.len()
+    let cut: u64 = 0
+    let i: u64 = 0
+    while i + 1 < n {
+        if path.byte(i) == ':' && path.byte(i + 1) == ':' {
+            cut = i + 2
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    if cut == 0 {
+        return path.clone()
+    }
+    if cut >= n {
+        return ""
+    }
+    let tail: view str = path[cut..n]
+    tail.to_owned()
+}
+
+/// Trims leading and trailing ASCII whitespace from a string.
+pub fn trim_ascii(s: str) -> str {
+    s.trim()
+}
+
+/// Returns true if `ty` is a signed Blood integer type.
+pub fn is_signed_int_blood_type(ty: str) -> bool {
+    match ty {
+        "i8" => true
+        "i16" => true
+        "i32" => true
+        "i64" => true
+        _ => false
+    }
+}
+
+/// Returns true if `ty` is an unsigned Blood integer type.
+pub fn is_unsigned_int_blood_type(ty: str) -> bool {
+    match ty {
+        "u8" => true
+        "u16" => true
+        "u32" => true
+        "u64" => true
+        _ => false
+    }
+}
+
+/// Returns true if `ty` is any Blood integer type.
+pub fn is_int_blood_type(ty: str) -> bool {
+    is_signed_int_blood_type(ty) || is_unsigned_int_blood_type(ty)
+}
+
+/// Returns true if `ty` is a Blood floating-point type.
+pub fn is_float_blood_type(ty: str) -> bool {
+    ty == "f32" || ty == "f64"
+}
+
+/// Returns true if `ty` is a Blood numeric type (`i8..i64`, `u8..u64`, `f32`, `f64`).
+pub fn is_numeric_blood_type(ty: str) -> bool {
+    is_int_blood_type(ty) || is_float_blood_type(ty)
+}
+
+/// Returns true if `ty` is a C-ABI-compatible numeric scalar (or `bool`).
+pub fn is_abi_numeric_type(ty: str) -> bool {
+    is_numeric_blood_type(ty) || ty == "bool"
+}
+
+/// Returns true if `ty` is a primitive Copy type in Blood.
+pub fn is_primitive_copy_type(ty: str) -> bool {
+    is_numeric_blood_type(ty) || ty == "bool" || ty == "()"
+}
+
+/// Maps a primitive Rust type name to its Blood equivalent, if known.
+pub fn map_rust_prim(name: str) -> Option<str> {
+    match name {
+        "i8" => .Some("i8")
+        "i16" => .Some("i16")
+        "i32" => .Some("i32")
+        "i64" => .Some("i64")
+        "isize" => .Some("i64")
+        "i128" => .Some("i64")
+        "u8" => .Some("u8")
+        "u16" => .Some("u16")
+        "u32" => .Some("u32")
+        "u64" => .Some("u64")
+        "usize" => .Some("u64")
+        "u128" => .Some("u64")
+        "f32" => .Some("f32")
+        "f64" => .Some("f64")
+        "bool" => .Some("bool")
+        "char" => .Some("u32")
+        "str" => .Some("str")
+        "String" => .Some("str")
+        _ => .None
+    }
+}
+
+/// Returns true if `name` is known to be a Copy type in Blood.
+pub fn is_copy_type(sema: SemaResult, name: str) -> bool {
+    if is_primitive_copy_type(name) {
+        return true
+    }
+    if sema.structs.get_view(name) is .Some(info) {
+        return info.is_copy
+    }
+    if sema.enums.get_view(name) is .Some(info) {
+        return info.is_copy
+    }
+    // Check tuple types like "(i64, bool)"
+    if name.len() >= 2 && name.starts_with("(") && name.ends_with(")") {
+        let inner_v: view str = name[1..name.len() - 1]
+        let inner = inner_v.to_owned()
+        let parts = split_top_level_commas(inner)
+        if parts.len() == 0 {
+            return true
+        }
+        for i in 0..parts.len() {
+            let part_v = parts.get_view(i)
+            if part_v is .Some(p) {
+                let pt = p.trim()
+                if !is_copy_type(sema, pt) {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+    false
+}
+
+/// Splits a string on commas at depth 0 of `<>`, `()`, and `[]`.
+pub fn split_top_level_commas(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let start: u64 = 0
+    let depth_angle: i64 = 0
+    let depth_paren: i64 = 0
+    let depth_brack: i64 = 0
+    for i in 0..n {
+        let b = s.byte(i)
+        if b == '<' {
+            depth_angle += 1
+        } else if b == '>' {
+            if depth_angle > 0 {
+                depth_angle -= 1
+            }
+        } else if b == '(' {
+            depth_paren += 1
+        } else if b == ')' {
+            if depth_paren > 0 {
+                depth_paren -= 1
+            }
+        } else if b == '[' {
+            depth_brack += 1
+        } else if b == ']' {
+            if depth_brack > 0 {
+                depth_brack -= 1
+            }
+        } else if b == ',' && depth_angle == 0 && depth_paren == 0 && depth_brack == 0 {
+            let seg_v: view str = s[start..i]
+            out.push(seg_v.trim())
+            start = i + 1
+        }
+    }
+    if start < n {
+        let seg_v: view str = s[start..n]
+        let seg = seg_v.trim()
+        if seg.len() > 0 {
+            out.push(seg)
+        }
+    }
+    out
+}
+
+/// Extracts the single generic argument from `Wrapper<T>`, if present.
+pub fn extract_generic_arg(ty: str, prefix: str) -> Option<str> {
+    let plen = prefix.len()
+    if ty.len() > plen + 1 && ty.starts_with(prefix) && ty.ends_with(">") {
+        let inner_v: view str = ty[plen..ty.len() - 1]
+        return .Some(inner_v.trim())
+    }
+    .None
+}
+
+/// Extracts the two generic arguments from `Wrapper<A, B>`, if present.
+pub fn extract_two_generic_args(ty: str, prefix: str) -> Option<(str, str)> {
+    if extract_generic_arg(ty, prefix) is .Some(inner) {
+        let parts = split_top_level_commas(inner)
+        if parts.len() == 2 {
+            let a = parts.get_cloned(0)
+            let b = parts.get_cloned(1)
+            if a is .Some(av) && b is .Some(bv) {
+                return .Some((av, bv))
+            }
+        }
+    }
+    .None
+}
+
+/// Builds a Blood `Option`/`Result`/`Vec`/`Map` type string with one or two args.
+pub fn format_generic_1(name: str, arg: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(name.len() + arg.len() + 2)
+    buf.push_str(name)
+    buf.push_byte('<')
+    buf.push_str(arg)
+    buf.push_byte('>')
+    buf.to_str() catch { _ => name.clone() }
+}
+
+pub fn format_generic_2(name: str, a: str, b: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(name.len() + a.len() + b.len() + 4)
+    buf.push_str(name)
+    buf.push_byte('<')
+    buf.push_str(a)
+    buf.push_str(", ")
+    buf.push_str(b)
+    buf.push_byte('>')
+    buf.to_str() catch { _ => name.clone() }
+}
+
+/// Builds `"Owner.method"` lookup key for `method_sigs`.
+pub fn method_key(owner: str, method: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(owner.len() + method.len() + 1)
+    buf.push_str(owner)
+    buf.push_byte('.')
+    buf.push_str(method)
+    buf.to_str() catch { _ => method.clone() }
+}
