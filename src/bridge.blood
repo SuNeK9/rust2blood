@@ -1379,8 +1379,12 @@ priv fn parse_fixed_array_ty(raw: str) -> (str, str, str, u64) {
     (elem_abi, mode, orig_e, n)
 }
 
+priv fn is_mut_str_arg(arg: BridgeArg) -> bool {
+    arg.orig_size == "mut_str"
+}
+
 priv fn is_mut_vec_arg(arg: BridgeArg) -> bool {
-    arg.orig_size.starts_with("mut_vec")
+    arg.orig_size.starts_with("mut_vec") || arg.orig_size == "mut_str"
 }
 
 priv fn has_mut_vec_arg(f: BridgeFn) -> bool {
@@ -1395,7 +1399,9 @@ priv fn has_mut_vec_arg(f: BridgeFn) -> bool {
 priv fn push_rs_mut_vec_wb(mut wrappers: std.bytes.Bytes, f: BridgeFn) {
     wrappers.push_str("        if trap == 0 {\n")
     for mj in 0..f.args.len() {
-        if is_mut_vec_arg(f.args[mj]) {
+        if is_mut_str_arg(f.args[mj]) {
+            wrappers.push_str("            let _mn${mj} = (x${mj}_out_len[0] as usize).min(x${mj}_out.len());\n            x${mj}.clear();\n            x${mj}.push_str(&String::from_utf8_lossy(&x${mj}_out[.._mn${mj}]));\n")
+        } else if is_mut_vec_arg(f.args[mj]) {
             wrappers.push_str("            let _mn${mj} = (x${mj}_out_len[0] as usize).min(x${mj}_out.len());\n            x${mj}.clear();\n            x${mj}.extend_from_slice(&x${mj}_out[.._mn${mj}]);\n")
         }
     }
@@ -1416,7 +1422,7 @@ priv fn has_mut_arr_arg(f: BridgeFn) -> bool {
 }
 
 priv fn is_opt_struct_arg(arg: BridgeArg) -> bool {
-    arg.orig_size.starts_with("opt_struct:") && arg.struct_fields.len() > 0
+    (arg.orig_size.starts_with("opt_struct:") || arg.orig_size == "opt_tuple2") && arg.struct_fields.len() > 0
 }
 
 priv fn is_mut_struct_arg(arg: BridgeArg) -> bool {
@@ -1507,6 +1513,20 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str, enums: Map<str
                 orig_size = "tuple2"
                 ty = "(${a_abi}, ${b_abi})"
             }
+        } else if is_abi_option(rnorm) && is_abi_tuple2(abi_option_inner(rnorm)) {
+            let inn_t = abi_option_inner(rnorm)
+            let a_raw = normalize_spaces(abi_tuple2_first(inn_t))
+            let b_raw = normalize_spaces(abi_tuple2_second(inn_t))
+            let a_abi = normalize_abi_scalar_or_size(a_raw)
+            let b_abi = normalize_abi_scalar_or_size(b_raw)
+            if !a_abi.is_empty() && !b_abi.is_empty() {
+                let oa = if a_raw == "usize" || a_raw == "isize" { a_raw } else { "" }
+                let ob = if b_raw == "usize" || b_raw == "isize" { b_raw } else { "" }
+                struct_fs.push(BridgeStructField { name: "f0", ty: a_abi.clone(), orig_ty: oa, is_tuple: true })
+                struct_fs.push(BridgeStructField { name: "f1", ty: b_abi.clone(), orig_ty: ob, is_tuple: true })
+                orig_size = "opt_tuple2"
+                ty = "Option<(${a_abi}, ${b_abi})>"
+            }
         } else if is_abi_option(rnorm) && enums.get_view(abi_option_inner(rnorm)) is .Some(evs) {
             let ename = abi_option_inner(rnorm)
             for ei in 0..evs.len() { enum_vs.push(evs[ei].clone()) }
@@ -1554,6 +1574,10 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str, enums: Map<str
                     else if elem == "Vec<isize>" { orig_size = "opt_vec_isize" }
                     else if elem.starts_with("Vec<") { orig_size = "opt_vec" }
                     else { orig_size = "opt" }
+                } else if rnorm == "&mut String" {
+                    is_mut = true
+                    orig_size = "mut_str"
+                    ty = "mut [u8]"
                 } else if rnorm.starts_with("&mut Vec<") && rnorm.ends_with(">") && rnorm.len() > 10 {
                     let ev: view str = rnorm[9..(rnorm.len() - 1)]
                     let elem = normalize_spaces(ev.to_owned())
@@ -1570,7 +1594,7 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str, enums: Map<str
                     else if elem == "isize" { orig_size = "vec_isize" }
                     else { orig_size = "vec" }
                 }
-                if !orig_size.starts_with("mut_vec") {
+                if !orig_size.starts_with("mut_vec") && orig_size != "mut_str" {
                     ty = rust_to_abi_type(rhs_raw)
                 }
                 if is_abi_mut_slice(ty) {
@@ -1612,6 +1636,21 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str, enums: Map<str
                 struct_fs.push(BridgeStructField { name: "f1", ty: b_abi.clone(), is_tuple: true })
                 orig_size = "tuple2"
                 ty = "(${a_abi}, ${b_abi})"
+            }
+        } else if is_mut && norm == "str" {
+            orig_size = "mut_str"
+            ty = "mut [u8]"
+        } else if is_abi_option(norm) && is_abi_tuple2(abi_option_inner(norm)) {
+            let inn_t = abi_option_inner(norm)
+            let a_raw = normalize_spaces(abi_tuple2_first(inn_t))
+            let b_raw = normalize_spaces(abi_tuple2_second(inn_t))
+            let a_abi = normalize_abi_scalar_or_size(a_raw)
+            let b_abi = normalize_abi_scalar_or_size(b_raw)
+            if !a_abi.is_empty() && !b_abi.is_empty() {
+                struct_fs.push(BridgeStructField { name: "f0", ty: a_abi.clone(), is_tuple: true })
+                struct_fs.push(BridgeStructField { name: "f1", ty: b_abi.clone(), is_tuple: true })
+                orig_size = "opt_tuple2"
+                ty = "Option<(${a_abi}, ${b_abi})>"
             }
         } else if is_abi_option(norm) && enums.get_view(abi_option_inner(norm)) is .Some(evs) {
             let ename = abi_option_inner(norm)
@@ -2279,6 +2318,8 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
                 call_buf.push_str("(std.text.from_utf8_slice(x")
                 call_buf.push_u64(i)
                 call_buf.push_str(") catch { std.Malformed { .. } => \"\" })")
+            } else if f.args[i].orig_size == "opt_tuple2" && f.args[i].struct_fields.len() == 2 {
+                call_buf.push_str("(if x${i}_has != 0 { Option.Some((x${i}_f0, x${i}_f1)) } else { Option.None })")
             } else if is_opt_struct_arg(f.args[i]) {
                 let sname_v: view str = f.args[i].orig_size[11..f.args[i].orig_size.len()]
                 call_buf.push_str("(if x${i}_has != 0 { Option.Some(")
@@ -2356,6 +2397,8 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
                     out.push_str("let _ms${mi} = ")
                     push_blood_struct_ctor(mut out, ms_name, sfs, mi, true)
                     out.push_str("\n    ")
+                } else if is_mut_str_arg(f.args[mi]) {
+                    out.push_str("let _mv${mi} = (std.text.from_utf8_slice(x${mi}_in) catch { std.Malformed { .. } => \"\" })\n    ")
                 } else if is_mut_vec_arg(f.args[mi]) {
                     out.push_str("let _mv${mi} = x${mi}_in.to_vec()\n    ")
                 } else if is_mut_arr_arg(f.args[mi]) {
@@ -2507,6 +2550,10 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
                         push_struct_field_from_blood(mut out, sfs[fi], "_ms${mi}.${bridge_sf_access(sfs[fi])}")
                         out.push_str(" }\n")
                     }
+                } else if is_mut_str_arg(f.args[mi]) {
+                    out.push_str("    let _mn${mi} = if _mv${mi}.len() < x${mi}_out.len() { _mv${mi}.len() } else { x${mi}_out.len() }\n")
+                    out.push_str("    for _mi${mi} in 0.._mn${mi} { x${mi}_out[_mi${mi}] = _mv${mi}.byte(_mi${mi}) }\n")
+                    out.push_str("    if x${mi}_out_len.len() > 0 { x${mi}_out_len[0] = _mn${mi} }\n")
                 } else if is_mut_vec_arg(f.args[mi]) {
                     out.push_str("    let _mn${mi} = if _mv${mi}.len() < x${mi}_out.len() { _mv${mi}.len() } else { x${mi}_out.len() }\n")
                     out.push_str("    for _mi${mi} in 0.._mn${mi} { x${mi}_out[_mi${mi}] = _mv${mi}[_mi${mi}] }\n")
@@ -2858,7 +2905,11 @@ priv fn gen_bindings_rs(fns: Vec<BridgeFn>, batch_fns: Vec<str>) -> str {
             let ty = f.args[j].ty
             if is_mut_vec_arg(f.args[j]) {
                 let elem = abi_slice_elem(ty)
-                wrappers.push_str("x${j}: &mut Vec<${elem}>")
+                if is_mut_str_arg(f.args[j]) {
+                    wrappers.push_str("x${j}: &mut String")
+                } else {
+                    wrappers.push_str("x${j}: &mut Vec<${elem}>")
+                }
                 externs.push_str("x${j}_in: *const ${elem}, x${j}_in_len: usize, x${j}_out: *mut ${elem}, x${j}_out_len: usize, x${j}_out_n: *mut u64, x${j}_out_n_len: usize")
                 call_args.push_str("x${j}.as_ptr(), x${j}.len(), x${j}_out.as_mut_ptr(), x${j}_out.len(), x${j}_out_len.as_mut_ptr(), 1")
                 continue

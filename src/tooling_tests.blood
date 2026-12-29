@@ -4181,3 +4181,35 @@ test "e2e wave 68b bridge verify 3-tuple scalar params and &mut Vec<T>" {
         assert go_src.contains("x0 *[]int64")
     }
 }
+
+test "e2e wave 69b bridge verify &mut String and Option<(A, B)> params" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave69b_mut_str_opt_tup2"
+        let src_path = "${base}/ms.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        pub fn append_tag(s: &mut String) -> u64 {
+            s.push_str("_ok");
+            s.len() as u64
+        }
+        pub fn opt_pair_sum(p: Option<(i64, i32)>) -> i64 {
+            match p {
+                Some((a, b)) => a.wrapping_add(b as i64),
+                None => -1,
+            }
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir.clone(), "--verify", "--count", "8", "--namespace", "msmod"])
+        assert rc == 0
+
+        let rs_src = std.sys.Fs.read_text("${out_dir}/bindings.rs") catch { _ => { assert false; return } }
+        assert rs_src.contains("x0: &mut String")
+        assert rs_src.contains("x0: Option<(i64, i32)>")
+
+        let h_src = std.sys.Fs.read_text("${out_dir}/bindings.h") catch { _ => { assert false; return } }
+        assert h_src.contains("const uint8_t *x0_in_ptr, size_t x0_in_len, uint8_t *x0_out_ptr, size_t x0_out_len, uint64_t *x0_out_len_ptr, size_t x0_out_len_len")
+        assert h_src.contains("uint8_t x0_has, int64_t x0_f0, int32_t x0_f1")
+    }
+}

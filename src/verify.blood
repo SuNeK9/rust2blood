@@ -769,6 +769,11 @@ priv fn emit_verify_main_body(
                             }
                         }
                         orig_args.push_str(verify_rust_struct_ctor(sname, sfs, leaf_exprs, is_ref_s, false))
+                    } else if f.args[j].orig_size == "mut_str" {
+                        let lit = sample_literal_for("str", s, false, mut rng)
+                        out.push_str("        let mut __bind_a${j} = (${lit}).to_string();\n        let mut __orig_a${j} = __bind_a${j}.clone();\n")
+                        orig_args.push_str("&mut __orig_a${j}")
+                        bind_args.push_str("&mut __bind_a${j}")
                     } else if f.args[j].orig_size.starts_with("mut_vec") {
                         let osz = f.args[j].orig_size
                         let lit = sample_int_vec_literal(abi_slice_elem(aty), s, mut rng)
@@ -983,6 +988,21 @@ priv fn emit_verify_main_body(
                 let aty = f.args[j].ty
                 let osz = f.args[j].orig_size
                 let lit = sample_literal_for(aty, s, opts.edges, mut rng)
+                if osz == "opt_tuple2" && f.args[j].struct_fields.len() == 2 {
+                    let sfs = f.args[j].struct_fields
+                    if s % 3 == 0 {
+                        orig_args.push_str("None")
+                        bind_args.push_str("None")
+                    } else {
+                        let l0 = sample_literal_for(sfs[0].ty, s, opts.edges, mut rng)
+                        let l1 = sample_literal_for(sfs[1].ty, s + 1, opts.edges, mut rng)
+                        let o0 = if sfs[0].orig_ty == "usize" || sfs[0].orig_ty == "isize" { "(${l0}) as ${sfs[0].orig_ty}" } else { l0.clone() }
+                        let o1 = if sfs[1].orig_ty == "usize" || sfs[1].orig_ty == "isize" { "(${l1}) as ${sfs[1].orig_ty}" } else { l1.clone() }
+                        orig_args.push_str("Some((${o0}, ${o1}))")
+                        bind_args.push_str("Some((${l0}, ${l1}))")
+                    }
+                    continue
+                }
                 if osz.starts_with("opt_struct:") && f.args[j].struct_fields.len() > 0 {
                     let sfs = f.args[j].struct_fields
                     let sname_v: view str = osz[11..osz.len()]
