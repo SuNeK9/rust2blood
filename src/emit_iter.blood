@@ -1563,6 +1563,31 @@ priv fn infer_for_chain_elem_ty(ast: Ast, sema: SemaResult, locals: Map<str, str
     ""
 }
 
+priv fn emit_slice_pat_binds(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, elems: IdRange, arr_var: str) {
+    let _ = sema
+    for i in 0..elems.len {
+        let idx = (elems.start + i).to_u64()
+        if idx < ast.id_pool.len() {
+            let epid = ast.id_pool[idx]
+            if epid != NO_ID && epid.to_u64() < ast.pats.len() {
+                if ast.pats[epid.to_u64()].kind is .Wild {
+                    continue
+                }
+                if ast.pats[epid.to_u64()].kind is .Slice { elems: inner_elems } {
+                    let sub_v = ctx.fresh_tmp("fsub")
+                    ctx.push_line("let ${sub_v} = ${arr_var}[${i}]")
+                    emit_slice_pat_binds(mut ctx, ast, sema, inner_elems, sub_v)
+                    continue
+                }
+                ctx.write_indent()
+                ctx.out.push_str("let ")
+                emit_pat(mut ctx, ast, sema, epid)
+                ctx.out.push_str(" = ${arr_var}[${i}]\n")
+            }
+        }
+    }
+}
+
 priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat: u32, iter: u32, body: u32) -> bool {
     let cur = unwrap_parens_id(ast, iter)
     if cur == NO_ID || cur.to_u64() >= ast.exprs.len() {
@@ -1740,6 +1765,11 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                 src_expr = receiver
                 matched_any = true
                 break
+            } else if m == "split" && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                src_kind = .Split { sep: ast.id_pool[args.start.to_u64()] }
+                src_expr = receiver
+                matched_any = true
+                break
             } else if m == "split_inclusive" && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
                 src_kind = .SplitInclusive { sep: ast.id_pool[args.start.to_u64()] }
                 src_expr = receiver
@@ -1807,7 +1837,28 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
         }
         break
     }
+    let pat_is_slice = pat != NO_ID && pat.to_u64() < ast.pats.len() && ast.pats[pat.to_u64()].kind is .Slice { .. }
     if !matched_any || src_expr == NO_ID {
+        if pat_is_slice {
+            if ast.pats[pat.to_u64()].kind is .Slice { elems } {
+                let av = ctx.fresh_tmp("farr")
+                ctx.out.push_str("for ${av} in ")
+                emit_expr(mut ctx, ast, sema, iter)
+                ctx.out.push_str(" {\n")
+                ctx.indent += 1
+                emit_slice_pat_binds(mut ctx, ast, sema, elems, av)
+                let pbinds: Vec<str> = []
+                collect_pat_bindings(ast, pat, mut pbinds)
+                let saved_locals = if pbinds.len() > 0 { clone_locals_map(ctx.locals) } else { Map.new<str, str>() }
+                if pbinds.len() > 0 { insert_pat_locals(mut ctx, pbinds) }
+                emit_block_contents(mut ctx, ast, sema, body)
+                if pbinds.len() > 0 { ctx.locals = saved_locals }
+                ctx.indent -= 1
+                ctx.write_indent()
+                ctx.out.push_byte('}')
+                return true
+            }
+        }
         return false
     }
     if src_kind is .Empty {
@@ -1816,9 +1867,30 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
     }
     // Only intercept when we actually transform the source or add enumerate/rev/take/skip/step/chain/zip/iter_mut
     let has_pred = !for_stages_rev.is_empty()
-    let needs_special = has_enum || has_rev || has_take || has_skip || has_step || has_chain || has_zip || has_pred || is_iter_mut || !(src_kind is .Normal)
+    let needs_special = has_enum || has_rev || has_take || has_skip || has_step || has_chain || has_zip || has_pred || is_iter_mut || pat_is_slice || !(src_kind is .Normal)
     if !needs_special || (has_zip && has_rev) || (has_zip && has_chain) {
         return false
+    }
+    if pat_is_slice && !has_enum && !has_rev && !has_take && !has_skip && !has_step && !has_chain && !has_zip && !has_pred && !is_iter_mut && (src_kind is .Normal) {
+        if ast.pats[pat.to_u64()].kind is .Slice { elems } {
+            let av = ctx.fresh_tmp("farr")
+            ctx.out.push_str("for ${av} in ")
+            let target_it = if matched_any && src_expr != NO_ID { src_expr } else { iter }
+            emit_expr(mut ctx, ast, sema, target_it)
+            ctx.out.push_str(" {\n")
+            ctx.indent += 1
+            emit_slice_pat_binds(mut ctx, ast, sema, elems, av)
+            let pbinds: Vec<str> = []
+            collect_pat_bindings(ast, pat, mut pbinds)
+            let saved_locals = if pbinds.len() > 0 { clone_locals_map(ctx.locals) } else { Map.new<str, str>() }
+            if pbinds.len() > 0 { insert_pat_locals(mut ctx, pbinds) }
+            emit_block_contents(mut ctx, ast, sema, body)
+            if pbinds.len() > 0 { ctx.locals = saved_locals }
+            ctx.indent -= 1
+            ctx.write_indent()
+            ctx.out.push_byte('}')
+            return true
+        }
     }
 
     // Native Blood in-place mutable iteration: `for x in xs.iter_mut()` -> `for x in mut xs`
@@ -2190,6 +2262,15 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
             ctx.push_line("let ${elem} = (${civ}, _fcch)")
             ctx.push_line("${civ} += ${cdv}.len")
         }
+        .Split { sep } => {
+            if wrap_block { ctx.write_indent() }
+            ctx.out.push_str("for ${elem} in ")
+            emit_expr(mut ctx, ast, sema, src_expr)
+            ctx.out.push_str(".split(")
+            emit_split_sep_expr(mut ctx, ast, sema, sep)
+            ctx.out.push_str(") {\n")
+            ctx.indent += 1
+        }
         .SplitInclusive { sep } => {
             let sis = ctx.fresh_tmp("fsis")
             let sisep = ctx.fresh_tmp("fsisep")
@@ -2452,6 +2533,7 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
         ctx.push_line("if ${fsc} % ${step_val} != 0 { continue }")
     }
 
+    let direct_enum_bind = false
     let f_en_pos: u64 = 0
     let f_skip_pos: u64 = 0
     let f_take_pos: u64 = 0
@@ -2463,6 +2545,23 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
             .Enumerate => {
                 let ev = f_en_vars[f_en_pos]
                 f_en_pos += 1
+                if pi == 0 && !direct_zip_bind && pat != NO_ID && pat.to_u64() < ast.pats.len() {
+                    if ast.pats[pat.to_u64()].kind is .Tuple { elems } && elems.len == 2 && elems.start.to_u64() < ast.id_pool.len() && (elems.start + 1).to_u64() < ast.id_pool.len() {
+                        let p0 = ast.id_pool[elems.start.to_u64()]
+                        let p1 = ast.id_pool[(elems.start + 1).to_u64()]
+                        ctx.write_indent()
+                        ctx.out.push_str("let ")
+                        emit_pat(mut ctx, ast, sema, p0)
+                        ctx.out.push_str(" = ${ev}\n")
+                        ctx.push_line("${ev} += 1")
+                        ctx.write_indent()
+                        ctx.out.push_str("let ")
+                        emit_pat(mut ctx, ast, sema, p1)
+                        ctx.out.push_str(" = ${elem}\n")
+                        direct_enum_bind = true
+                        continue
+                    }
+                }
                 let en_v = ctx.fresh_tmp("fen")
                 ctx.push_line("let ${en_v} = (${ev}, ${elem})")
                 ctx.push_line("${ev} += 1")
@@ -2556,11 +2655,15 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
         }
     }
 
-    if !direct_zip_bind {
-        ctx.write_indent()
-        ctx.out.push_str("let ")
-        emit_pat(mut ctx, ast, sema, pat)
-        ctx.out.push_str(" = ${elem}\n")
+    if !direct_zip_bind && !direct_enum_bind {
+        if pat_is_slice && !has_enum && ast.pats[pat.to_u64()].kind is .Slice { elems } {
+            emit_slice_pat_binds(mut ctx, ast, sema, elems, elem)
+        } else {
+            ctx.write_indent()
+            ctx.out.push_str("let ")
+            emit_pat(mut ctx, ast, sema, pat)
+            ctx.out.push_str(" = ${elem}\n")
+        }
     }
 
     let pbinds: Vec<str> = []
@@ -6970,5 +7073,68 @@ test "iter wave42d map_while split_ascii_whitespace fuse and modern parser e2e" 
     assert(p.parse_errors.is_empty())
     provide { std.sys.Host } {
         check_iter_e2e("wave42d_mw_ws", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave43d slice for-pat adapters enumerate and macro trailing/nested reps e2e" {
+    let src = """
+    macro_rules! sum_trail {
+        ($$($$x:expr),* $$(,)?) => { 0 $$(+ $$x)* };
+    }
+
+    macro_rules! nested_sum {
+        ($$($$($$x:expr),*);*) => { 0 $$($$( + $$x)*)* };
+    }
+
+    pub fn sum_pairs_for(seeds: &[[i64; 2]]) -> i64 {
+        let mut s: i64 = 0;
+        for [a, b] in seeds {
+            s += a + b;
+        }
+        s
+    }
+
+    pub fn sum_pairs_rev(seeds: &[[i64; 2]]) -> i64 {
+        let mut s: i64 = 0;
+        for [a, b] in seeds.iter().rev() {
+            s += a * 10 + b;
+        }
+        s
+    }
+
+    pub fn enum_combos(xs: &[u8], txt: &str) -> (usize, usize, usize, usize) {
+        let mut c1 = 0usize;
+        for (i, ch) in xs.chunks(2).enumerate() { c1 += i + ch.len(); }
+        let mut c2 = 0usize;
+        for (i, w) in xs.windows(2).enumerate() { c2 += i + w.len(); }
+        let mut c3 = 0usize;
+        for (i, ln) in txt.lines().enumerate() { c3 += i + ln.len(); }
+        let mut c4 = 0usize;
+        for (i, pt) in txt.split(',').enumerate() { c4 += i + pt.len(); }
+        (c1, c2, c3, c4)
+    }
+
+    pub fn macro_reps() -> (i64, i64) {
+        (sum_trail!(1, 2, 3,), nested_sum!(1, 2; 3, 4))
+    }
+
+    #[test]
+    fn test_wave43d_runtime() {
+        let seeds: [[i64; 2]; 2] = [[1, 2], [3, 4]];
+        assert_eq!(sum_pairs_for(&seeds), 10);
+        assert_eq!(sum_pairs_rev(&seeds), 46);
+        let xs = [1u8, 2, 3, 4, 5];
+        assert_eq!(enum_combos(&xs, "ab,c\\nd"), (8, 14, 6, 6));
+        assert_eq!(macro_reps(), (6, 10));
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(!out.code.contains("unsupported macro: sum_trail!"))
+    assert(!out.code.contains("unsupported macro: nested_sum!"))
+    assert(!out.code.contains(".chunks("))
+    assert(!out.code.contains(".windows("))
+    assert(!out.code.contains(".enumerate("))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave43d_slice_pat_enum_macros", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }
