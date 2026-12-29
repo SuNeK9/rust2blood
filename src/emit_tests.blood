@@ -4788,3 +4788,47 @@ test "emit and e2e blood check wave 15a local hasher option try slice param debu
         check_emitted_pkg("wave15a_hasher_opt_try_slice_map", src)?
     }
 }
+
+test "emit and e2e blood check wave 16b const generic turbofish try_into int and ext fn_ret_types" {
+    let src = """
+    fn inner<T, const FLAG: bool>(x: T, n: u64) -> u64 {
+        if FLAG { n + 1 } else { n }
+    }
+
+    pub fn outer<const USE_FLAG: bool>(n: u64) -> u64 {
+        inner::<u64, USE_FLAG>(n, n)
+    }
+
+    pub fn int_try_into(x: u32) -> bool {
+        x > 999.try_into().unwrap()
+    }
+
+    pub fn invert_ext(x: u32) -> u32 {
+        !ext_hash(x)
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {
+        fn_ret_types: ["ext_hash=u32"]
+    })
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("inner(USE_FLAG, n, n)")
+    assert !out.code.contains("999.to_vec()")
+    assert out.code.contains("~ext_hash(x)")
+    let e2e_src = """
+    fn inner<T, const FLAG: bool>(x: T, n: u64) -> u64 {
+        if FLAG { n + 1 } else { n }
+    }
+
+    pub fn outer<const USE_FLAG: bool>(n: u64) -> u64 {
+        inner::<u64, USE_FLAG>(n, n)
+    }
+
+    pub fn int_try_into(x: u32) -> bool {
+        x > 999.try_into().unwrap()
+    }
+    """
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave16b_const_gen_try_into_int", e2e_src)?
+    }
+}

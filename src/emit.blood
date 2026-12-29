@@ -22,6 +22,7 @@ pub struct TranspileOptions {
     pub pre_macro_vals: Vec<str> = []
     pub colliding_tests: Vec<str> = []
     pub unit_name: str = ""
+    pub fn_ret_types: Vec<str> = []
 }
 
 priv struct GenericTypeAlias {
@@ -134,6 +135,7 @@ pub struct EmitCtx {
     pub borrowed_noncopy_params: Set<str>
     pub in_test_fn: bool
     pub root_fn_ret_types: Map<str, str>
+    pub ext_fn_ret_types: Map<str, str>
     pub local_closures: Map<str, u32>
     pub trait_supers_map: Map<str, Vec<str>>
     pub mut_slice_aliases: Map<str, (str, str)>
@@ -141,6 +143,7 @@ pub struct EmitCtx {
     pub fn_call_arg_vars: Set<str>
     pub trait_method_muts: Map<str, Vec<u32>>
     pub fn_generic_bounds: Map<str, Vec<str>>
+    pub const_generic_params: Set<str>
     pub in_trait_impl: bool
     pub opts: TranspileOptions
 }
@@ -417,6 +420,16 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
     for cti in 0..opts.colliding_tests.len() {
         let _ = col_tests.insert(opts.colliding_tests[cti].clone())
     }
+    let ext_rets = Map.new<str, str>()
+    for fri in 0..opts.fn_ret_types.len() {
+        let entry = opts.fn_ret_types[fri]
+        let eq_pos = entry.find("=") catch { NotFound => entry.len() }
+        if eq_pos > 0 && eq_pos + 1 < entry.len() {
+            let fk_v: view str = entry[0..eq_pos]
+            let fv_v: view str = entry[(eq_pos + 1)..entry.len()]
+            ext_rets.insert(fk_v.to_owned(), fv_v.to_owned())
+        }
+    }
     EmitCtx {
         out: std.bytes.Bytes.with_capacity(65536)
         indent: 0
@@ -500,6 +513,7 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         borrowed_noncopy_params: Set.new<str>()
         in_test_fn: false
         root_fn_ret_types: Map.new<str, str>()
+        ext_fn_ret_types: ext_rets
         local_closures: Map.new<str, u32>()
         trait_supers_map: Map.new<str, Vec<str>>()
         mut_slice_aliases: Map.new<str, (str, str)>()
@@ -507,6 +521,7 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         fn_call_arg_vars: Set.new<str>()
         trait_method_muts: Map.new<str, Vec<u32>>()
         fn_generic_bounds: Map.new<str, Vec<str>>()
+        const_generic_params: Set.new<str>()
         in_trait_impl: false
         opts: TranspileOptions {
             namespace_name: opts.namespace_name.clone()
@@ -583,6 +598,7 @@ pub fn EmitCtx.reset_for_file(mut ctx: EmitCtx) {
     ctx.fn_call_arg_vars.clear()
     ctx.trait_method_muts.clear()
     ctx.fn_generic_bounds.clear()
+    ctx.const_generic_params.clear()
     ctx.in_trait_impl = false
     ctx.root_fn_ret_types.clear()
     ctx.local_closures.clear()
@@ -3491,7 +3507,16 @@ priv fn emit_merged_generics(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, owner
             let gid = ast.id_pool[idx]
             if gid.to_u64() >= ast.generic_params.len() { continue }
             let gp = ast.generic_params[gid.to_u64()]
-            if gp.is_const { continue }
+            if gp.is_const {
+                let cgn = span_str(ast.src, gp.name)
+                if !cgn.is_empty() {
+                    let _ = ctx.const_generic_params.insert(cgn.clone())
+                    if gp.const_ty != NO_ID {
+                        ctx.locals.insert(cgn, map_rust_type(ast, sema, gp.const_ty))
+                    }
+                }
+                continue
+            }
             let name = span_str(ast.src, gp.name)
             if ctx.fn_bound_substs.contains_str(name) { continue }
             let ename = escape_blood_ident(name)
@@ -3699,6 +3724,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     let saved_shadowed_slices = std.mem.replace(mut ctx.shadowed_slice_params, Set.new<str>())
     let saved_call_arg_vars = std.mem.replace(mut ctx.fn_call_arg_vars, Set.new<str>())
     let saved_fn_gen_bounds = std.mem.replace(mut ctx.fn_generic_bounds, Map.new<str, Vec<str>>())
+    let saved_const_gparams = std.mem.replace(mut ctx.const_generic_params, Set.new<str>())
     ctx.in_test_fn = fn_d.derives.is_test
     ctx.current_fn_name = raw_name.clone()
     let saved_self_ident = ctx.self_ident.clone()
@@ -3851,7 +3877,16 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
             let gid = ast.id_pool[gidx]
             if gid.to_u64() >= ast.generic_params.len() { continue }
             let gp = ast.generic_params[gid.to_u64()]
-            if gp.is_const { continue }
+            if gp.is_const {
+                let cgn = span_str(ast.src, gp.name)
+                if !cgn.is_empty() {
+                    let _ = ctx.const_generic_params.insert(cgn.clone())
+                    if gp.const_ty != NO_ID {
+                        ctx.locals.insert(cgn, map_rust_type(ast, sema, gp.const_ty))
+                    }
+                }
+                continue
+            }
             let gname = escape_blood_ident(span_str(ast.src, gp.name))
             let gb = if gp.bounds.start < gp.bounds.end {
                 first_clean_trait_bound(span_str(ast.src, gp.bounds))
@@ -3940,6 +3975,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
         ctx.shadowed_slice_params = saved_shadowed_slices
         ctx.fn_call_arg_vars = saved_call_arg_vars
         ctx.fn_generic_bounds = saved_fn_gen_bounds
+        ctx.const_generic_params = saved_const_gparams
         ctx.self_ident = saved_self_ident
         return rep
     }
@@ -4126,6 +4162,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     ctx.shadowed_slice_params = saved_shadowed_slices
     ctx.fn_call_arg_vars = saved_call_arg_vars
     ctx.fn_generic_bounds = saved_fn_gen_bounds
+    ctx.const_generic_params = saved_const_gparams
     ctx.self_ident = saved_self_ident
     FnReport {
         rust_name: raw_name

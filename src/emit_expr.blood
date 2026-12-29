@@ -1950,6 +1950,18 @@ priv fn emit_unary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: UnOp, opera
         }
         .Not => {
             let oty = infer_expr_type(ast, sema, ctx.locals, operand)
+            if oty.is_empty() && operand != NO_ID && operand.to_u64() < ast.exprs.len() {
+                if ast.exprs[operand.to_u64()].kind is .Call { callee: nc, args: _ } && nc != NO_ID && nc.to_u64() < ast.exprs.len() {
+                    if ast.exprs[nc.to_u64()].kind is .Path { path: np, turbofish: _ } {
+                        let nbase = strip_raw_ident(last_path_segment(span_str(ast.src, np)))
+                        if ctx.root_fn_ret_types.get_view(nbase) is .Some(nrt) {
+                            oty = nrt.to_owned()
+                        } else if ctx.ext_fn_ret_types.get_view(nbase) is .Some(ert) {
+                            oty = ert.to_owned()
+                        }
+                    }
+                }
+            }
             let is_int_not = is_int_blood_type(oty)
             ctx.out.push_byte(if is_int_not { '~' } else { '!' })
             emit_expr(mut ctx, ast, sema, operand)
@@ -3233,7 +3245,7 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
             }
             if ast.tys[tid.to_u64()].kind is .Path { path: tp, args: _ } {
                 let raw_t = span_str(ast.src, tp)
-                if is_const_generic_arg_text(raw_t) {
+                if is_const_generic_arg_text(raw_t) || ctx.const_generic_params.contains(raw_t) {
                     if prepended > 0 {
                         ctx.out.push_str(", ")
                     }
@@ -4387,8 +4399,11 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
             if receiver != NO_ID && receiver.to_u64() < ast.exprs.len() {
                 if ast.exprs[receiver.to_u64()].kind is .MethodCall { receiver: r2, method: m2, turbofish: _, args: _ } {
                     if span_str(ast.src, m2) == "try_into" {
+                        let r2_ty = infer_expr_type(ast, sema, ctx.locals, r2)
                         emit_expr(mut ctx, ast, sema, r2)
-                        ctx.out.push_str(".to_vec()")
+                        if !is_untyped_int_expr(ast, r2) && !is_numeric_blood_type(r2_ty) {
+                            ctx.out.push_str(".to_vec()")
+                        }
                         return
                     }
                 }
