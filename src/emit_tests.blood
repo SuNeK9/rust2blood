@@ -4219,3 +4219,54 @@ test "emit and e2e blood check wave 4b str push char range slice multi bounds mo
         check_emitted_pkg("wave4b_str_slice_bounds_move", src)?
     }
 }
+
+test "emit and e2e blood check wave 5a bool cast ops bounds is_alnum map_err path tuple field and no invalid copy" {
+    let src = """
+    use std::collections::HashMap;
+    use std::ops::Add;
+
+    #[derive(Copy, Clone)]
+    pub struct Fixed4([u32; 4]);
+
+    pub fn diff_cost(a: u8, b: u8) -> usize {
+        (a != b) as usize
+    }
+
+    pub fn add_bound<T: Add + Copy>(x: T) -> T { x }
+
+    pub fn is_word_char(c: char) -> bool {
+        c.is_alphanumeric() || c.is_alphabetic() || c.is_numeric() || c.is_whitespace()
+    }
+
+    pub fn pair_sum(p: (u32, u32)) -> u32 {
+        p.0 + p.1
+    }
+
+    pub enum WrapErr {
+        Inner(i32),
+    }
+
+    pub fn wrap_result(r: Result<u32, i32>) -> Result<u32, WrapErr> {
+        r.map_err(WrapErr::Inner)
+    }
+
+    pub fn insert_str_key(m: &mut HashMap<String, u32>, k: String, v: u32) {
+        m.insert(k, v);
+    }
+
+    pub fn range_contains(x: i64) -> bool {
+        (0i64..26i64).contains(&x)
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("{ 1u64 } else { 0u64 }")
+    assert !out.code.contains("@derive(Copy)")
+    assert !out.code.contains(": Add")
+    assert out.code.contains("p.0 + p.1")
+    assert !out.code.contains("WrapErr.Inner(_)")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave5a_bool_cast_ops_map_err_copy", src)?
+    }
+}

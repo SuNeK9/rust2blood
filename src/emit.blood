@@ -1572,6 +1572,13 @@ priv fn is_rust_only_std_bound(t: str) -> bool {
         || t == "Read" || t == "BufRead" || t == "Seek" || t == "Extend"
         || t == "FromIterator" || t == "ExactSizeIterator" || t == "DoubleEndedIterator"
         || t == "Drop" || t == "Error" || t == "Write" || t == "Index" || t == "IndexMut"
+        || t == "Add" || t == "Sub" || t == "Mul" || t == "Div" || t == "Rem"
+        || t == "BitAnd" || t == "BitOr" || t == "BitXor" || t == "Shl" || t == "Shr"
+        || t == "Neg" || t == "Not" || t == "AddAssign" || t == "SubAssign"
+        || t == "MulAssign" || t == "DivAssign" || t == "RemAssign"
+        || t == "ops::Add" || t == "ops::Sub" || t == "ops::Mul" || t == "ops::Div"
+        || t == "std::ops::Add" || t == "std::ops::Sub" || t == "std::ops::Mul" || t == "std::ops::Div"
+        || t == "core::ops::Add" || t == "core::ops::Sub" || t == "core::ops::Mul" || t == "core::ops::Div"
         || t == "fmt::Display" || t == "fmt::Debug" || t == "fmt::Write"
         || t == "std::fmt::Display" || t == "std::fmt::Debug" || t == "std::fmt::Write"
         || t == "core::fmt::Display" || t == "core::fmt::Debug" || t == "core::fmt::Write"
@@ -1685,6 +1692,21 @@ pub fn emit_struct_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, s_id: u32)
     if sema.structs.get_view(raw_name) is .Some(info) {
         derive_copy = derive_copy || info.is_copy
         derive_eq = derive_eq || info.is_eq
+    }
+    if derive_copy {
+        for fi in 0..st.fields.len {
+            let fidx = (st.fields.start + fi).to_u64()
+            if fidx < ast.id_pool.len() {
+                let fid = ast.id_pool[fidx]
+                if fid.to_u64() < ast.fields.len() {
+                    let fty = map_rust_type(ast, sema, ast.fields[fid.to_u64()].ty)
+                    if fty == "str" || fty.contains("Vec<") || fty.contains("Map<") || fty.contains("Set<") || fty.contains("std.OrderedMap<") || fty.contains("std.VecDeque<") {
+                        derive_copy = false
+                        break
+                    }
+                }
+            }
+        }
     }
     emit_derive_attr(mut ctx, derive_copy, derive_eq, st.derives.hash, st.derives.default_impl, st.derives.ord || st.derives.partial_ord)
     ctx.write_indent()
