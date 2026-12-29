@@ -279,6 +279,54 @@ priv fn try_emit_array_from_fn(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, exp
     true
 }
 
+priv fn try_emit_split_once(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, receiver: u32, args: IdRange, is_right: bool) -> bool {
+    if args.len != 1 || args.start.to_u64() >= ast.id_pool.len() {
+        return false
+    }
+    let sep_id = ast.id_pool[args.start.to_u64()]
+    let s_v = ctx.fresh_tmp("so_s")
+    let sep_v = ctx.fresh_tmp("so_sep")
+    let res_v = ctx.fresh_tmp("so_res")
+    let idx_v = ctx.fresh_tmp("so_i")
+    ctx.out.push_str("{\n")
+    ctx.indent += 1
+    ctx.write_indent()
+    ctx.out.push_str("let ${s_v} = ")
+    emit_expr(mut ctx, ast, sema, receiver)
+    ctx.out.push_byte('\n')
+    ctx.write_indent()
+    ctx.out.push_str("let ${sep_v} = ")
+    emit_split_sep_expr(mut ctx, ast, sema, sep_id)
+    ctx.out.push_byte('\n')
+    if !is_right {
+        ctx.push_line("let ${res_v}: Option<(str, str)> = try {")
+        ctx.indent += 1
+        ctx.push_line("let ${idx_v} = ${s_v}.find(${sep_v})?")
+        ctx.push_line(".Some((${s_v}[0..${idx_v}].clone(), ${s_v}[(${idx_v} + ${sep_v}.len())..${s_v}.len()].clone()))")
+        ctx.indent -= 1
+        ctx.push_line("} catch { NotFound => .None }")
+    } else {
+        let last_v = ctx.fresh_tmp("so_last")
+        let pos_v = ctx.fresh_tmp("so_pos")
+        let hit_v = ctx.fresh_tmp("so_hit")
+        ctx.push_line("let ${last_v}: Option<u64> = .None")
+        ctx.push_line("let ${pos_v}: u64 = 0")
+        ctx.push_line("while ${pos_v} + ${sep_v}.len() <= ${s_v}.len() {")
+        ctx.indent += 1
+        ctx.push_line("let ${hit_v} = ${s_v}.find_from(${sep_v}, ${pos_v}) catch { NotFound => break }")
+        ctx.push_line("${last_v} = .Some(${hit_v})")
+        ctx.push_line("${pos_v} = ${hit_v} + (if ${sep_v}.is_empty() { 1 } else { ${sep_v}.len() })")
+        ctx.indent -= 1
+        ctx.push_line("}")
+        ctx.push_line("let ${res_v}: Option<(str, str)> = if ${last_v} is .Some(${idx_v}) { .Some((${s_v}[0..${idx_v}].clone(), ${s_v}[(${idx_v} + ${sep_v}.len())..${s_v}.len()].clone())) } else { .None }")
+    }
+    ctx.push_line(res_v)
+    ctx.indent -= 1
+    ctx.write_indent()
+    ctx.out.push_byte('}')
+    true
+}
+
 pub fn try_emit_iter_chain_typed(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32, target_ty: str) -> bool {
     if expr_id == NO_ID || expr_id.to_u64() >= ast.exprs.len() {
         return false
@@ -291,6 +339,12 @@ pub fn try_emit_iter_chain_typed(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, e
         return false
     }
     let term = span_str(ast.src, method)
+    if term == "split_once" {
+        return try_emit_split_once(mut ctx, ast, sema, receiver, args, false)
+    }
+    if term == "rsplit_once" {
+        return try_emit_split_once(mut ctx, ast, sema, receiver, args, true)
+    }
     if term == "binary_search_by" {
         return try_emit_binary_search(mut ctx, ast, sema, receiver, args, true)
     }
@@ -2202,17 +2256,24 @@ priv fn infer_chain_elem_ty(ast: Ast, sema: SemaResult, locals: Map<str, str>, c
         }
         .Normal => {
             let src_id = unwrap_parens_id(ast, chain.source)
+            let range_ty = ""
             if src_id != NO_ID && src_id.to_u64() < ast.exprs.len() {
                 if ast.exprs[src_id.to_u64()].kind is .Range { lo, hi, inclusive: _ } {
                     let rt = if lo != NO_ID { infer_expr_type(ast, sema, locals, lo) } else { "" }
                     if rt.is_empty() && hi != NO_ID {
                         rt = infer_expr_type(ast, sema, locals, hi)
                     }
-                    return if !has_infer_placeholder(rt) { rt } else { "" }
+                    if !has_infer_placeholder(rt) {
+                        range_ty = rt
+                    }
                 }
             }
-            let sty = infer_expr_type(ast, sema, locals, chain.source)
-            seq_elem_ty(sty)
+            if !range_ty.is_empty() {
+                range_ty
+            } else {
+                let sty = infer_expr_type(ast, sema, locals, chain.source)
+                seq_elem_ty(sty)
+            }
         }
     }
     if base.is_empty() || has_infer_placeholder(base) {
@@ -2641,6 +2702,21 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             let inner = unwrap_result_or_option_inner(ctx.current_fn_ret)
             if !has_infer_placeholder(inner) && (inner.starts_with("Vec<") || inner.starts_with("Set<") || (inner == "str" && (source_is_chars || source_is_bytes))) {
                 collect_ty = inner
+            }
+        }
+        if collect_ty.is_empty() {
+            let tf_is_vec = false
+            if chain.term_turbofish.len == 1 && chain.term_turbofish.start.to_u64() < ast.id_pool.len() {
+                let m = map_rust_type(ast, sema, ast.id_pool[chain.term_turbofish.start.to_u64()])
+                if m == "Vec" || m.starts_with("Vec<") {
+                    tf_is_vec = true
+                }
+            }
+            if tf_is_vec || chain.target_ty == "Vec" || chain.target_ty.starts_with("Vec<") {
+                let inf_el = infer_chain_elem_ty(ast, sema, ctx.locals, chain)
+                if !inf_el.is_empty() && !has_infer_placeholder(inf_el) {
+                    collect_ty = "Vec<${inf_el}>"
+                }
             }
         }
     }
@@ -5386,5 +5462,39 @@ test "iter wave32b split_inclusive rsplit step_by slice and format hex bin specs
     assert(out.code.contains("std.enc.Case.Upper"))
     provide { std.sys.Host } {
         check_iter_e2e("wave32b_split_rsplit_fmt", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave33c collect vec infer fastcpy pos rpos chars bytes split_once rsplit_once e2e" {
+    let src = """
+    pub fn build_bytes_infer(len: usize) -> Vec<u8> {
+        let left = (0..len).map(|i| i as u8).collect::<Vec<_>>();
+        left
+    }
+
+    pub fn pos_rpos_str(s: &str) -> (Option<usize>, Option<usize>, Option<usize>, Option<usize>) {
+        let p1 = s.chars().position(|c| c == 'x');
+        let p2 = s.chars().rposition(|c| c == 'x');
+        let p3 = s.bytes().position(|b| b == b'x');
+        let p4 = s.bytes().rposition(|b| b == b'x');
+        (p1, p2, p3, p4)
+    }
+
+    pub fn split_kv(s: &str) -> Option<(&str, &str)> {
+        s.split_once(':')
+    }
+
+    pub fn rsplit_path(s: &str) -> Option<(&str, &str)> {
+        s.rsplit_once('/')
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(out.code.contains(": Vec<u8> = []"))
+    assert(!out.code.contains(".position("))
+    assert(!out.code.contains(".rposition("))
+    assert(!out.code.contains(".split_once("))
+    assert(!out.code.contains(".rsplit_once("))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave33c_vec_infer_pos_split_once", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }
