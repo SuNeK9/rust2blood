@@ -4,6 +4,7 @@ namespace rust2blood
 priv enum IterStageKind {
     Filter { closure: u32 }
     FilterMap { closure: u32 }
+    MapWhile { closure: u32 }
     FlatMap { closure: u32 }
     Flatten
     Scan { init: u32, closure: u32 }
@@ -116,10 +117,10 @@ priv fn is_iter_chain_expr(ast: Ast, expr_id: u32) -> bool {
                 let m = span_str(ast.src, msp)
                 return match m {
                     "iter" | "into_iter" | "iter_mut" | "bytes" | "chars" | "char_indices"
-                    | "lines" | "split" | "split_inclusive" | "rsplit" | "split_whitespace" | "chunks" | "chunks_mut" | "chunks_exact" | "chunks_exact_mut" | "rchunks" | "rchunks_exact" | "windows"
+                    | "lines" | "split" | "split_inclusive" | "rsplit" | "split_whitespace" | "split_ascii_whitespace" | "chunks" | "chunks_mut" | "chunks_exact" | "chunks_exact_mut" | "rchunks" | "rchunks_exact" | "windows"
                     | "keys" | "into_keys" | "values" | "into_values"
                     | "copied" | "cloned" | "by_ref" | "fuse"
-                    | "filter" | "filter_map" | "flat_map" | "flatten" | "scan" | "inspect" | "map" | "enumerate"
+                    | "filter" | "filter_map" | "map_while" | "flat_map" | "flatten" | "scan" | "inspect" | "map" | "enumerate"
                     | "take" | "take_while" | "skip" | "skip_while" | "zip" | "chain" | "cycle" | "rev" | "step_by" => true
                     _ => false
                 }
@@ -663,7 +664,7 @@ priv fn collect_iter_chain(ast: Ast, start_expr: u32) -> (bool, u32, IterSrcKind
                     src_kind = .RSplit { sep: ast.id_pool[margs.start.to_u64()] }
                     found_source = true
                     break
-                } else if m == "split_whitespace" && margs.len == 0 {
+                } else if (m == "split_whitespace" || m == "split_ascii_whitespace") && margs.len == 0 {
                     source_expr = next_recv
                     src_kind = .SplitWhitespace
                     found_source = true
@@ -709,6 +710,8 @@ priv fn collect_iter_chain(ast: Ast, start_expr: u32) -> (bool, u32, IterSrcKind
                     stages_rev.push(IterStageKind.Filter { closure: ast.id_pool[margs.start.to_u64()] })
                 } else if m == "filter_map" && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
                     stages_rev.push(IterStageKind.FilterMap { closure: ast.id_pool[margs.start.to_u64()] })
+                } else if m == "map_while" && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
+                    stages_rev.push(IterStageKind.MapWhile { closure: ast.id_pool[margs.start.to_u64()] })
                 } else if m == "flat_map" && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
                     stages_rev.push(IterStageKind.FlatMap { closure: ast.id_pool[margs.start.to_u64()] })
                 } else if m == "flatten" && margs.len == 0 {
@@ -842,6 +845,11 @@ priv fn range_elem_ty_annot(ast: Ast, ctx: EmitCtx, lo: u32, hi: u32, chain: Ite
                 checked_consumer = true
                 break
             }
+            .MapWhile { closure } => {
+                elem_unused = closure_first_param_is_wild(ast, closure)
+                checked_consumer = true
+                break
+            }
             .FlatMap { closure } => {
                 elem_unused = closure_first_param_is_wild(ast, closure)
                 checked_consumer = true
@@ -892,7 +900,7 @@ priv fn range_elem_ty_annot(ast: Ast, ctx: EmitCtx, lo: u32, hi: u32, chain: Ite
     if chain.terminal == "collect" {
         let has_elem_transform = false
         for st in chain.stages {
-            if st is .Map { .. } || st is .FilterMap { .. } || st is .FlatMap { .. } || st is .Enumerate || st is .Zip { .. } {
+            if st is .Map { .. } || st is .FilterMap { .. } || st is .MapWhile { .. } || st is .FlatMap { .. } || st is .Enumerate || st is .Zip { .. } {
                 has_elem_transform = true
                 break
             }
@@ -1630,6 +1638,11 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                 matched_any = true
                 cur = receiver
                 continue
+            } else if m == "map_while" && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                for_stages_rev.push(IterStageKind.MapWhile { closure: ast.id_pool[args.start.to_u64()] })
+                matched_any = true
+                cur = receiver
+                continue
             } else if m == "take_while" && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
                 for_stages_rev.push(IterStageKind.TakeWhile { closure: ast.id_pool[args.start.to_u64()] })
                 matched_any = true
@@ -1737,7 +1750,7 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                 src_expr = receiver
                 matched_any = true
                 break
-            } else if m == "split_whitespace" && args.len == 0 {
+            } else if (m == "split_whitespace" || m == "split_ascii_whitespace") && args.len == 0 {
                 src_kind = .SplitWhitespace
                 src_expr = receiver
                 matched_any = true
@@ -2224,10 +2237,10 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
             ctx.push_line("let ${wiv}: u64 = 0")
             ctx.push_line("while ${wiv} < ${wsv}.len() {")
             ctx.indent += 1
-            ctx.push_line("while ${wiv} < ${wsv}.len() && (${wsv}.byte(${wiv}) == ' ' || ${wsv}.byte(${wiv}) == '\\t' || ${wsv}.byte(${wiv}) == '\\n' || ${wsv}.byte(${wiv}) == '\\r') { ${wiv} += 1 }")
+            ctx.push_line("while ${wiv} < ${wsv}.len() && (${wsv}.byte(${wiv}) == ' ' || ${wsv}.byte(${wiv}) == '\\t' || ${wsv}.byte(${wiv}) == '\\n' || ${wsv}.byte(${wiv}) == '\\r' || ${wsv}.byte(${wiv}) == 12) { ${wiv} += 1 }")
             ctx.push_line("if ${wiv} >= ${wsv}.len() { break }")
             ctx.push_line("let ${wst} = ${wiv}")
-            ctx.push_line("while ${wiv} < ${wsv}.len() && ${wsv}.byte(${wiv}) != ' ' && ${wsv}.byte(${wiv}) != '\\t' && ${wsv}.byte(${wiv}) != '\\n' && ${wsv}.byte(${wiv}) != '\\r' { ${wiv} += 1 }")
+            ctx.push_line("while ${wiv} < ${wsv}.len() && ${wsv}.byte(${wiv}) != ' ' && ${wsv}.byte(${wiv}) != '\\t' && ${wsv}.byte(${wiv}) != '\\n' && ${wsv}.byte(${wiv}) != '\\r' && ${wsv}.byte(${wiv}) != 12 { ${wiv} += 1 }")
             ctx.push_line("let ${elem} = ${wsv}[${wst}..${wiv}]")
         }
         .Chars => {
@@ -2484,6 +2497,28 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                     emit_unary_fn_call(mut ctx, ast, sema, closure, elem)
                     ctx.out.push_str(") { continue }\n")
                 }
+            }
+            .MapWhile { closure } => {
+                let (pn, body_id) = unpack_closure1(ast, closure)
+                let opt_v = ctx.fresh_tmp("fmwopt")
+                let val_v = ctx.fresh_tmp("fmwv")
+                if body_id != NO_ID {
+                    let tl = ctx.locals.clone()
+                    let mw_annot = infer_from_fn_opt_annot(ast, sema, tl, body_id, "")
+                    emit_closure_param_pat(mut ctx, ast, sema, closure, 0, elem)
+                    ctx.write_indent()
+                    ctx.out.push_str("let ${opt_v}${mw_annot} = ")
+                    emit_closure_body_expr(mut ctx, ast, sema, body_id, false)
+                    ctx.out.push_byte('\n')
+                } else {
+                    ctx.write_indent()
+                    ctx.out.push_str("let ${opt_v} = ")
+                    emit_unary_fn_call(mut ctx, ast, sema, closure, elem)
+                    ctx.out.push_byte('\n')
+                }
+                let _ = pn
+                ctx.push_line("let ${val_v} = match ${opt_v} { .Some(_fmwval) => _fmwval, .None => break }")
+                elem = val_v
             }
             .TakeWhile { closure } => {
                 let (_, body_id) = unpack_closure1(ast, closure)
@@ -3213,6 +3248,10 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             .Filter { closure: _ } => has_filter_like = true
             .Inspect { closure: _ } => {}
             .FilterMap { closure: _ } => {
+                has_filter_like = true
+                last_transform_idx = si.to_i64()
+            }
+            .MapWhile { closure: _ } => {
                 has_filter_like = true
                 last_transform_idx = si.to_i64()
             }
@@ -3967,10 +4006,10 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         ctx.push_line("let ${wiv}: u64 = 0")
         ctx.push_line("while ${wiv} < ${wsv}.len() {")
         ctx.indent += 1
-        ctx.push_line("while ${wiv} < ${wsv}.len() && (${wsv}.byte(${wiv}) == ' ' || ${wsv}.byte(${wiv}) == '\\t' || ${wsv}.byte(${wiv}) == '\\n' || ${wsv}.byte(${wiv}) == '\\r') { ${wiv} += 1 }")
+        ctx.push_line("while ${wiv} < ${wsv}.len() && (${wsv}.byte(${wiv}) == ' ' || ${wsv}.byte(${wiv}) == '\\t' || ${wsv}.byte(${wiv}) == '\\n' || ${wsv}.byte(${wiv}) == '\\r' || ${wsv}.byte(${wiv}) == 12) { ${wiv} += 1 }")
         ctx.push_line("if ${wiv} >= ${wsv}.len() { break }")
         ctx.push_line("let ${wst} = ${wiv}")
-        ctx.push_line("while ${wiv} < ${wsv}.len() && ${wsv}.byte(${wiv}) != ' ' && ${wsv}.byte(${wiv}) != '\\t' && ${wsv}.byte(${wiv}) != '\\n' && ${wsv}.byte(${wiv}) != '\\r' { ${wiv} += 1 }")
+        ctx.push_line("while ${wiv} < ${wsv}.len() && ${wsv}.byte(${wiv}) != ' ' && ${wsv}.byte(${wiv}) != '\\t' && ${wsv}.byte(${wiv}) != '\\n' && ${wsv}.byte(${wiv}) != '\\r' && ${wsv}.byte(${wiv}) != 12 { ${wiv} += 1 }")
         ctx.push_line("let ${elem} = ${wsv}[${wst}..${wiv}]")
     } else if chain.src_kind is .MapKeys { ordered: _ } {
         let mk = expr_map_kind(ast, sema, ctx.locals, chain.source)
@@ -4181,6 +4220,33 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                 ctx.push_line("if ${opt_var} is .Some(${val_var}) {")
                 ctx.indent += 1
                 open_ifs += 1
+                cur_elem = val_var
+            }
+            .MapWhile { closure } => {
+                let (_, body_id) = unpack_closure1(ast, closure)
+                let opt_var = ctx.fresh_tmp("mwopt")
+                let val_var = ctx.fresh_tmp("mw")
+                let mw_fb = if si.to_i64() == last_transform_idx { collect_elem_ty } else { "" }
+                let mw_ty = if body_id != NO_ID {
+                    infer_from_fn_opt_annot(ast, sema, ctx.locals, body_id, mw_fb)
+                } else if !mw_fb.is_empty() {
+                    ": Option<${mw_fb}>"
+                } else {
+                    ""
+                }
+                if body_id != NO_ID {
+                    emit_closure_param_pat(mut ctx, ast, sema, closure, 0, cur_elem)
+                    ctx.write_indent()
+                    ctx.out.push_str("let ${opt_var}${mw_ty} = ")
+                    emit_closure_body_expr(mut ctx, ast, sema, body_id, false)
+                    ctx.out.push_byte('\n')
+                } else {
+                    ctx.write_indent()
+                    ctx.out.push_str("let ${opt_var}${mw_ty} = ")
+                    emit_unary_fn_call(mut ctx, ast, sema, closure, cur_elem)
+                    ctx.out.push_byte('\n')
+                }
+                ctx.push_line("let ${val_var} = match ${opt_var} { .Some(_mwval) => _mwval, .None => break }")
                 cur_elem = val_var
             }
             .FlatMap { closure } => {
@@ -6841,5 +6907,68 @@ test "iter wave41d scan repeat_with from_fn std dbg raw lits and macro frags e2e
     assert(lx.parse_errors.is_empty())
     provide { std.sys.Host } {
         check_iter_e2e("wave41d_scan_gen_dbg", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave42d map_while split_ascii_whitespace fuse and modern parser e2e" {
+    let src = """
+    pub fn mw_collect(xs: &[i64]) -> Vec<i64> {
+        xs.iter().copied().fuse().map_while(|x| if x < 4 { Some(x * 10) } else { None }).collect::<Vec<i64>>()
+    }
+
+    pub fn mw_for_sum(xs: &[i64]) -> i64 {
+        let mut s: i64 = 0;
+        for y in xs.iter().copied().map_while(|x| if x <= 3 { Some(x * 2) } else { None }) {
+            s += y;
+        }
+        s
+    }
+
+    pub fn ws_counts(s: &str) -> (usize, usize, usize) {
+        let a = s.split_ascii_whitespace().count();
+        let b = s.split_whitespace().count();
+        let c = s.lines().count();
+        (a, b, c)
+    }
+
+    pub fn ws_for(s: &str) -> usize {
+        let mut n = 0usize;
+        for _w in s.split_ascii_whitespace() {
+            n += 1;
+        }
+        n
+    }
+
+    #[test]
+    fn test_wave42d_runtime() {
+        let xs = [1i64, 2, 3, 4, 2, 1];
+        let v = mw_collect(&xs);
+        assert_eq!(v.len(), 3);
+        assert_eq!(v[0], 10);
+        assert_eq!(v[2], 30);
+        assert_eq!(mw_for_sum(&xs), 12);
+        let s = "alpha\\tbeta\\n  gamma\\r\\ndelta";
+        assert_eq!(ws_counts(s), (4, 4, 3));
+        assert_eq!(ws_for(s), 4);
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(!out.code.contains(".map_while("))
+    assert(!out.code.contains(".split_ascii_whitespace("))
+    assert(!out.code.contains(".split_whitespace("))
+    assert(!out.code.contains(".fuse("))
+    assert(out.code.contains(".lines()"))
+    let p = parse_rust("""
+    #[cfg_attr(feature = "std", derive(Clone, Debug))]
+    pub struct RawRec { pub r#type: i32, pub r#match: bool }
+    pub trait Hrtb { fn run<'a>(&self, x: &'a str) -> &'a str; }
+    pub fn check_bounds<T>(t: &T, cb: impl FnMut(i32) -> i32 + '_) -> Box<dyn Hrtb + Send + 'static> where for<'a> T: Hrtb {
+        let _ = (t, cb);
+        todo!()
+    }
+    """)
+    assert(p.parse_errors.is_empty())
+    provide { std.sys.Host } {
+        check_iter_e2e("wave42d_mw_ws", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }
