@@ -105,42 +105,26 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
     let st = ast.stmts[stmt_id.to_u64()]
     match st.kind {
         .Let { pat, ty, init, else_br } => {
-            ctx.write_indent()
-            ctx.out.push_str("let ")
-            let pbuf = std.bytes.Bytes.with_capacity(32)
-            let saved_p = std.mem.replace(mut ctx.out, pbuf)
-            emit_pat(mut ctx, ast, sema, pat)
-            let rendered_pat = ctx.out.to_str() catch { std.Malformed => "_" }
-            ctx.out = saved_p
-            ctx.out.push_str(rendered_pat)
-            let rendered_ty = if ty != NO_ID && !type_has_infer(ast, ty) {
-                let tbuf = std.bytes.Bytes.with_capacity(32)
-                let saved_t = std.mem.replace(mut ctx.out, tbuf)
-                ctx.emit_type(ast, sema, ty)
-                let rt = std.mem.replace(mut ctx.out, saved_t).to_str() catch { std.Malformed => "" }
-                if rt == "_" || rt.contains("<_>") || rt.contains("<_,") || rt.contains(", _>") || rt.contains("[_]") {
-                    ""
-                } else {
-                    rt
-                }
-            } else {
-                ""
-            }
-            if !rendered_ty.is_empty() {
-                ctx.out.push_str(": ")
-                ctx.out.push_str(rendered_ty)
-            } else if init != NO_ID && is_untyped_numeric_init(ast, init) {
-                if pat != NO_ID && pat.to_u64() < ast.pats.len() {
-                    if ast.pats[pat.to_u64()].kind is .Ident { is_mut: _, is_ref: _, name, subpat: NO_ID } {
-                        let lraw = span_str(ast.src, name)
-                        if ctx.inferred_local_types.get_view(lraw) is .Some(ity) && !ity.is_empty() {
-                            ctx.out.push_str(": ")
-                            ctx.out.push_str(ity)
+            if init != NO_ID {
+                // Record local `let f = |...| { ... }` closures for inlining at call sites (Blood forbids storing capturing closures).
+                if else_br == NO_ID && ty == NO_ID && pat != NO_ID && pat.to_u64() < ast.pats.len() && init.to_u64() < ast.exprs.len() {
+                    if ast.pats[pat.to_u64()].kind is .Ident { is_mut: _, is_ref: _, name: cname, subpat: NO_ID } {
+                        if ast.exprs[init.to_u64()].kind is .Closure { is_move: _, params: _, ret_ty: _, body: _ } {
+                            let craw = span_str(ast.src, cname)
+                            if !craw.is_empty() && craw != "_" {
+                                ctx.local_closures.insert(craw.clone(), init)
+                                ctx.write_indent()
+                                ctx.out.push_str("// local closure ")
+                                ctx.out.push_str(craw)
+                                ctx.out.push_str(" inlined at call sites\n")
+                                return
+                            }
                         }
                     }
                 }
-            }
-            if init != NO_ID {
+                if else_br == NO_ID && try_emit_chunks_exact_let(mut ctx, ast, sema, pat, init) {
+                    return
+                }
                 // Lower `let x = opt?;` inside `-> Option<U>` to `let .Some(x) = opt else { return .None }` (no `fails { NotFound }`).
                 if else_br == NO_ID && ctx.current_fn_ret.starts_with("Option<") && pat != NO_ID && pat.to_u64() < ast.pats.len() {
                     if ast.pats[pat.to_u64()].kind is .Ident { is_mut: l_mut, is_ref: _, name: l_name, subpat: NO_ID } {
@@ -150,7 +134,6 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
                                 if !inner_is_try {
                                     let lraw = span_str(ast.src, l_name)
                                     if l_mut { ctx.mut_vars.insert(lraw.clone()) }
-                                    ctx.out.clear()
                                     ctx.write_indent()
                                     ctx.out.push_str("let .Some(")
                                     ctx.out.push_str(escape_blood_ident(lraw))
@@ -173,7 +156,6 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
                         let ts_name = strip_generic_args(last_path_segment(span_str(ast.src, ts_path)))
                         if sema.structs.get_view(ts_name) is .Some(sinfo) && sinfo.is_tuple {
                             let tmp_ts = ctx.fresh_tmp("ts")
-                            ctx.out.clear()
                             ctx.write_indent()
                             ctx.out.push_str("let ")
                             ctx.out.push_str(tmp_ts)
@@ -213,6 +195,43 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
                         }
                     }
                 }
+            }
+            ctx.write_indent()
+            ctx.out.push_str("let ")
+            let pbuf = std.bytes.Bytes.with_capacity(32)
+            let saved_p = std.mem.replace(mut ctx.out, pbuf)
+            emit_pat(mut ctx, ast, sema, pat)
+            let rendered_pat = ctx.out.to_str() catch { std.Malformed => "_" }
+            ctx.out = saved_p
+            ctx.out.push_str(rendered_pat)
+            let rendered_ty = if ty != NO_ID && !type_has_infer(ast, ty) {
+                let tbuf = std.bytes.Bytes.with_capacity(32)
+                let saved_t = std.mem.replace(mut ctx.out, tbuf)
+                ctx.emit_type(ast, sema, ty)
+                let rt = std.mem.replace(mut ctx.out, saved_t).to_str() catch { std.Malformed => "" }
+                if rt == "_" || rt.contains("<_>") || rt.contains("<_,") || rt.contains(", _>") || rt.contains("[_]") {
+                    ""
+                } else {
+                    rt
+                }
+            } else {
+                ""
+            }
+            if !rendered_ty.is_empty() {
+                ctx.out.push_str(": ")
+                ctx.out.push_str(rendered_ty)
+            } else if init != NO_ID && is_untyped_numeric_init(ast, init) {
+                if pat != NO_ID && pat.to_u64() < ast.pats.len() {
+                    if ast.pats[pat.to_u64()].kind is .Ident { is_mut: _, is_ref: _, name, subpat: NO_ID } {
+                        let lraw = span_str(ast.src, name)
+                        if ctx.inferred_local_types.get_view(lraw) is .Some(ity) && !ity.is_empty() {
+                            ctx.out.push_str(": ")
+                            ctx.out.push_str(ity)
+                        }
+                    }
+                }
+            }
+            if init != NO_ID {
                 let ibuf = std.bytes.Bytes.with_capacity(64)
                 let saved_i = std.mem.replace(mut ctx.out, ibuf)
                 let target_bty = if ty != NO_ID && !type_has_infer(ast, ty) { map_rust_type(ast, sema, ty) } else { "" }
@@ -2075,6 +2094,59 @@ priv fn try_emit_std_wrapper_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
 }
 
 priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, args: IdRange) {
+    if callee != NO_ID && callee.to_u64() < ast.exprs.len() {
+        if ast.exprs[callee.to_u64()].kind is .Path { path: lc_path, turbofish: _ } {
+            let lc_name = span_str(ast.src, lc_path)
+            if !lc_name.is_empty() && !lc_name.contains("::") {
+                if ctx.local_closures.get_view(lc_name) is .Some(cid) {
+                    let cl_id = cid
+                    if cl_id != NO_ID && cl_id.to_u64() < ast.exprs.len() {
+                        if ast.exprs[cl_id.to_u64()].kind is .Closure { is_move: _, params: cparams, ret_ty: _, body: cbody } {
+                            let saved_locals = clone_locals_map(ctx.locals)
+                            ctx.out.push_str("{\n")
+                            ctx.indent += 1
+                            for pi in 0..cparams.len {
+                                let pidx = (cparams.start + pi).to_u64()
+                                let aidx = (args.start + pi).to_u64()
+                                if pidx < ast.id_pool.len() && aidx < ast.id_pool.len() {
+                                    let pid = ast.id_pool[pidx]
+                                    let aid = ast.id_pool[aidx]
+                                    if pid.to_u64() < ast.params.len() {
+                                        let cp = ast.params[pid.to_u64()]
+                                        let pname = span_str(ast.src, cp.name)
+                                        if pname.is_empty() && cp.pat != NO_ID && cp.pat.to_u64() < ast.pats.len() {
+                                            if ast.pats[cp.pat.to_u64()].kind is .Ident { is_mut: _, is_ref: _, name: pn, subpat: NO_ID } {
+                                                pname = span_str(ast.src, pn)
+                                            }
+                                        }
+                                        if !pname.is_empty() && pname != "_" {
+                                            ctx.write_indent()
+                                            ctx.out.push_str("let ")
+                                            ctx.out.push_str(escape_blood_ident(pname))
+                                            ctx.out.push_str(" = ")
+                                            emit_expr(mut ctx, ast, sema, aid)
+                                            ctx.out.push_byte('\n')
+                                            if cp.ty != NO_ID {
+                                                ctx.locals.insert(pname, map_rust_type(ast, sema, cp.ty))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            ctx.write_indent()
+                            emit_expr(mut ctx, ast, sema, cbody)
+                            ctx.out.push_byte('\n')
+                            ctx.indent -= 1
+                            ctx.write_indent()
+                            ctx.out.push_byte('}')
+                            ctx.locals = saved_locals
+                            return
+                        }
+                    }
+                }
+            }
+        }
+    }
     // Unwrap immediately-invoked zero-arg closures `((|| body))()` -> `{ body }`.
     if args.len == 0 && callee != NO_ID && callee.to_u64() < ast.exprs.len() {
         let u = callee
@@ -2347,8 +2419,22 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
                 return
             }
         }
-        "ptr::drop_in_place" | "std::ptr::drop_in_place" | "core::ptr::drop_in_place" => {
+        "ptr::drop_in_place" | "std::ptr::drop_in_place" | "core::ptr::drop_in_place"
+        | "ptr::write" | "std::ptr::write" | "core::ptr::write"
+        | "ptr::copy_nonoverlapping" | "std::ptr::copy_nonoverlapping" | "core::ptr::copy_nonoverlapping"
+        | "ptr::copy" | "std::ptr::copy" | "core::ptr::copy" => {
             ctx.out.push_str("()")
+            return
+        }
+        "MaybeUninit::uninit" | "std::mem::MaybeUninit::uninit" | "core::mem::MaybeUninit::uninit"
+        | "mem::MaybeUninit::uninit" => {
+            ctx.out.push_str("0u8")
+            return
+        }
+        "str::from_utf8_unchecked" | "std::str::from_utf8_unchecked" | "core::str::from_utf8_unchecked" => {
+            ctx.out.push_str("(std.text.from_utf8_slice(")
+            emit_arg_list(mut ctx, ast, sema, args, "")
+            ctx.out.push_str(") catch { std.Malformed { .. } => \"\" })")
             return
         }
         "mem::swap" | "std::mem::swap" | "core::mem::swap" => {
@@ -2574,6 +2660,10 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
             return
         }
         _ => {}
+    }
+    if raw_callee.contains("MaybeUninit") && raw_callee.ends_with("::uninit") {
+        ctx.out.push_str("0u8")
+        return
     }
     // Lower `Prim::from_le_bytes`, `Prim::from_be_bytes`, `Prim::from_ne_bytes`
     if raw_callee.ends_with("::from_le_bytes") || raw_callee.ends_with("::from_be_bytes") || raw_callee.ends_with("::from_ne_bytes") {
@@ -2826,47 +2916,16 @@ priv fn emit_arg_list(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, args: IdRang
                 }
             }
             // Annotate untyped fill literals in `Vec.filled(n, 0)` / `Vec.filled(n, 0xff)` from callee param element type.
-            let abuf = std.bytes.Bytes.with_capacity(48)
-            let saved_a = std.mem.replace(mut ctx.out, abuf)
-            emit_expr(mut ctx, ast, sema, aid)
-            let rendered_a = std.mem.replace(mut ctx.out, saved_a).to_str() catch { std.Malformed => "" }
-            if rendered_a.starts_with("Vec.filled(") && rendered_a.ends_with(")") && !fn_name.is_empty() {
-                let elem_ty = ""
+            let pt = ""
+            if !fn_name.is_empty() {
                 if sema.fn_sigs.get_view(fn_name) is .Some(sig) && i.to_u64() < sig.param_types.len() {
-                    let pt = sig.param_types[i.to_u64()]
-                    if pt.starts_with("[") && pt.ends_with("]") && !pt.contains(";") {
-                        let iv: view str = pt[1..(pt.len() - 1)]
-                        elem_ty = iv.trim()
-                    } else if extract_generic_arg(pt, "Vec<") is .Some(vt) {
-                        elem_ty = vt
-                    }
-                }
-                if is_int_blood_type(elem_ty) {
-                    let comma = rendered_a.len()
-                    let cpos = rendered_a.len()
-                    while cpos > 0 {
-                        cpos -= 1
-                        if rendered_a.byte(cpos) == ',' {
-                            comma = cpos
-                            break
-                        }
-                    }
-                    if comma < rendered_a.len() {
-                        let head_v: view str = rendered_a[0..(comma + 1)]
-                        let val_v: view str = rendered_a[(comma + 1)..(rendered_a.len() - 1)]
-                        let vt_s = val_v.trim()
-                        if !vt_s.is_empty() && vt_s.byte(0) >= '0' && vt_s.byte(0) <= '9' && rust_int_suffix(vt_s).is_empty() {
-                            ctx.out.push_str(head_v)
-                            ctx.out.push_byte(' ')
-                            ctx.out.push_str(vt_s)
-                            ctx.out.push_str(elem_ty)
-                            ctx.out.push_byte(')')
-                            continue
-                        }
-                    }
+                    pt = sig.param_types[i.to_u64()].clone()
                 }
             }
-            ctx.out.push_str(rendered_a)
+            if emit_vec_filled_annotated(mut ctx, ast, sema, aid, pt) {
+                continue
+            }
+            emit_expr(mut ctx, ast, sema, aid)
             continue
         }
         emit_expr(mut ctx, ast, sema, aid)
@@ -3271,6 +3330,11 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                     }
                     return
                 }
+            }
+        }
+        "remainder" => {
+            if args.len == 0 && try_emit_chunks_exact_remainder(mut ctx, ast, sema, receiver) {
+                return
             }
         }
         "push_str" => {
@@ -4059,9 +4123,62 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
         if needs_mut {
             ctx.out.push_str("mut ")
         }
+        let mpt = ""
+        if !mkey.is_empty() {
+            if sema.method_sigs.get_view(mkey) is .Some(sig) && i.to_u64() < sig.param_types.len() {
+                mpt = sig.param_types[i.to_u64()].clone()
+            }
+        }
+        if !needs_mut && emit_vec_filled_annotated(mut ctx, ast, sema, aid, mpt) {
+            continue
+        }
         emit_expr(mut ctx, ast, sema, aid)
     }
     ctx.out.push_byte(')')
+}
+
+priv fn emit_vec_filled_annotated(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, aid: u32, pt: str) -> bool {
+    let elem_ty = if pt.starts_with("[") && pt.ends_with("]") && !pt.contains(";") {
+        let iv: view str = pt[1..(pt.len() - 1)]
+        iv.trim()
+    } else if extract_generic_arg(pt, "Vec<") is .Some(vt) {
+        vt
+    } else {
+        ""
+    }
+    if !is_int_blood_type(elem_ty) {
+        return false
+    }
+    let abuf = std.bytes.Bytes.with_capacity(48)
+    let saved_a = std.mem.replace(mut ctx.out, abuf)
+    emit_expr(mut ctx, ast, sema, aid)
+    let rendered_a = std.mem.replace(mut ctx.out, saved_a).to_str() catch { std.Malformed => "" }
+    if rendered_a.starts_with("Vec.filled(") && rendered_a.ends_with(")") {
+        let comma = rendered_a.len()
+        let cpos = rendered_a.len()
+        while cpos > 0 {
+            cpos -= 1
+            if rendered_a.byte(cpos) == ',' {
+                comma = cpos
+                break
+            }
+        }
+        if comma < rendered_a.len() {
+            let head_v: view str = rendered_a[0..(comma + 1)]
+            let val_v: view str = rendered_a[(comma + 1)..(rendered_a.len() - 1)]
+            let vt_s = val_v.trim()
+            if !vt_s.is_empty() && vt_s.byte(0) >= '0' && vt_s.byte(0) <= '9' && rust_int_suffix(vt_s).is_empty() {
+                ctx.out.push_str(head_v)
+                ctx.out.push_byte(' ')
+                ctx.out.push_str(vt_s)
+                ctx.out.push_str(elem_ty)
+                ctx.out.push_byte(')')
+                return true
+            }
+        }
+    }
+    ctx.out.push_str(rendered_a)
+    true
 }
 
 priv fn emit_struct_lit(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, path: Span, fields: IdRange, rest: u32) {

@@ -4347,3 +4347,45 @@ test "emit and e2e blood check wave 7a generic array ref literal const vec str a
         check_emitted_pkg("wave7a_generic_arr_const_vec_for", src)?
     }
 }
+
+test "emit and e2e blood check wave 8b method vec filled local closure inline and std shims" {
+    let src = """
+    pub struct Acc {
+        pub total: u64,
+    }
+
+    impl Acc {
+        pub fn write_slice(&mut self, bytes: &[u8]) {
+            for &b in bytes {
+                self.total += b as u64;
+            }
+        }
+    }
+
+    pub fn fill_method_test() -> u64 {
+        let mut a = Acc { total: 0 };
+        a.write_slice(&vec![0xff; 8]);
+        a.total
+    }
+
+    pub fn inline_closure_test(x: u32) -> u32 {
+        let bonus = 10u32;
+        let step = |v: u32| -> u32 { v + bonus };
+        step(x) + step(1u32)
+    }
+
+    pub fn shims_test(bytes: &[u8]) {
+        let _ = core::mem::MaybeUninit::<u8>::uninit();
+        let _s = unsafe { core::str::from_utf8_unchecked(bytes) };
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("Vec.filled(8, 0xffu8)")
+    assert out.code.contains("let v = x")
+    assert out.code.contains("0u8")
+    assert out.code.contains("std.text.from_utf8_slice(")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave8b_method_fill_closure_shims", src)?
+    }
+}

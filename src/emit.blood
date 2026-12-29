@@ -134,6 +134,7 @@ pub struct EmitCtx {
     pub borrowed_noncopy_params: Set<str>
     pub in_test_fn: bool
     pub root_fn_ret_types: Map<str, str>
+    pub local_closures: Map<str, u32>
     pub opts: TranspileOptions
 }
 
@@ -492,6 +493,7 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         borrowed_noncopy_params: Set.new<str>()
         in_test_fn: false
         root_fn_ret_types: Map.new<str, str>()
+        local_closures: Map.new<str, u32>()
         opts: TranspileOptions {
             namespace_name: opts.namespace_name.clone()
             emit_tests: opts.emit_tests
@@ -562,6 +564,7 @@ pub fn EmitCtx.reset_for_file(mut ctx: EmitCtx) {
     ctx.borrowed_noncopy_params.clear()
     ctx.in_test_fn = false
     ctx.root_fn_ret_types.clear()
+    ctx.local_closures.clear()
     if ctx.dirty_local_mods {
         let s = Set.new<str>()
         for lm in ctx.base_local_mod_set.items() { let _ = s.insert(lm.clone()) }
@@ -3517,6 +3520,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     let saved_inferred_locals = std.mem.replace(mut ctx.inferred_local_types, Map.new<str, str>())
     let saved_borrowed_nc = std.mem.replace(mut ctx.borrowed_noncopy_params, Set.new<str>())
     let saved_in_test_fn = ctx.in_test_fn
+    let saved_local_closures = std.mem.replace(mut ctx.local_closures, Map.new<str, u32>())
     ctx.in_test_fn = fn_d.derives.is_test
     ctx.current_fn_name = raw_name.clone()
     let saved_self_ident = ctx.self_ident.clone()
@@ -3709,6 +3713,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
         ctx.inferred_local_types = saved_inferred_locals
         ctx.borrowed_noncopy_params = saved_borrowed_nc
         ctx.in_test_fn = saved_in_test_fn
+        ctx.local_closures = saved_local_closures
         ctx.self_ident = saved_self_ident
         return rep
     }
@@ -3870,6 +3875,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     ctx.inferred_local_types = saved_inferred_locals
     ctx.borrowed_noncopy_params = saved_borrowed_nc
     ctx.in_test_fn = saved_in_test_fn
+    ctx.local_closures = saved_local_closures
     ctx.self_ident = saved_self_ident
     FnReport {
         rust_name: raw_name
