@@ -1074,7 +1074,7 @@ priv fn pat_has_nested_range(ast: Ast, pat_id: u32) -> bool {
         return false
     }
     match ast.pats[pat_id.to_u64()].kind {
-        .Range { .. } => true
+        .Range { .. } | .Slice { .. } => true
         .Ident { subpat, .. } => pat_has_nested_range(ast, subpat)
         .Tuple { elems } => {
             for i in 0..elems.len {
@@ -1277,6 +1277,51 @@ priv fn emit_matches_nested_range_expr(mut ctx: EmitCtx, ast: Ast, sema: SemaRes
                 }
             }
             ctx.out.push_str(" }")
+        }
+        .Slice { elems } => {
+            let rest_idx = elems.len.to_u64()
+            for i in 0..elems.len {
+                let idx = (elems.start + i).to_u64()
+                if idx < ast.id_pool.len() {
+                    let eid = ast.id_pool[idx]
+                    if eid != NO_ID && eid.to_u64() < ast.pats.len() && ast.pats[eid.to_u64()].kind is .Rest {
+                        rest_idx = i.to_u64()
+                        break
+                    }
+                }
+            }
+            let has_rest = rest_idx < elems.len.to_u64()
+            let prefix_len = if has_rest { rest_idx } else { elems.len.to_u64() }
+            let suffix_len = if has_rest { elems.len.to_u64() - rest_idx - 1 } else { 0 }
+            let min_len = prefix_len + suffix_len
+            let sv = ctx.fresh_tmp("ms")
+            ctx.out.push_str("({ let ${sv} = ${val}; ")
+            if has_rest {
+                ctx.out.push_str("${sv}.len() >= ${min_len}")
+            } else {
+                ctx.out.push_str("${sv}.len() == ${min_len}")
+            }
+            for pi in 0..prefix_len {
+                let idx = (elems.start + pi.to_u32()).to_u64()
+                let eid = ast.id_pool[idx]
+                let tv = ctx.fresh_tmp("mse")
+                ctx.out.push_str(" && { let ${tv} = ${sv}[${pi}]; ")
+                emit_matches_nested_range_expr(mut ctx, ast, sema, tv, eid, "")
+                ctx.out.push_str(" }")
+            }
+            for si in 0..suffix_len {
+                let idx = (elems.start + (rest_idx + 1 + si).to_u32()).to_u64()
+                let eid = ast.id_pool[idx]
+                let from_end = suffix_len - si
+                let tv = ctx.fresh_tmp("mse")
+                ctx.out.push_str(" && { let ${tv} = ${sv}[${sv}.len() - ${from_end}]; ")
+                emit_matches_nested_range_expr(mut ctx, ast, sema, tv, eid, "")
+                ctx.out.push_str(" }")
+            }
+            if !guard_str.is_empty() {
+                ctx.out.push_str(" && (${guard_str})")
+            }
+            ctx.out.push_str(" })")
         }
         _ => {
             ctx.out.push_str("match ${val} { ")
@@ -1764,6 +1809,14 @@ priv fn format_with_rust_spec(arg_str: str, arg_ty: str, spec: str) -> str {
     }
     if s == "+" {
         return "{ let _sv = ${arg_str}; if _sv >= 0 { \"+$${_sv}\" } else { \"$${_sv}\" } }"
+    }
+    if s.starts_with("+0") && s.len() > 2 {
+        let wv: view str = s[2..s.len()]
+        let ws = wv.trim()
+        if is_fmt_digits(ws) {
+            let width = std.num.parse_u64(ws) catch { _ => 0 }
+            return "{ let _fs = \"$${${arg_str}}\"; let _fb = std.text.Builder.new(); if _fs.starts_with(\"-\") { _fb.push_byte('-'); let _rest: view str = _fs[1.._fs.len()]; while _fb.len() + _rest.len() < ${width} { _fb.push_byte('0') }; _fb.push_str(_rest) } else { _fb.push_byte('+'); while _fb.len() + _fs.len() < ${width} { _fb.push_byte('0') }; _fb.push_str(_fs) }; _fb.finish() }"
+        }
     }
     if last == 'e' || last == 'E' {
         let exp_ch = if last == 'E' { "E" } else { "e" }

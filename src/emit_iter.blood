@@ -18,6 +18,7 @@ priv enum IterStageKind {
     Zip { other: u32 }
     Chain { other: u32 }
     Cycle
+    Intersperse { sep: u32 }
     Rev
     StepBy { step: u32 }
 }
@@ -125,7 +126,7 @@ priv fn is_iter_chain_expr(ast: Ast, expr_id: u32) -> bool {
                     | "keys" | "into_keys" | "values" | "into_values"
                     | "copied" | "cloned" | "by_ref" | "fuse"
                     | "filter" | "filter_map" | "map_while" | "flat_map" | "flatten" | "scan" | "inspect" | "map" | "enumerate"
-                    | "take" | "take_while" | "skip" | "skip_while" | "zip" | "chain" | "cycle" | "rev" | "step_by" => true
+                    | "take" | "take_while" | "skip" | "skip_while" | "zip" | "chain" | "cycle" | "intersperse" | "rev" | "step_by" => true
                     _ => false
                 }
             }
@@ -518,7 +519,7 @@ pub fn try_emit_iter_chain_typed(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, e
     if term == "collect" && term_turbofish.len == 1 && term_turbofish.start.to_u64() < ast.id_pool.len() {
         let tid = ast.id_pool[term_turbofish.start.to_u64()]
         let mapped = map_rust_type(ast, sema, tid)
-        if !mapped.is_empty() && mapped != "_" && !mapped.starts_with("Vec<") && !mapped.starts_with("Set<") && !mapped.starts_with("Map<") && !mapped.starts_with("Option<Vec<") && !mapped.starts_with("Result<Vec<") && mapped != "Option<str>" && mapped != "Option<()>" && !mapped.starts_with("Result<str,") && !mapped.starts_with("Result<(),") && mapped != "str" && mapped != "Vec" && mapped != "Set" && mapped != "Map" {
+        if !mapped.is_empty() && mapped != "_" && !mapped.starts_with("Vec<") && !mapped.starts_with("Set<") && !mapped.starts_with("Map<") && !mapped.starts_with("Option<Vec<") && !mapped.starts_with("Result<Vec<") && !mapped.starts_with("Option<Set<") && !mapped.starts_with("Result<Set<") && !mapped.starts_with("Option<Map<") && !mapped.starts_with("Result<Map<") && !mapped.starts_with("Option<OrderedMap<") && !mapped.starts_with("Result<OrderedMap<") && !mapped.starts_with("Option<std.OrderedMap<") && !mapped.starts_with("Result<std.OrderedMap<") && mapped != "Option<str>" && mapped != "Option<()>" && !mapped.starts_with("Result<str,") && !mapped.starts_with("Result<(),") && mapped != "str" && mapped != "Vec" && mapped != "Set" && mapped != "Map" {
             return false
         }
     }
@@ -755,6 +756,8 @@ priv fn collect_iter_chain(ast: Ast, start_expr: u32) -> (bool, u32, IterSrcKind
                     stages_rev.push(IterStageKind.Chain { other: ast.id_pool[margs.start.to_u64()] })
                 } else if m == "cycle" && margs.len == 0 {
                     stages_rev.push(IterStageKind.Cycle)
+                } else if m == "intersperse" && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
+                    stages_rev.push(IterStageKind.Intersperse { sep: ast.id_pool[margs.start.to_u64()] })
                 } else if m == "rev" {
                     stages_rev.push(IterStageKind.Rev)
                 } else if m == "step_by" && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
@@ -4114,7 +4117,7 @@ priv fn infer_chain_elem_ty(ast: Ast, sema: SemaResult, locals: Map<str, str>, c
     for st in chain.stages {
         match st {
             .Filter { closure: _ } | .Inspect { closure: _ } | .Take { count: _ } | .TakeWhile { closure: _ }
-            | .Skip { count: _ } | .SkipWhile { closure: _ } | .Rev | .StepBy { step: _ } | .Cycle => continue
+            | .Skip { count: _ } | .SkipWhile { closure: _ } | .Rev | .StepBy { step: _ } | .Cycle | .Intersperse { sep: _ } => continue
             .Enumerate => base = "(u64, ${base})"
             .Flatten => {
                 let nt = seq_elem_ty(base)
@@ -4539,6 +4542,9 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
     let sw_vars: Vec<str> = []
     let scan_vars: Vec<str> = []
     let scan_inits: Vec<u32> = []
+    let isp_vars: Vec<str> = []
+    let isp_sep_vars: Vec<str> = []
+    let isp_seps: Vec<u32> = []
     for si in 0..chain.stages.len() {
         let st = chain.stages[si]
         match st {
@@ -4583,6 +4589,12 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                 chain_other_id = other
             }
             .Cycle => has_cycle = true
+            .Intersperse { sep } => {
+                has_nested_loop = true
+                isp_vars.push(ctx.fresh_tmp("ispseen"))
+                isp_sep_vars.push(ctx.fresh_tmp("ispsep"))
+                isp_seps.push(sep)
+            }
             .Take { count } => {
                 has_take = true
                 take_expr = count
@@ -4676,22 +4688,39 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
     let collect_is_map = chain.terminal == "collect" && is_collect_map_ty(collect_ty)
     let collect_is_opt_vec = chain.terminal == "collect" && collect_ty.starts_with("Option<Vec<") && collect_ty.ends_with(">>")
     let collect_is_res_vec = chain.terminal == "collect" && collect_ty.starts_with("Result<Vec<") && collect_ty.ends_with(">")
+    let collect_is_opt_set = chain.terminal == "collect" && collect_ty.starts_with("Option<Set<") && collect_ty.ends_with(">>")
+    let collect_is_res_set = chain.terminal == "collect" && collect_ty.starts_with("Result<Set<") && collect_ty.ends_with(">")
+    let collect_is_opt_map = chain.terminal == "collect" && (collect_ty.starts_with("Option<Map<") || collect_ty.starts_with("Option<OrderedMap<") || collect_ty.starts_with("Option<std.OrderedMap<")) && collect_ty.ends_with(">>")
+    let collect_is_res_map = chain.terminal == "collect" && (collect_ty.starts_with("Result<Map<") || collect_ty.starts_with("Result<OrderedMap<") || collect_ty.starts_with("Result<std.OrderedMap<")) && collect_ty.ends_with(">")
     let collect_is_opt_str = chain.terminal == "collect" && collect_ty == "Option<str>"
     let collect_is_res_str = chain.terminal == "collect" && collect_ty.starts_with("Result<str,") && collect_ty.ends_with(">")
     let collect_is_opt_unit = chain.terminal == "collect" && collect_ty == "Option<()>"
     let collect_is_res_unit = chain.terminal == "collect" && collect_ty.starts_with("Result<(),") && collect_ty.ends_with(">")
-    let collect_is_fallible_opt = collect_is_opt_vec || collect_is_opt_str || collect_is_opt_unit
-    let collect_is_fallible_res = collect_is_res_vec || collect_is_res_str || collect_is_res_unit
+    let collect_is_fallible_opt = collect_is_opt_vec || collect_is_opt_set || collect_is_opt_map || collect_is_opt_str || collect_is_opt_unit
+    let collect_is_fallible_res = collect_is_res_vec || collect_is_res_set || collect_is_res_map || collect_is_res_str || collect_is_res_unit
     let collect_inner_vec_ty = ""
     let collect_map_item_ty = ""
-    if collect_is_opt_vec {
+    if collect_is_opt_vec || collect_is_opt_set || collect_is_opt_map {
         let iv: view str = collect_ty[7..(collect_ty.len() - 1)]
         collect_inner_vec_ty = iv.to_owned().trim()
-        let inner_el = vec_elem_ty(collect_inner_vec_ty)
-        if !inner_el.is_empty() && !has_infer_placeholder(inner_el) {
-            collect_map_item_ty = "Option<${inner_el}>"
+        if collect_is_opt_vec {
+            let inner_el = vec_elem_ty(collect_inner_vec_ty)
+            if !inner_el.is_empty() && !has_infer_placeholder(inner_el) {
+                collect_map_item_ty = "Option<${inner_el}>"
+            }
+        } else if collect_is_opt_set {
+            let inner_el = seq_elem_ty(collect_inner_vec_ty)
+            if !inner_el.is_empty() && !has_infer_placeholder(inner_el) {
+                collect_map_item_ty = "Option<${inner_el}>"
+            }
+        } else {
+            let lt = collect_inner_vec_ty.find("<") catch { NotFound => collect_inner_vec_ty.len() }
+            if lt < collect_inner_vec_ty.len() && collect_inner_vec_ty.ends_with(">") {
+                let kv_v: view str = collect_inner_vec_ty[(lt + 1)..(collect_inner_vec_ty.len() - 1)]
+                collect_map_item_ty = "Option<(${kv_v})>"
+            }
         }
-    } else if collect_is_res_vec {
+    } else if collect_is_res_vec || collect_is_res_set || collect_is_res_map {
         let err_ty = ""
         let depth: u64 = 0
         for ci in 7..collect_ty.len() {
@@ -4708,11 +4737,24 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         }
         if collect_inner_vec_ty.is_empty() {
             collect_is_res_vec = false
+            collect_is_res_set = false
+            collect_is_res_map = false
             collect_is_fallible_res = collect_is_res_str || collect_is_res_unit
-        } else {
+        } else if collect_is_res_vec {
             let inner_el = vec_elem_ty(collect_inner_vec_ty)
             if !inner_el.is_empty() && !err_ty.is_empty() && !has_infer_placeholder(inner_el) {
                 collect_map_item_ty = "Result<${inner_el}, ${err_ty}>"
+            }
+        } else if collect_is_res_set {
+            let inner_el = seq_elem_ty(collect_inner_vec_ty)
+            if !inner_el.is_empty() && !err_ty.is_empty() && !has_infer_placeholder(inner_el) {
+                collect_map_item_ty = "Result<${inner_el}, ${err_ty}>"
+            }
+        } else {
+            let lt = collect_inner_vec_ty.find("<") catch { NotFound => collect_inner_vec_ty.len() }
+            if lt < collect_inner_vec_ty.len() && collect_inner_vec_ty.ends_with(">") && !err_ty.is_empty() {
+                let kv_v: view str = collect_inner_vec_ty[(lt + 1)..(collect_inner_vec_ty.len() - 1)]
+                collect_map_item_ty = "Result<(${kv_v}), ${err_ty}>"
             }
         }
     } else if collect_is_opt_str {
@@ -4820,6 +4862,22 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                 ctx.push_line("let ${acc}: ${collect_inner_vec_ty} = []")
                 ctx.push_line("let ${try_fold_ok_var} = true")
                 ctx.push_line("let ${try_fold_res_var}: ${collect_ty} = .Ok([])")
+            } else if collect_is_opt_set {
+                ctx.push_line("let ${acc}: ${collect_inner_vec_ty} = Set.new()")
+                ctx.push_line("let ${try_fold_ok_var} = true")
+            } else if collect_is_res_set {
+                ctx.push_line("let ${acc}: ${collect_inner_vec_ty} = Set.new()")
+                ctx.push_line("let ${try_fold_ok_var} = true")
+                ctx.push_line("let ${try_fold_res_var}: ${collect_ty} = .Ok(Set.new())")
+            } else if collect_is_opt_map {
+                let ctor = if is_collect_ordered_map_ty(collect_inner_vec_ty) { "std.OrderedMap.new()" } else { "Map.new()" }
+                ctx.push_line("let ${acc}: ${collect_inner_vec_ty} = ${ctor}")
+                ctx.push_line("let ${try_fold_ok_var} = true")
+            } else if collect_is_res_map {
+                let ctor = if is_collect_ordered_map_ty(collect_inner_vec_ty) { "std.OrderedMap.new()" } else { "Map.new()" }
+                ctx.push_line("let ${acc}: ${collect_inner_vec_ty} = ${ctor}")
+                ctx.push_line("let ${try_fold_ok_var} = true")
+                ctx.push_line("let ${try_fold_res_var}: ${collect_ty} = .Ok(${ctor})")
             } else if collect_is_opt_str {
                 ctx.push_line("let ${acc} = \"\"")
                 ctx.push_line("let ${try_fold_ok_var} = true")
@@ -5047,13 +5105,13 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             } else {
                 ctx.push_line("if ${try_fold_ok_var} { .Some(()) } else { .None }")
             }
-        } else if collect_is_opt_vec || collect_is_opt_str {
+        } else if collect_is_opt_vec || collect_is_opt_set || collect_is_opt_map || collect_is_opt_str {
         ctx.push_line("let ${try_fold_res_var}: ${collect_ty} = if ${try_fold_ok_var} { .Some(${acc}) } else { .None }")
         ctx.push_line(try_fold_res_var)
     } else if collect_is_opt_unit {
         ctx.push_line("let ${try_fold_res_var}: ${collect_ty} = if ${try_fold_ok_var} { .Some(()) } else { .None }")
         ctx.push_line(try_fold_res_var)
-    } else if collect_is_res_vec || collect_is_res_str {
+    } else if collect_is_res_vec || collect_is_res_set || collect_is_res_map || collect_is_res_str {
         ctx.push_line("if ${try_fold_ok_var} { ${try_fold_res_var} = .Ok(${acc}) }")
         ctx.push_line(try_fold_res_var)
     } else if collect_is_res_unit {
@@ -5081,6 +5139,15 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         ctx.write_indent()
         ctx.out.push_str("let ${scv} = ")
         emit_expr(mut ctx, ast, sema, scan_inits[sci])
+        ctx.out.push_byte('\n')
+    }
+    for ispi in 0..isp_vars.len() {
+        let iv = isp_vars[ispi]
+        let sv = isp_sep_vars[ispi]
+        ctx.push_line("let ${iv} = false")
+        ctx.write_indent()
+        ctx.out.push_str("let ${sv} = ")
+        emit_expr(mut ctx, ast, sema, isp_seps[ispi])
         ctx.out.push_byte('\n')
     }
 
@@ -5818,6 +5885,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
     let sw_pos: u64 = 0
     let en_pos: u64 = 0
     let scan_pos: u64 = 0
+    let isp_pos: u64 = 0
     for si in 0..chain.stages.len() {
         let st = chain.stages[si]
         match st {
@@ -5923,6 +5991,22 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                 ctx.indent += 1
                 open_is_loop.push(true)
                 cur_elem = flat_var
+            }
+            .Intersperse { sep: _ } => {
+                let iv = isp_vars[isp_pos]
+                let sv = isp_sep_vars[isp_pos]
+                isp_pos += 1
+                let cnt_v = ctx.fresh_tmp("ispcnt")
+                let idx_v = ctx.fresh_tmp("ispi")
+                let el_v = ctx.fresh_tmp("ispel")
+                ctx.push_line("let ${cnt_v}: u64 = if ${iv} { 2 } else { ${iv} = true; 1 }")
+                ctx.push_line("let ${idx_v}: u64 = 0")
+                ctx.push_line("while ${idx_v} < ${cnt_v} {")
+                ctx.indent += 1
+                open_is_loop.push(true)
+                ctx.push_line("let ${el_v} = if ${cnt_v} == 2 && ${idx_v} == 0 { ${sv} } else { ${cur_elem} }")
+                ctx.push_line("${idx_v} += 1")
+                cur_elem = el_v
             }
             .Scan { init: _, closure } => {
                 let scv = scan_vars[scan_pos]
@@ -6103,6 +6187,22 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                 let cv = ctx.fresh_tmp("cv")
                 let ce = ctx.fresh_tmp("ce")
                 ctx.push_line("match ${cur_elem} { .Ok(${cv}) => ${acc}.push(${cv}), .Err(${ce}) => { ${try_fold_res_var} = .Err(${ce}); ${try_fold_ok_var} = false; ${brk_stmt} } }")
+            } else if collect_is_opt_set {
+                let cv = ctx.fresh_tmp("cv")
+                ctx.push_line("if ${cur_elem} is .Some(${cv}) { ${acc}.insert(${cv}) } else { ${try_fold_ok_var} = false; ${brk_stmt} }")
+            } else if collect_is_res_set {
+                let cv = ctx.fresh_tmp("cv")
+                let ce = ctx.fresh_tmp("ce")
+                ctx.push_line("match ${cur_elem} { .Ok(${cv}) => ${acc}.insert(${cv}), .Err(${ce}) => { ${try_fold_res_var} = .Err(${ce}); ${try_fold_ok_var} = false; ${brk_stmt} } }")
+            } else if collect_is_opt_map {
+                let ck = ctx.fresh_tmp("ck")
+                let cv = ctx.fresh_tmp("cv")
+                ctx.push_line("if ${cur_elem} is .Some((${ck}, ${cv})) { ${acc}.insert(${ck}, ${cv}) } else { ${try_fold_ok_var} = false; ${brk_stmt} }")
+            } else if collect_is_res_map {
+                let ck = ctx.fresh_tmp("ck")
+                let cv = ctx.fresh_tmp("cv")
+                let ce = ctx.fresh_tmp("ce")
+                ctx.push_line("match ${cur_elem} { .Ok((${ck}, ${cv})) => ${acc}.insert(${ck}, ${cv}), .Err(${ce}) => { ${try_fold_res_var} = .Err(${ce}); ${try_fold_ok_var} = false; ${brk_stmt} } }")
             } else if collect_is_opt_str {
                 let cv = ctx.fresh_tmp("cv")
                 ctx.push_line("if ${cur_elem} is .Some(${cv}) { std.text.push_scalar(mut ${acc}, ${cv}) } else { ${try_fold_ok_var} = false; ${brk_stmt} }")
@@ -6734,13 +6834,13 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         ctx.push_line("${acc} is .Greater")
     } else if chain.terminal == "ge" {
         ctx.push_line("!(${acc} is .Less)")
-    } else if collect_is_opt_vec || collect_is_opt_str {
+    } else if collect_is_opt_vec || collect_is_opt_set || collect_is_opt_map || collect_is_opt_str {
         ctx.push_line("let ${try_fold_res_var}: ${collect_ty} = if ${try_fold_ok_var} { .Some(${acc}) } else { .None }")
         ctx.push_line(try_fold_res_var)
     } else if collect_is_opt_unit {
         ctx.push_line("let ${try_fold_res_var}: ${collect_ty} = if ${try_fold_ok_var} { .Some(()) } else { .None }")
         ctx.push_line(try_fold_res_var)
-    } else if collect_is_res_vec || collect_is_res_str {
+    } else if collect_is_res_vec || collect_is_res_set || collect_is_res_map || collect_is_res_str {
         ctx.push_line("if ${try_fold_ok_var} { ${try_fold_res_var} = .Ok(${acc}) }")
         ctx.push_line(try_fold_res_var)
     } else if collect_is_res_unit {
@@ -9974,5 +10074,58 @@ test "iter wave59d fallible str unit collect partition unzip stringify macro vec
     assert(!out.code.contains(".unzip("))
     provide { std.sys.Host } {
         check_iter_e2e("wave59d_fallible_str_unit_part_vec", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave60d fallible map set collect intersperse arr into_iter sign0 fmt slice matches e2e" {
+    let src = """
+    use std::collections::{HashMap, HashSet};
+
+    pub fn fallible_map_set(xs: &[i64]) -> (Option<HashSet<i64>>, Result<HashMap<i64, i64>, &'static str>) {
+        let os = xs.iter().map(|x| if *x > 0 { Some(*x) } else { None }).collect::<Option<HashSet<i64>>>();
+        let rm = xs.iter().map(|x| if *x > 0 { Ok((*x, *x * 10)) } else { Err("neg") }).collect::<Result<HashMap<i64, i64>, &'static str>>();
+        (os, rm)
+    }
+
+    pub fn intersperse_and_arr() -> (Vec<i64>, i64, i64) {
+        let iv: Vec<i64> = [1i64, 2, 3].into_iter().intersperse(0).collect();
+        let sm: i64 = [10i64, 20, 30].into_iter().map(|x| x + 1).sum();
+        let mut fs: i64 = 0;
+        for x in [2i64, 4, 6].into_iter() { fs += x; }
+        (iv, sm, fs)
+    }
+
+    pub fn fmt_and_slice_matches(xs: &[i64]) -> (String, bool) {
+        let f = format!("{:+06}|{:+06}|{:+06}", 42i64, -42i64, 0i64);
+        let m = matches!(xs, [1, 2] | [1, .., 9]);
+        (f, m)
+    }
+
+    #[test]
+    fn test_wave60d_runtime() {
+        let ok = [1i64, 2, 3];
+        let (os, rm) = fallible_map_set(&ok);
+        assert_eq!(os.unwrap().len(), 3);
+        assert_eq!(rm.unwrap().len(), 3);
+        let bad = [1i64, -2, 3];
+        let (os2, rm2) = fallible_map_set(&bad);
+        assert!(os2.is_none());
+        assert_eq!(rm2.err(), Some("neg"));
+        let (iv, sm, fs) = intersperse_and_arr();
+        assert_eq!(iv, vec![1, 0, 2, 0, 3]);
+        assert_eq!((sm, fs), (63, 12));
+        let (f, m1) = fmt_and_slice_matches(&[1, 2]);
+        assert_eq!(f, "+00042|-00042|+00000");
+        assert!(m1);
+        assert!(fmt_and_slice_matches(&[1, 5, 9]).1);
+        assert!(fmt_and_slice_matches(&[1, 9]).1);
+        assert!(!fmt_and_slice_matches(&[1, 3]).1);
+        assert!(!fmt_and_slice_matches(&[]).1);
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(!out.code.contains(".intersperse("))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave60d_fms_isp_sign0_slice_m", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }
