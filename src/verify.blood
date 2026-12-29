@@ -777,7 +777,7 @@ priv fn emit_verify_main_body(
         let vectors: Vec<str> = []
         let has_mut_slice = false
         for j in 0..f.args.len() {
-            if is_abi_mut_slice(f.args[j].ty) || ((f.args[j].orig_size.starts_with("mut_struct:") || f.args[j].orig_size.starts_with("mut_slice_struct:")) && f.args[j].struct_fields.len() > 0) {
+            if is_abi_mut_slice(f.args[j].ty) || ((f.args[j].orig_size.starts_with("mut_struct:") || f.args[j].orig_size.starts_with("mut_slice_struct:") || f.args[j].orig_size.starts_with("mut_vec_struct:")) && f.args[j].struct_fields.len() > 0) {
                 has_mut_slice = true
                 break
             }
@@ -841,10 +841,11 @@ priv fn emit_verify_main_body(
                         let o1 = if sfs[1].orig_ty == "usize" || sfs[1].orig_ty == "isize" { "(${l1}) as ${sfs[1].orig_ty}" } else { l1.clone() }
                         orig_args.push_str("(${o0}, ${o1})")
                         bind_args.push_str("${l0}, ${l1}")
-                    } else if f.args[j].orig_size.starts_with("mut_slice_struct:") && f.args[j].struct_fields.len() > 0 {
+                    } else if (f.args[j].orig_size.starts_with("mut_slice_struct:") || f.args[j].orig_size.starts_with("mut_vec_struct:")) && f.args[j].struct_fields.len() > 0 {
                         let sfs = f.args[j].struct_fields
                         let osz = f.args[j].orig_size
-                        let sname = osz[17..osz.len()].clone()
+                        let off: u64 = if osz.starts_with("mut_vec_struct:") { 15 } else { 17 }
+                        let sname = osz[off..osz.len()].clone()
                         let n = s % 5
                         let ob = std.bytes.Bytes.with_capacity(128)
                         ob.push_str("vec![")
@@ -1062,7 +1063,7 @@ priv fn emit_verify_main_body(
                 let bind_a_str = verify_bytes_str(move bind_args)
                 let orig_call = "${orig_fn_path}(${orig_a_str})${orig_suffix}"
                 let bind_call = "bindings::${f.name}(${bind_a_str}).unwrap()${bind_suffix}"
-                let (orig_expr, bind_expr) = if f.ret_struct_fields.len() > 0 && f.orig_ret.starts_with("vec_struct:") {
+                let (orig_expr, bind_expr) = if f.ret_struct_fields.len() > 0 && (f.orig_ret.starts_with("vec_struct:") || f.orig_ret.starts_with("opt_vec_struct:") || f.orig_ret.starts_with("res_vec_struct:")) {
                 let sfs = f.ret_struct_fields
                 let ob = std.bytes.Bytes.with_capacity(64)
                 let bb = std.bytes.Bytes.with_capacity(64)
@@ -1088,10 +1089,28 @@ priv fn emit_verify_main_body(
                     }
                 }
                 if sfs.len() > 1 { ob.push_byte(')'); bb.push_byte(')') }
-                (
-                    "{ let __sv = ${orig_fn_path}(${orig_a_str}); ${verify_bytes_str(move ob)} }",
-                    "{ let __t = bindings::${f.name}(${bind_a_str}).unwrap(); ${verify_bytes_str(move bb)} }",
-                )
+                let ob_s = verify_bytes_str(move ob)
+                let bb_s = verify_bytes_str(move bb)
+                if is_abi_option(f.result) {
+                    (
+                        "${orig_fn_path}(${orig_a_str}).map(|__sv| ${ob_s})",
+                        "bindings::${f.name}(${bind_a_str}).unwrap().map(|__t| ${bb_s})",
+                    )
+                } else if is_abi_result(f.result) {
+                    let err_t = abi_result_err(f.result)
+                    let ee_map = verify_err_enum_map(f)
+                    let em = if !ee_map.is_empty() { ee_map } else if err_t == "str" { ".map_err(|e| e.to_string())" } else if err_t.starts_with("f") { ".map_err(|e| e.to_bits())" } else if err_t == "u64" { ".map_err(|e| e as u64)" } else if err_t == "i64" { ".map_err(|e| e as i64)" } else { "" }
+                    let bem = if err_t.starts_with("f") { ".map_err(|e| e.to_bits())" } else { "" }
+                    (
+                        "${orig_fn_path}(${orig_a_str}).map(|__sv| ${ob_s})${em}",
+                        "bindings::${f.name}(${bind_a_str}).unwrap().map(|__t| ${bb_s})${bem}",
+                    )
+                } else {
+                    (
+                        "{ let __sv = ${orig_fn_path}(${orig_a_str}); ${ob_s} }",
+                        "{ let __t = bindings::${f.name}(${bind_a_str}).unwrap(); ${bb_s} }",
+                    )
+                }
             } else if f.ret_struct_fields.len() > 0 {
                 let sfs = f.ret_struct_fields
                 let ob = std.bytes.Bytes.with_capacity(64)
@@ -1176,7 +1195,7 @@ priv fn emit_verify_main_body(
                             out.push_str("original::${ename}::${evs[ei]} => ${ei}u32")
                         }
                         out.push_str(" }).collect::<Vec<u32>>(), __bind_a${j}, \"${f.name} mut enum slice arg ${j} sample ${s}\");\n")
-                    } else if f.args[j].orig_size.starts_with("mut_slice_struct:") && f.args[j].struct_fields.len() > 0 {
+                    } else if (f.args[j].orig_size.starts_with("mut_slice_struct:") || f.args[j].orig_size.starts_with("mut_vec_struct:")) && f.args[j].struct_fields.len() > 0 {
                         let sfs = f.args[j].struct_fields
                         for fi in 0..sfs.len() {
                             let ft = sfs[fi].ty
@@ -1518,7 +1537,7 @@ priv fn emit_verify_main_body(
             if is_batch {
                 vectors.push(args_str.clone())
             }
-            let (orig_expr, bind_expr) = if f.ret_struct_fields.len() > 0 && f.orig_ret.starts_with("vec_struct:") {
+            let (orig_expr, bind_expr) = if f.ret_struct_fields.len() > 0 && (f.orig_ret.starts_with("vec_struct:") || f.orig_ret.starts_with("opt_vec_struct:") || f.orig_ret.starts_with("res_vec_struct:")) {
                 let sfs = f.ret_struct_fields
                 let ob = std.bytes.Bytes.with_capacity(64)
                 let bb = std.bytes.Bytes.with_capacity(64)
@@ -1544,10 +1563,28 @@ priv fn emit_verify_main_body(
                     }
                 }
                 if sfs.len() > 1 { ob.push_byte(')'); bb.push_byte(')') }
-                (
-                    "{ let __sv = ${orig_fn_path}(${orig_args_str}); ${verify_bytes_str(move ob)} }",
-                    "{ let __t = bindings::${f.name}(${args_str}).unwrap(); ${verify_bytes_str(move bb)} }",
-                )
+                let ob_s = verify_bytes_str(move ob)
+                let bb_s = verify_bytes_str(move bb)
+                if is_abi_option(f.result) {
+                    (
+                        "${orig_fn_path}(${orig_args_str}).map(|__sv| ${ob_s})",
+                        "bindings::${f.name}(${args_str}).unwrap().map(|__t| ${bb_s})",
+                    )
+                } else if is_abi_result(f.result) {
+                    let err_t = abi_result_err(f.result)
+                    let ee_map = verify_err_enum_map(f)
+                    let em = if !ee_map.is_empty() { ee_map } else if err_t == "str" { ".map_err(|e| e.to_string())" } else if err_t.starts_with("f") { ".map_err(|e| e.to_bits())" } else if err_t == "u64" { ".map_err(|e| e as u64)" } else if err_t == "i64" { ".map_err(|e| e as i64)" } else { "" }
+                    let bem = if err_t.starts_with("f") { ".map_err(|e| e.to_bits())" } else { "" }
+                    (
+                        "${orig_fn_path}(${orig_args_str}).map(|__sv| ${ob_s})${em}",
+                        "bindings::${f.name}(${args_str}).unwrap().map(|__t| ${bb_s})${bem}",
+                    )
+                } else {
+                    (
+                        "{ let __sv = ${orig_fn_path}(${orig_args_str}); ${ob_s} }",
+                        "{ let __t = bindings::${f.name}(${args_str}).unwrap(); ${bb_s} }",
+                    )
+                }
             } else if f.ret_struct_fields.len() > 0 {
                 let sfs = f.ret_struct_fields
                 let ob = std.bytes.Bytes.with_capacity(64)

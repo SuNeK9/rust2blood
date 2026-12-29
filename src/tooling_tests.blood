@@ -4637,3 +4637,43 @@ test "e2e wave 75b bridge verify &mut [Struct] and Vec<Struct> returns" {
         assert dts_src.contains("export function make_line(x0: bigint): Array<{ x: bigint; y: bigint }>;")
     }
 }
+
+test "e2e wave 76b bridge verify Option/Result<Vec<Struct>> and &mut Vec<Struct>" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave76b_opt_res_mut_vec_struct"
+        let src_path = "${base}/orm.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        pub struct Point {
+            pub x: i64,
+            pub y: i64,
+        }
+        pub fn push_origin(pts: &mut Vec<Point>) -> u64 {
+            pts.push(Point { x: 0, y: 0 });
+            pts.len() as u64
+        }
+        pub fn opt_line(ok: bool) -> Option<Vec<Point>> {
+            if ok { Some(vec![Point { x: 1, y: 2 }, Point { x: 3, y: 4 }]) } else { None }
+        }
+        pub fn res_line(ok: bool) -> Result<Vec<Point>, &'static str> {
+            if ok { Ok(vec![Point { x: 5, y: 6 }]) } else { Err("bad") }
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir.clone(), "--verify", "--count", "8", "--namespace", "ormmod"])
+        assert rc == 0
+
+        let rs_src = std.sys.Fs.read_text("${out_dir}/bindings.rs") catch { _ => { assert false; return } }
+        assert rs_src.contains("pub fn push_origin(x0_f0: &mut Vec<i64>, x0_f1: &mut Vec<i64>)")
+        assert rs_src.contains("pub fn opt_line(x0: bool) -> Result<Option<(Vec<i64>, Vec<i64>)>, i32>")
+        assert rs_src.contains("pub fn res_line(x0: bool) -> Result<Result<(Vec<i64>, Vec<i64>), String>, i32>")
+
+        let h_src = std.sys.Fs.read_text("${out_dir}/bindings.h") catch { _ => { assert false; return } }
+        assert h_src.contains("x0_f0_in_ptr, size_t x0_f0_in_len, int64_t *x0_f0_out_ptr, size_t x0_f0_out_len")
+        assert h_src.contains("out_err_ptr, size_t out_err_len, uint64_t *out_err_len_ptr, size_t out_err_len_len")
+
+        let dts_src = std.sys.Fs.read_text("${out_dir}/node/index.d.ts") catch { _ => { assert false; return } }
+        assert dts_src.contains("Array<{ x: bigint; y: bigint }> | null")
+    }
+}

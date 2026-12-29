@@ -57,7 +57,7 @@ priv fn push_blood_struct_ctor(mut out: std.bytes.Bytes, sname: str, sfs: Vec<Br
     out.push_str(" }")
 }
 
-priv fn push_blood_soa_struct_ctor(mut out: std.bytes.Bytes, sname: str, sfs: Vec<BridgeStructField>, arg_i: u64, idx_var: str) {
+priv fn push_blood_soa_struct_ctor_sfx(mut out: std.bytes.Bytes, sname: str, sfs: Vec<BridgeStructField>, arg_i: u64, idx_var: str, sfx: str) {
     out.push_str("${sname} { ")
     let fi: u64 = 0
     while fi < sfs.len() {
@@ -65,7 +65,7 @@ priv fn push_blood_soa_struct_ctor(mut out: std.bytes.Bytes, sname: str, sfs: Ve
         let p = sfs[fi].parent_name
         if p.is_empty() {
             out.push_str("${sfs[fi].name}: ")
-            push_struct_field_to_blood(mut out, sfs[fi], "x${arg_i}_f${fi}[${idx_var}]")
+            push_struct_field_to_blood(mut out, sfs[fi], "x${arg_i}_f${fi}${sfx}[${idx_var}]")
             fi += 1
         } else {
             out.push_str("${p}: ${sfs[fi].parent_ty} { ")
@@ -73,7 +73,7 @@ priv fn push_blood_soa_struct_ctor(mut out: std.bytes.Bytes, sname: str, sfs: Ve
             while fi < sfs.len() && sfs[fi].parent_name == p {
                 if inner_i > 0 { out.push_str(", ") }
                 out.push_str("${sfs[fi].leaf_name}: ")
-                push_struct_field_to_blood(mut out, sfs[fi], "x${arg_i}_f${fi}[${idx_var}]")
+                push_struct_field_to_blood(mut out, sfs[fi], "x${arg_i}_f${fi}${sfx}[${idx_var}]")
                 fi += 1
                 inner_i += 1
             }
@@ -81,6 +81,10 @@ priv fn push_blood_soa_struct_ctor(mut out: std.bytes.Bytes, sname: str, sfs: Ve
         }
     }
     out.push_str(" }")
+}
+
+priv fn push_blood_soa_struct_ctor(mut out: std.bytes.Bytes, sname: str, sfs: Vec<BridgeStructField>, arg_i: u64, idx_var: str) {
+    push_blood_soa_struct_ctor_sfx(mut out, sname, sfs, arg_i, idx_var, "")
 }
 
 pub struct BridgeArg {
@@ -1099,6 +1103,15 @@ priv fn push_napi_mut_struct_wb(mut out: std.bytes.Bytes, f: BridgeFn) {
                 out.push_str("        CHECK(napi_set_named_property(env,_el,\"${sfs[fi].name}\",_wb)==napi_ok); }\n")
             }
             out.push_str("    }\n")
+        } else if is_mut_vec_struct_arg(f.args[j]) {
+            let sfs = f.args[j].struct_fields
+            out.push_str("    if (x${j}_out_l > 1024) x${j}_out_l = 1024;\n    for (uint64_t _wi=0;_wi<x${j}_out_l;_wi++) {\n        napi_value _el; CHECK(napi_create_object(env,&_el)==napi_ok);\n")
+            for fi in 0..sfs.len() {
+                out.push_str("        { napi_value _wb; ")
+                push_napi_scalar_val(mut out, sfs[fi].ty, "x${j}_f${fi}_out[_wi]", "_wb")
+                out.push_str("        CHECK(napi_set_named_property(env,_el,\"${sfs[fi].name}\",_wb)==napi_ok); }\n")
+            }
+            out.push_str("        CHECK(napi_set_element(env,args[${j}],(uint32_t)_wi,_el)==napi_ok);\n    }\n")
         }
     }
 }
@@ -1422,7 +1435,7 @@ priv fn is_mut_str_arg(arg: BridgeArg) -> bool {
 }
 
 priv fn is_mut_vec_arg(arg: BridgeArg) -> bool {
-    arg.orig_size.starts_with("mut_vec") || arg.orig_size == "mut_str"
+    (arg.orig_size.starts_with("mut_vec") && !arg.orig_size.starts_with("mut_vec_struct:")) || arg.orig_size == "mut_str"
 }
 
 priv fn has_mut_vec_arg(f: BridgeFn) -> bool {
@@ -1572,13 +1585,26 @@ priv fn enum_slice_type_name(osz: str) -> str {
     osz[off..osz.len()]
 }
 
+priv fn is_mut_vec_struct_arg(arg: BridgeArg) -> bool {
+    arg.orig_size.starts_with("mut_vec_struct:") && arg.struct_fields.len() > 0
+}
+
+priv fn has_mut_vec_struct_arg(f: BridgeFn) -> bool {
+    for j in 0..f.args.len() {
+        if is_mut_vec_struct_arg(f.args[j]) {
+            return true
+        }
+    }
+    false
+}
+
 priv fn is_mut_struct_slice_arg(arg: BridgeArg) -> bool {
     arg.orig_size.starts_with("mut_slice_struct:") && arg.struct_fields.len() > 0
 }
 
 priv fn has_mut_struct_slice_arg(f: BridgeFn) -> bool {
     for j in 0..f.args.len() {
-        if is_mut_struct_slice_arg(f.args[j]) {
+        if is_mut_struct_slice_arg(f.args[j]) || is_mut_vec_struct_arg(f.args[j]) {
             return true
         }
     }
@@ -1586,11 +1612,11 @@ priv fn has_mut_struct_slice_arg(f: BridgeFn) -> bool {
 }
 
 priv fn is_struct_slice_arg(arg: BridgeArg) -> bool {
-    (arg.orig_size.starts_with("slice_struct:") || arg.orig_size.starts_with("vec_struct:") || arg.orig_size.starts_with("mut_slice_struct:")) && arg.struct_fields.len() > 0
+    (arg.orig_size.starts_with("slice_struct:") || arg.orig_size.starts_with("vec_struct:") || arg.orig_size.starts_with("mut_slice_struct:") || arg.orig_size.starts_with("mut_vec_struct:")) && arg.struct_fields.len() > 0
 }
 
 priv fn is_vec_struct_ret(f: BridgeFn) -> bool {
-    f.orig_ret.starts_with("vec_struct:") && f.ret_struct_fields.len() > 0
+    (f.orig_ret.starts_with("vec_struct:") || f.orig_ret.starts_with("opt_vec_struct:") || f.orig_ret.starts_with("res_vec_struct:")) && f.ret_struct_fields.len() > 0
 }
 
 priv fn has_struct_slice_arg(f: BridgeFn) -> bool {
@@ -1604,6 +1630,7 @@ priv fn has_struct_slice_arg(f: BridgeFn) -> bool {
 
 priv fn struct_slice_type_name(osz: str) -> str {
     let off: u64 = if osz.starts_with("mut_slice_struct:") { 17 }
+        else if osz.starts_with("mut_vec_struct:") { 15 }
         else if osz.starts_with("slice_struct:") { 13 }
         else if osz.starts_with("vec_struct:") { 11 }
         else { 0 }
@@ -1822,6 +1849,11 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str, enums: Map<str
                         is_mut = true
                         orig_size = "mut_vec_enum:${elem}"
                         ty = "mut [u32]"
+                    } else if structs.get_view(elem) is .Some(sfs) && sfs.len() <= 4 {
+                        for si in 0..sfs.len() { struct_fs.push(sfs[si].clone()) }
+                        is_mut = true
+                        orig_size = "mut_vec_struct:${elem}"
+                        ty = "mut [struct:${elem}]"
                     } else {
                         let elem_abi = normalize_abi_scalar_or_size(elem)
                         if !elem_abi.is_empty() {
@@ -1974,10 +2006,10 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str, enums: Map<str
                 for ei in 0..evs.len() { enum_vs.push(evs[ei].clone()) }
                 orig_size = if is_mut { "mut_vec_enum:${elem_raw}" } else { "vec_enum:${elem_raw}" }
                 ty = if is_mut { "mut [u32]" } else { "[u32]" }
-            } else if !is_mut && structs.get_view(elem_raw) is .Some(sfs) && sfs.len() <= 4 {
+            } else if structs.get_view(elem_raw) is .Some(sfs) && sfs.len() <= 4 {
                 for si in 0..sfs.len() { struct_fs.push(sfs[si].clone()) }
-                orig_size = "vec_struct:${elem_raw}"
-                ty = "[struct:${elem_raw}]"
+                orig_size = if is_mut { "mut_vec_struct:${elem_raw}" } else { "vec_struct:${elem_raw}" }
+                ty = if is_mut { "mut [struct:${elem_raw}]" } else { "[struct:${elem_raw}]" }
             } else {
                 let elem = normalize_abi_scalar_or_size(elem_raw)
                 if !elem.is_empty() {
@@ -2236,6 +2268,26 @@ priv fn parse_pub_fn_line_impl(line: str, is_rust: bool, enums: Map<str, Vec<str
         for si in 0..sfs.len() { ret_struct_fs.push(sfs[si].clone()) }
         orig_ret = "vec_struct:${sname}"
         ret_ty = "Vec<struct:${sname}>"
+    } else if is_abi_option(ret_norm) && is_abi_vec_return(abi_option_inner(ret_norm)) && structs.get_view(abi_vec_inner(abi_option_inner(ret_norm))) is .Some(sfs) && sfs.len() <= 4 {
+        let sname = abi_vec_inner(abi_option_inner(ret_norm))
+        for si in 0..sfs.len() { ret_struct_fs.push(sfs[si].clone()) }
+        orig_ret = "opt_vec_struct:${sname}"
+        ret_ty = "Option<Vec<struct:${sname}>>"
+    } else if is_abi_result(ret_norm) && is_abi_vec_return(abi_result_ok(ret_norm)) && structs.get_view(abi_vec_inner(abi_result_ok(ret_norm))) is .Some(sfs) && sfs.len() <= 4 {
+        let sname = abi_vec_inner(abi_result_ok(ret_norm))
+        let (err_ty, err_sfx, eevs) = parse_res_err_ty(abi_result_err(ret_norm), enums)
+        let (es_ty, es_sfx, esfs) = if err_ty.is_empty() { parse_res_err_struct(abi_result_err(ret_norm), structs) } else { let e0: Vec<BridgeStructField> = []; ("", "", e0) }
+        if err_ty.len() > 0 {
+            for si in 0..sfs.len() { ret_struct_fs.push(sfs[si].clone()) }
+            ret_err_enum_vs = move eevs
+            orig_ret = "res_vec_struct:${sname}${err_sfx}"
+            ret_ty = "Result<Vec<struct:${sname}>, ${err_ty}>"
+        } else if es_ty.len() > 0 {
+            for si in 0..sfs.len() { ret_struct_fs.push(sfs[si].clone()) }
+            ret_err_struct_fs = move esfs
+            orig_ret = "res_vec_struct:${sname}${es_sfx}"
+            ret_ty = "Result<Vec<struct:${sname}>, ${es_ty}>"
+        }
     } else if is_abi_vec_return(ret_norm) && enums.get_view(abi_vec_inner(ret_norm)) is .Some(evs) {
         let ename = abi_vec_inner(ret_norm)
         for ei in 0..evs.len() { ret_enum_vs.push(evs[ei].clone()) }
@@ -2564,6 +2616,14 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
             }
             continue
         }
+        if is_export && is_mut_vec_struct_arg(arg) {
+            for fi in 0..arg.struct_fields.len() {
+                if fi > 0 { out.push_str(", ") }
+                out.push_str("x${i}_f${fi}_in: [${arg.struct_fields[fi].ty}], mut x${i}_f${fi}_out: [${arg.struct_fields[fi].ty}]")
+            }
+            out.push_str(", mut x${i}_out_len: [u64]")
+            continue
+        }
         if is_export && is_struct_slice_arg(arg) {
             let is_mss = is_mut_struct_slice_arg(arg)
             for fi in 0..arg.struct_fields.len() {
@@ -2632,6 +2692,20 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
         }
         if is_vec_struct_ret(f) {
             out.push_str(", mut out_len: [u64]")
+            if is_abi_result(f.result) {
+                if f.ret_err_struct_fields.len() > 0 {
+                    for ei in 0..f.ret_err_struct_fields.len() {
+                        out.push_str(", mut out_err_${ei}: [${f.ret_err_struct_fields[ei].ty}]")
+                    }
+                } else {
+                    let err_t = abi_result_err(f.result)
+                    if err_t == "str" {
+                        out.push_str(", mut out_err: [u8], mut out_err_len: [u64]")
+                    } else {
+                        out.push_str(", mut out_err: [${err_t}]")
+                    }
+                }
+            }
         } else if is_abi_result(f.result) {
             if f.ret_err_struct_fields.len() > 0 {
                 for ei in 0..f.ret_err_struct_fields.len() {
@@ -2762,7 +2836,7 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
                     call_buf.push_str("_ev${i}.view_of()")
                 }
             } else if is_struct_slice_arg(f.args[i]) {
-                if is_mut_struct_slice_arg(f.args[i]) {
+                if is_mut_struct_slice_arg(f.args[i]) || is_mut_vec_struct_arg(f.args[i]) {
                     call_buf.push_str("mut _sv${i}")
                 } else if f.args[i].orig_size.starts_with("vec_struct:") {
                     call_buf.push_str("_sv${i}")
@@ -2853,12 +2927,13 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
                 if is_struct_slice_arg(f.args[mi]) {
                     let sname = struct_slice_type_name(f.args[mi].orig_size)
                     let sfs = f.args[mi].struct_fields
-                    out.push_str("let _sln${mi} = x${mi}_f0.len()\n    ")
+                    let isfx = if is_mut_vec_struct_arg(f.args[mi]) { "_in" } else { "" }
+                    out.push_str("let _sln${mi} = x${mi}_f0${isfx}.len()\n    ")
                     for fi in 1..sfs.len() {
-                        out.push_str("if x${mi}_f${fi}.len() < _sln${mi} { _sln${mi} = x${mi}_f${fi}.len() }\n    ")
+                        out.push_str("if x${mi}_f${fi}${isfx}.len() < _sln${mi} { _sln${mi} = x${mi}_f${fi}${isfx}.len() }\n    ")
                     }
                     out.push_str("let _sv${mi}: Vec<${sname}> = Vec.with_capacity(_sln${mi})\n    for _si${mi} in 0.._sln${mi} { _sv${mi}.push(")
-                    push_blood_soa_struct_ctor(mut out, sname, sfs, mi, "_si${mi}")
+                    push_blood_soa_struct_ctor_sfx(mut out, sname, sfs, mi, "_si${mi}", isfx)
                     out.push_str(") }\n    ")
                 } else if is_mut_struct_arg(f.args[mi]) {
                     let ms_name_v: view str = f.args[mi].orig_size[11..f.args[mi].orig_size.len()]
@@ -2872,6 +2947,19 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
                     out.push_str("let _me${mi} = ")
                     push_enum_from_tag_match(mut out, "(if x${mi}.len() > 0 { x${mi}[0] } else { 0 })", me_name_v.to_owned(), f.args[mi].enum_variants)
                     out.push_str("\n    ")
+                } else if is_mut_vec_struct_arg(f.args[mi]) {
+                    let sfs = f.args[mi].struct_fields
+                    out.push_str("    let _smn${mi} = _sv${mi}.len()\n")
+                    for fi in 0..sfs.len() {
+                        out.push_str("    if x${mi}_f${fi}_out.len() < _smn${mi} { _smn${mi} = x${mi}_f${fi}_out.len() }\n")
+                    }
+                    out.push_str("    for _sw${mi} in 0.._smn${mi} {\n")
+                    for fi in 0..sfs.len() {
+                        out.push_str("        x${mi}_f${fi}_out[_sw${mi}] = ")
+                        push_struct_field_from_blood(mut out, sfs[fi], "_sv${mi}[_sw${mi}].${bridge_sf_access(sfs[fi])}")
+                        out.push_str("\n")
+                    }
+                    out.push_str("    }\n    if x${mi}_out_len.len() > 0 { x${mi}_out_len[0] = _smn${mi} }\n")
                 } else if is_mut_struct_slice_arg(f.args[mi]) {
                     let sfs = f.args[mi].struct_fields
                     out.push_str("    let _smn${mi} = if _sv${mi}.len() < _sln${mi} { _sv${mi}.len() } else { _sln${mi} }\n    for _sw${mi} in 0.._smn${mi} {\n")
@@ -2903,17 +2991,63 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
         }
         if f.ret_struct_fields.len() > 0 {
             if is_vec_struct_ret(f) {
-                out.push_str("let _sv = ${call_str}\n    let _sn = _sv.len()\n")
-                for fi in 0..f.ret_struct_fields.len() {
-                    out.push_str("    if out_${fi}.len() < _sn { _sn = out_${fi}.len() }\n")
+                if is_abi_option(f.result) {
+                    out.push_str("match ${call_str} {\n        .Some(_sv) => {\n            let _sn = _sv.len()\n")
+                    for fi in 0..f.ret_struct_fields.len() {
+                        out.push_str("            if out_${fi}.len() < _sn { _sn = out_${fi}.len() }\n")
+                    }
+                    out.push_str("            for _si in 0.._sn {\n")
+                    for fi in 0..f.ret_struct_fields.len() {
+                        out.push_str("                out_${fi}[_si] = ")
+                        push_struct_field_from_blood(mut out, f.ret_struct_fields[fi], "_sv[_si].${bridge_sf_access(f.ret_struct_fields[fi])}")
+                        out.push_str("\n")
+                    }
+                    out.push_str("            }\n            if out_len.len() > 0 { out_len[0] = _sn }\n            1\n        }\n        .None => 0\n    }")
+                } else if is_abi_result(f.result) {
+                    let err_t = abi_result_err(f.result)
+                    out.push_str("match ${call_str} {\n        .Ok(_sv) => {\n            let _sn = _sv.len()\n")
+                    for fi in 0..f.ret_struct_fields.len() {
+                        out.push_str("            if out_${fi}.len() < _sn { _sn = out_${fi}.len() }\n")
+                    }
+                    out.push_str("            for _si in 0.._sn {\n")
+                    for fi in 0..f.ret_struct_fields.len() {
+                        out.push_str("                out_${fi}[_si] = ")
+                        push_struct_field_from_blood(mut out, f.ret_struct_fields[fi], "_sv[_si].${bridge_sf_access(f.ret_struct_fields[fi])}")
+                        out.push_str("\n")
+                    }
+                    out.push_str("            }\n            if out_len.len() > 0 { out_len[0] = _sn }\n            1\n        }\n")
+                    if f.ret_err_struct_fields.len() > 0 {
+                        out.push_str("        .Err(e) => {\n")
+                        for ei in 0..f.ret_err_struct_fields.len() {
+                            out.push_str("            if out_err_${ei}.len() > 0 { out_err_${ei}[0] = ")
+                            push_struct_field_from_blood(mut out, f.ret_err_struct_fields[ei], "e.${bridge_sf_access(f.ret_err_struct_fields[ei])}")
+                            out.push_str(" }\n")
+                        }
+                        out.push_str("            0\n        }\n    }")
+                    } else if err_t == "str" {
+                        out.push_str("        .Err(e) => {\n            let n = if e.len() < out_err.len() { e.len() } else { out_err.len() }\n            for i in 0..n { out_err[i] = e.byte(i) }\n            if out_err_len.len() > 0 { out_err_len[0] = n }\n            0\n        }\n    }")
+                    } else if f.ret_err_enum_variants.len() > 0 {
+                        out.push_str("        .Err(e) => {\n            if out_err.len() > 0 { out_err[0] = ")
+                        push_enum_tag_match(mut out, "e", f.ret_err_enum_variants)
+                        out.push_str(" }\n            0\n        }\n    }")
+                    } else if f.orig_ret.ends_with("|err_unit") {
+                        out.push_str("        .Err(_) => {\n            if out_err.len() > 0 { out_err[0] = 0 }\n            0\n        }\n    }")
+                    } else {
+                        out.push_str("        .Err(e) => {\n            if out_err.len() > 0 { out_err[0] = e }\n            0\n        }\n    }")
+                    }
+                } else {
+                    out.push_str("let _sv = ${call_str}\n    let _sn = _sv.len()\n")
+                    for fi in 0..f.ret_struct_fields.len() {
+                        out.push_str("    if out_${fi}.len() < _sn { _sn = out_${fi}.len() }\n")
+                    }
+                    out.push_str("    for _si in 0.._sn {\n")
+                    for fi in 0..f.ret_struct_fields.len() {
+                        out.push_str("        out_${fi}[_si] = ")
+                        push_struct_field_from_blood(mut out, f.ret_struct_fields[fi], "_sv[_si].${bridge_sf_access(f.ret_struct_fields[fi])}")
+                        out.push_str("\n")
+                    }
+                    out.push_str("    }\n    if out_len.len() > 0 { out_len[0] = _sn }\n    1")
                 }
-                out.push_str("    for _si in 0.._sn {\n")
-                for fi in 0..f.ret_struct_fields.len() {
-                    out.push_str("        out_${fi}[_si] = ")
-                    push_struct_field_from_blood(mut out, f.ret_struct_fields[fi], "_sv[_si].${bridge_sf_access(f.ret_struct_fields[fi])}")
-                    out.push_str("\n")
-                }
-                out.push_str("    }\n    if out_len.len() > 0 { out_len[0] = _sn }\n    1")
             } else if is_abi_option(f.result) {
                 out.push_str("match ${call_str} {\n        .Some(_s) => {\n")
                 for fi in 0..f.ret_struct_fields.len() {
@@ -3081,6 +3215,19 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
                     out.push_str("    if x${mi}.len() > 0 { x${mi}[0] = ")
                     push_enum_tag_match(mut out, "_me${mi}", f.args[mi].enum_variants)
                     out.push_str(" }\n")
+                } else if is_mut_vec_struct_arg(f.args[mi]) {
+                    let sfs = f.args[mi].struct_fields
+                    out.push_str("    let _smn${mi} = _sv${mi}.len()\n")
+                    for fi in 0..sfs.len() {
+                        out.push_str("    if x${mi}_f${fi}_out.len() < _smn${mi} { _smn${mi} = x${mi}_f${fi}_out.len() }\n")
+                    }
+                    out.push_str("    for _sw${mi} in 0.._smn${mi} {\n")
+                    for fi in 0..sfs.len() {
+                        out.push_str("        x${mi}_f${fi}_out[_sw${mi}] = ")
+                        push_struct_field_from_blood(mut out, sfs[fi], "_sv${mi}[_sw${mi}].${bridge_sf_access(sfs[fi])}")
+                        out.push_str("\n")
+                    }
+                    out.push_str("    }\n    if x${mi}_out_len.len() > 0 { x${mi}_out_len[0] = _smn${mi} }\n")
                 } else if is_mut_struct_slice_arg(f.args[mi]) {
                     let sfs = f.args[mi].struct_fields
                     out.push_str("    let _smn${mi} = if _sv${mi}.len() < _sln${mi} { _sv${mi}.len() } else { _sln${mi} }\n    for _sw${mi} in 0.._smn${mi} {\n")
@@ -3227,6 +3374,13 @@ priv fn push_c_proto(mut out: std.bytes.Bytes, f: BridgeFn) {
                 for fi in 0..f.args[j].struct_fields.len() {
                     out.push_str(", ${abi_to_c_type(f.args[j].struct_fields[fi].ty)} x${j}_f${fi}")
                 }
+            } else if is_mut_vec_struct_arg(f.args[j]) {
+                for fi in 0..f.args[j].struct_fields.len() {
+                    if fi > 0 { out.push_str(", ") }
+                    let ct = abi_to_c_type(f.args[j].struct_fields[fi].ty)
+                    out.push_str("const ${ct} *x${j}_f${fi}_in_ptr, size_t x${j}_f${fi}_in_len, ${ct} *x${j}_f${fi}_out_ptr, size_t x${j}_f${fi}_out_len")
+                }
+                out.push_str(", uint64_t *x${j}_out_len_ptr, size_t x${j}_out_len_len")
             } else if is_struct_slice_arg(f.args[j]) {
                 let is_mss = is_mut_struct_slice_arg(f.args[j])
                 let cp = if is_mss { "" } else { "const " }
@@ -3273,6 +3427,20 @@ priv fn push_c_proto(mut out: std.bytes.Bytes, f: BridgeFn) {
             }
             if is_vec_struct_ret(f) {
                 out.push_str(", uint64_t *out_len_ptr, size_t out_len_len")
+                if is_abi_result(f.result) {
+                    if f.ret_err_struct_fields.len() > 0 {
+                        for ei in 0..f.ret_err_struct_fields.len() {
+                            out.push_str(", ${abi_to_c_type(f.ret_err_struct_fields[ei].ty)} *out_err_${ei}_ptr, size_t out_err_${ei}_len")
+                        }
+                    } else {
+                        let err_t = abi_result_err(f.result)
+                        if err_t == "str" {
+                            out.push_str(", uint8_t *out_err_ptr, size_t out_err_len, uint64_t *out_err_len_ptr, size_t out_err_len_len")
+                        } else {
+                            out.push_str(", ${abi_to_c_type(err_t)} *out_err_ptr, size_t out_err_len")
+                        }
+                    }
+                }
             } else if is_abi_result(f.result) {
                 if f.ret_err_struct_fields.len() > 0 {
                     for ei in 0..f.ret_err_struct_fields.len() {
@@ -3495,6 +3663,18 @@ priv fn gen_bindings_rs(fns: Vec<BridgeFn>, batch_fns: Vec<str>) -> str {
                 }
                 continue
             }
+            if is_mut_vec_struct_arg(f.args[j]) {
+                for fi in 0..f.args[j].struct_fields.len() {
+                    if fi > 0 { externs.push_str(", "); wrappers.push_str(", "); call_args.push_str(", ") }
+                    let ft = f.args[j].struct_fields[fi].ty
+                    externs.push_str("x${j}_f${fi}_in: *const ${ft}, x${j}_f${fi}_in_len: usize, x${j}_f${fi}_out: *mut ${ft}, x${j}_f${fi}_out_len: usize")
+                    wrappers.push_str("x${j}_f${fi}: &mut Vec<${ft}>")
+                    call_args.push_str("x${j}_f${fi}.as_ptr(), x${j}_f${fi}.len(), x${j}_f${fi}_out.as_mut_ptr(), x${j}_f${fi}_out.len()")
+                }
+                externs.push_str(", x${j}_out_n: *mut u64, x${j}_out_n_len: usize")
+                call_args.push_str(", x${j}_out_len.as_mut_ptr(), 1")
+                continue
+            }
             if is_struct_slice_arg(f.args[j]) {
                 let is_mss = is_mut_struct_slice_arg(f.args[j])
                 for fi in 0..f.args[j].struct_fields.len() {
@@ -3599,6 +3779,9 @@ priv fn gen_bindings_rs(fns: Vec<BridgeFn>, batch_fns: Vec<str>) -> str {
         }
         if f.ret_struct_fields.len() > 0 && is_vec_struct_ret(f) {
             let sfs = f.ret_struct_fields
+            let is_os = is_abi_option(f.result)
+            let is_rs = is_abi_result(f.result)
+            let err_t = if is_rs { abi_result_err(f.result) } else { "" }
             if f.args.len() > 0 { externs.push_str(", "); call_args.push_str(", ") }
             let rt_buf = std.bytes.Bytes.with_capacity(32)
             let ok_buf = std.bytes.Bytes.with_capacity(32)
@@ -3611,14 +3794,68 @@ priv fn gen_bindings_rs(fns: Vec<BridgeFn>, batch_fns: Vec<str>) -> str {
                 ok_buf.push_str("out_${fi}[..n].to_vec()")
             }
             if sfs.len() > 1 { rt_buf.push_byte(')'); ok_buf.push_byte(')') }
-            externs.push_str(", out_len: *mut u64, out_len_len: usize) -> u8;\n")
+            externs.push_str(", out_len: *mut u64, out_len_len: usize")
             call_args.push_str(", out_len.as_mut_ptr(), 1")
+            if is_rs {
+                if f.ret_err_struct_fields.len() > 0 {
+                    for ei in 0..f.ret_err_struct_fields.len() {
+                        externs.push_str(", out_err_${ei}: *mut ${f.ret_err_struct_fields[ei].ty}, out_err_${ei}_len: usize")
+                        call_args.push_str(", out_err_${ei}.as_mut_ptr(), 1")
+                    }
+                } else if err_t == "str" {
+                    externs.push_str(", out_err: *mut u8, out_err_len: usize, out_err_n: *mut u64, out_err_n_len: usize")
+                    call_args.push_str(", out_err.as_mut_ptr(), out_err.len(), out_err_len.as_mut_ptr(), 1")
+                } else {
+                    externs.push_str(", out_err: *mut ${err_t}, out_err_len: usize")
+                    call_args.push_str(", out_err.as_mut_ptr(), 1")
+                }
+            }
+            externs.push_str(") -> u8;\n")
+            let rt_str = bridge_bytes_str(move rt_buf)
+            let ok_str = bridge_bytes_str(move ok_buf)
+            let err_rs_buf = std.bytes.Bytes.with_capacity(32)
+            let err_ok_buf = std.bytes.Bytes.with_capacity(32)
+            if f.ret_err_struct_fields.len() > 0 {
+                if f.ret_err_struct_fields.len() > 1 { err_rs_buf.push_byte('('); err_ok_buf.push_byte('(') }
+                for ei in 0..f.ret_err_struct_fields.len() {
+                    if ei > 0 { err_rs_buf.push_str(", "); err_ok_buf.push_str(", ") }
+                    err_rs_buf.push_str(f.ret_err_struct_fields[ei].ty)
+                    err_ok_buf.push_str("out_err_${ei}[0]")
+                }
+                if f.ret_err_struct_fields.len() > 1 { err_rs_buf.push_byte(')'); err_ok_buf.push_byte(')') }
+            }
+            let err_rs_s = if f.ret_err_struct_fields.len() > 0 { bridge_bytes_str(move err_rs_buf) } else if err_t == "str" { "String" } else { err_t.clone() }
+            let err_ok_s = if f.ret_err_struct_fields.len() > 0 { bridge_bytes_str(move err_ok_buf) } else { "out_err[0]" }
+            let wrap_rt = if is_os { "Option<${rt_str}>" } else if is_rs { "Result<${rt_str}, ${err_rs_s}>" } else { rt_str }
             let call_str = bridge_bytes_str(move call_args)
-            wrappers.push_str(") -> Result<${bridge_bytes_str(move rt_buf)}, i32> {\n    unsafe {\n        let status = blood_thread_enter();\n        if status != 0 { return Err(status); }\n")
+            wrappers.push_str(") -> Result<${wrap_rt}, i32> {\n    unsafe {\n        let status = blood_thread_enter();\n        if status != 0 { return Err(status); }\n")
             for fi in 0..sfs.len() {
                 wrappers.push_str("        let mut out_${fi} = vec![<${sfs[fi].ty} as Default>::default(); 1024];\n")
             }
-            wrappers.push_str("        let mut out_len = [0u64; 1];\n        let _tag = ba_${f.name}(${call_str});\n        let trap = blood_last_trap_code();\n        blood_thread_leave();\n        if trap != 0 { return Err(trap); }\n        let n = (out_len[0] as usize).min(1024);\n        Ok(${bridge_bytes_str(move ok_buf)})\n    }\n}\n")
+            wrappers.push_str("        let mut out_len = [0u64; 1];\n")
+            if is_rs {
+                if f.ret_err_struct_fields.len() > 0 {
+                    for ei in 0..f.ret_err_struct_fields.len() {
+                        wrappers.push_str("        let mut out_err_${ei} = [<${f.ret_err_struct_fields[ei].ty} as Default>::default(); 1];\n")
+                    }
+                } else if err_t == "str" {
+                    wrappers.push_str("        let mut out_err = [0u8; 256];\n        let mut out_err_len = [0u64; 1];\n")
+                } else {
+                    wrappers.push_str("        let mut out_err = [<${err_t} as Default>::default(); 1];\n")
+                }
+            }
+            wrappers.push_str("        let tag = ba_${f.name}(${call_str});\n        let trap = blood_last_trap_code();\n        blood_thread_leave();\n        if trap != 0 { return Err(trap); }\n        let n = (out_len[0] as usize).min(1024);\n")
+            if is_os {
+                wrappers.push_str("        Ok(if tag != 0 { Some(${ok_str}) } else { None })\n    }\n}\n")
+            } else if is_rs {
+                if err_t == "str" && f.ret_err_struct_fields.is_empty() {
+                    wrappers.push_str("        if tag != 0 { Ok(Ok(${ok_str})) } else { let en = (out_err_len[0] as usize).min(out_err.len()); Ok(Err(String::from_utf8_lossy(&out_err[..en]).into_owned())) }\n    }\n}\n")
+                } else {
+                    wrappers.push_str("        Ok(if tag != 0 { Ok(${ok_str}) } else { Err(${err_ok_s}) })\n    }\n}\n")
+                }
+            } else {
+                wrappers.push_str("        let _ = tag;\n        Ok(${ok_str})\n    }\n}\n")
+            }
         } else if f.ret_struct_fields.len() > 0 {
             let sfs = f.ret_struct_fields
             let is_os = is_abi_option(f.result)
@@ -4084,6 +4321,12 @@ priv fn gen_bindings_rs(fns: Vec<BridgeFn>, batch_fns: Vec<str>) -> str {
                 if is_mut_vec_arg(f.args[mj]) {
                     let melem = abi_slice_elem(f.args[mj].ty)
                     wrappers.push_str("        let mut x${mj}_out = vec![<${melem} as Default>::default(); 1024];\n        let mut x${mj}_out_len = [0u64; 1];\n")
+                } else if is_mut_vec_struct_arg(f.args[mj]) {
+                    for fi in 0..f.args[mj].struct_fields.len() {
+                        let mft = f.args[mj].struct_fields[fi].ty
+                        wrappers.push_str("        let mut x${mj}_f${fi}_out = vec![<${mft} as Default>::default(); 1024];\n")
+                    }
+                    wrappers.push_str("        let mut x${mj}_out_len = [0u64; 1];\n")
                 }
             }
             wrappers.push_str("        let value = ba_")
@@ -4094,6 +4337,18 @@ priv fn gen_bindings_rs(fns: Vec<BridgeFn>, batch_fns: Vec<str>) -> str {
             wrappers.push_str("        let trap = blood_last_trap_code();\n")
             wrappers.push_str("        blood_thread_leave();\n")
             if has_mut_vec_arg(f) { push_rs_mut_vec_wb(mut wrappers, f) }
+            if has_mut_vec_struct_arg(f) {
+                wrappers.push_str("        if trap == 0 {\n")
+                for mj in 0..f.args.len() {
+                    if is_mut_vec_struct_arg(f.args[mj]) {
+                        wrappers.push_str("            let _smn${mj} = (x${mj}_out_len[0] as usize).min(1024);\n")
+                        for fi in 0..f.args[mj].struct_fields.len() {
+                            wrappers.push_str("            x${mj}_f${fi}.clear();\n            x${mj}_f${fi}.extend_from_slice(&x${mj}_f${fi}_out[.._smn${mj}]);\n")
+                        }
+                    }
+                }
+                wrappers.push_str("        }\n")
+            }
             if f.orig_ret == "unit" {
                 wrappers.push_str("        let _ = value;\n        if trap == 0 { Ok(()) } else { Err(trap) }\n")
             } else {
@@ -4170,6 +4425,18 @@ priv fn gen_bindings_py(fns: Vec<BridgeFn>) -> str {
                         pcall.push_str(", _scalar(c.${ct}, 0 if x${j} is None else x${j}[${fi}])")
                     }
                 }
+                continue
+            }
+            if is_mut_vec_struct_arg(f.args[j]) {
+                for fi in 0..f.args[j].struct_fields.len() {
+                    if fi > 0 { init.push_str(", "); pcall.push_str(", ") }
+                    let ct = abi_to_ctypes(f.args[j].struct_fields[fi].ty)
+                    methods.push_str(", x${j}_f${fi}")
+                    init.push_str("c.POINTER(c.${ct}), c.c_size_t, c.POINTER(c.${ct}), c.c_size_t")
+                    pcall.push_str("*_bytes(x${j}_f${fi}, False), _mvs_out_${j}_${fi}, 1024")
+                }
+                init.push_str(", c.POINTER(c.c_uint64), c.c_size_t")
+                pcall.push_str(", _mvs_len_${j}, 1")
                 continue
             }
             if is_struct_slice_arg(f.args[j]) {
@@ -4262,6 +4529,12 @@ priv fn gen_bindings_py(fns: Vec<BridgeFn>) -> str {
             if is_mut_vec_arg(f.args[mj]) {
                 let mct = abi_to_ctypes(abi_slice_elem(f.args[mj].ty))
                 methods.push_str("        _mv_out_${mj} = (c.${mct} * 1024)()\n        _mv_len_${mj} = (c.c_uint64 * 1)()\n")
+            } else if is_mut_vec_struct_arg(f.args[mj]) {
+                for fi in 0..f.args[mj].struct_fields.len() {
+                    let mct = abi_to_ctypes(f.args[mj].struct_fields[fi].ty)
+                    methods.push_str("        _mvs_out_${mj}_${fi} = (c.${mct} * 1024)()\n")
+                }
+                methods.push_str("        _mvs_len_${mj} = (c.c_uint64 * 1)()\n")
             }
         }
         if mut_ids.len() > 1 {
@@ -4278,6 +4551,9 @@ priv fn gen_bindings_py(fns: Vec<BridgeFn>) -> str {
         }
         if f.ret_struct_fields.len() > 0 && is_vec_struct_ret(f) {
             let sfs = f.ret_struct_fields
+            let is_os = is_abi_option(f.result)
+            let is_rs = is_abi_result(f.result)
+            let err_t = if is_rs { abi_result_err(f.result) } else { "" }
             if f.args.len() > 0 { init.push_str(", "); pcall.push_str(", ") }
             let ret_py = std.bytes.Bytes.with_capacity(32)
             if sfs.len() > 1 { ret_py.push_byte('(') }
@@ -4290,9 +4566,50 @@ priv fn gen_bindings_py(fns: Vec<BridgeFn>) -> str {
                 ret_py.push_str("list(_out_${fi}[:_n])")
             }
             if sfs.len() > 1 { ret_py.push_byte(')') }
-            init.push_str(", c.POINTER(c.c_uint64), c.c_size_t]\n        self.lib.ba_${f.name}.restype = c.c_uint8\n")
+            init.push_str(", c.POINTER(c.c_uint64), c.c_size_t")
             pcall.push_str(", _out_len, 1")
-            methods.push_str("        _out_len = (c.c_uint64 * 1)()\n        if self.lib.blood_thread_enter() != 0:\n            raise RuntimeError(\"Blood thread entry failed\")\n        try:\n            self.lib.ba_${f.name}(${bridge_bytes_str(move pcall)})\n            trap = self.lib.blood_last_trap_code()\n            if trap:\n                raise RuntimeError(f\"Blood trap {trap}\")\n            _n = min(int(_out_len[0]), 1024)\n            return ${bridge_bytes_str(move ret_py)}\n        finally:\n            self.lib.blood_thread_leave()\n")
+            if is_rs {
+                if f.ret_err_struct_fields.len() > 0 {
+                    for ei in 0..f.ret_err_struct_fields.len() {
+                        let ect = abi_to_ctypes(f.ret_err_struct_fields[ei].ty)
+                        init.push_str(", c.POINTER(c.${ect}), c.c_size_t")
+                        pcall.push_str(", _out_err_${ei}, 1")
+                        methods.push_str("        _out_err_${ei} = (c.${ect} * 1)()\n")
+                    }
+                } else if err_t == "str" {
+                    init.push_str(", c.POINTER(c.c_uint8), c.c_size_t, c.POINTER(c.c_uint64), c.c_size_t")
+                    pcall.push_str(", _out_err, 256, _out_err_len, 1")
+                    methods.push_str("        _out_err = (c.c_uint8 * 256)()\n        _out_err_len = (c.c_uint64 * 1)()\n")
+                } else {
+                    let ect = abi_to_ctypes(err_t)
+                    init.push_str(", c.POINTER(c.${ect}), c.c_size_t")
+                    pcall.push_str(", _out_err, 1")
+                    methods.push_str("        _out_err = (c.${ect} * 1)()\n")
+                }
+            }
+            init.push_str("]\n        self.lib.ba_${f.name}.restype = c.c_uint8\n")
+            let ok_py = bridge_bytes_str(move ret_py)
+            methods.push_str("        _out_len = (c.c_uint64 * 1)()\n        if self.lib.blood_thread_enter() != 0:\n            raise RuntimeError(\"Blood thread entry failed\")\n        try:\n            tag = self.lib.ba_${f.name}(${bridge_bytes_str(move pcall)})\n            trap = self.lib.blood_last_trap_code()\n            if trap:\n                raise RuntimeError(f\"Blood trap {trap}\")\n            _n = min(int(_out_len[0]), 1024)\n")
+            if is_os {
+                methods.push_str("            return ${ok_py} if tag else None\n        finally:\n            self.lib.blood_thread_leave()\n")
+            } else if is_rs {
+                if f.ret_err_struct_fields.len() > 0 {
+                    let ep_b = std.bytes.Bytes.with_capacity(32)
+                    if f.ret_err_struct_fields.len() > 1 { ep_b.push_byte('(') }
+                    for ei in 0..f.ret_err_struct_fields.len() {
+                        if ei > 0 { ep_b.push_str(", ") }
+                        ep_b.push_str("_out_err_${ei}[0]")
+                    }
+                    if f.ret_err_struct_fields.len() > 1 { ep_b.push_byte(')') }
+                    methods.push_str("            if tag:\n                return ${ok_py}\n            raise ValueError(${bridge_bytes_str(move ep_b)})\n        finally:\n            self.lib.blood_thread_leave()\n")
+                } else if err_t == "str" {
+                    methods.push_str("            if tag:\n                return ${ok_py}\n            en = min(int(_out_err_len[0]), 256)\n            raise ValueError(bytes(_out_err[:en]).decode(\"utf-8\", errors=\"replace\"))\n        finally:\n            self.lib.blood_thread_leave()\n")
+                } else {
+                    methods.push_str("            if tag:\n                return ${ok_py}\n            raise ValueError(_out_err[0])\n        finally:\n            self.lib.blood_thread_leave()\n")
+                }
+            } else {
+                methods.push_str("            return ${ok_py}\n        finally:\n            self.lib.blood_thread_leave()\n")
+            }
         } else if f.ret_struct_fields.len() > 0 {
             let sfs = f.ret_struct_fields
             let is_os = is_abi_option(f.result)
@@ -4816,6 +5133,18 @@ priv fn gen_bindings_go(fns: Vec<BridgeFn>) -> str {
                 }
                 continue
             }
+            if is_mut_vec_struct_arg(f.args[j]) {
+                for fi in 0..f.args[j].struct_fields.len() {
+                    if fi > 0 { out.push_str(", "); call.push_str(", ") }
+                    let ft = f.args[j].struct_fields[fi].ty
+                    let gty = abi_to_go_type(ft)
+                    let gcty = abi_to_go_ctype(ft)
+                    out.push_str("${x}_f${fi} *[]${gty}")
+                    call.push_str("func() *C.${gcty} { if len(_mvsIn${j}_${fi})==0 { return new(C.${gcty}) }; return (*C.${gcty})(unsafe.Pointer(&_mvsIn${j}_${fi}[0])) }(), C.size_t(len(_mvsIn${j}_${fi})), &_mvsOut${j}_${fi}[0], 1024")
+                }
+                call.push_str(", &_mvsLen${j}, 1")
+                continue
+            }
             if is_struct_slice_arg(f.args[j]) {
                 for fi in 0..f.args[j].struct_fields.len() {
                     if fi > 0 { out.push_str(", "); call.push_str(", ") }
@@ -4958,6 +5287,29 @@ priv fn gen_bindings_go(fns: Vec<BridgeFn>) -> str {
             out.push_str(",fmt.Errorf(\"Blood entry %d\",s) }\n")
         }
         out.push_str("    defer C.blood_thread_leave()\n")
+        if has_mut_vec_struct_arg(f) {
+            for mj in 0..f.args.len() {
+                if is_mut_vec_struct_arg(f.args[mj]) {
+                    for fi in 0..f.args[mj].struct_fields.len() {
+                        let mgty = abi_to_go_type(f.args[mj].struct_fields[fi].ty)
+                        let mgcty = abi_to_go_ctype(f.args[mj].struct_fields[fi].ty)
+                        out.push_str("    var _mvsIn${mj}_${fi} []${mgty}\n    if x${mj}_f${fi} != nil { _mvsIn${mj}_${fi} = *x${mj}_f${fi} }\n    var _mvsOut${mj}_${fi} [1024]C.${mgcty}\n")
+                    }
+                    out.push_str("    var _mvsLen${mj} C.uint64_t\n")
+                }
+            }
+            out.push_str("    defer func() { if C.blood_last_trap_code() == 0 { ")
+            for mj in 0..f.args.len() {
+                if is_mut_vec_struct_arg(f.args[mj]) {
+                    out.push_str("_n := int(_mvsLen${mj}); if _n > 1024 { _n = 1024 }; ")
+                    for fi in 0..f.args[mj].struct_fields.len() {
+                        let mgty = abi_to_go_type(f.args[mj].struct_fields[fi].ty)
+                        out.push_str("if x${mj}_f${fi} != nil { _o := make([]${mgty}, _n); for _k := 0; _k < _n; _k++ { _o[_k] = ${mgty}(_mvsOut${mj}_${fi}[_k]) }; *x${mj}_f${fi} = _o }; ")
+                    }
+                }
+            }
+            out.push_str("} }()\n")
+        }
         if has_mut_vec_arg(f) {
             for mj in 0..f.args.len() {
                 if is_mut_vec_arg(f.args[mj]) {
@@ -4999,6 +5351,9 @@ priv fn gen_bindings_go(fns: Vec<BridgeFn>) -> str {
         }
         if is_ret_struct && is_vec_struct_ret(f) {
             let sfs = f.ret_struct_fields
+            let is_os = is_opt
+            let is_rs = is_res
+            let err_t = if is_rs { abi_result_err(f.result) } else { "" }
             if f.args.len() > 0 { call.push_str(", ") }
             for fi in 0..sfs.len() {
                 if fi > 0 { call.push_str(", ") }
@@ -5006,7 +5361,41 @@ priv fn gen_bindings_go(fns: Vec<BridgeFn>) -> str {
                 out.push_str("    var out${fi} [1024]C.${abi_to_go_ctype(sfs[fi].ty)}\n")
             }
             call.push_str(", &outLen, 1")
-            out.push_str("    var outLen C.uint64_t\n    _=C.ba_${f.name}(${bridge_bytes_str(move call)})\n    if s:=C.blood_last_trap_code(); s!=0 { return ${err_prefix},fmt.Errorf(\"Blood trap %d\",s) }\n    if outLen > 1024 { outLen = 1024 }\n")
+            out.push_str("    var outLen C.uint64_t\n")
+            if is_rs {
+                if f.ret_err_struct_fields.len() > 0 {
+                    for ei in 0..f.ret_err_struct_fields.len() {
+                        call.push_str(", &outErr${ei}, 1")
+                        out.push_str("    var outErr${ei} C.${abi_to_go_ctype(f.ret_err_struct_fields[ei].ty)}\n")
+                    }
+                } else if err_t == "str" {
+                    call.push_str(", &outErr[0], 256, &outErrLen, 1")
+                    out.push_str("    var outErr [256]C.uint8_t\n    var outErrLen C.uint64_t\n")
+                } else {
+                    call.push_str(", &outErr, 1")
+                    out.push_str("    var outErr C.${abi_to_go_ctype(err_t)}\n")
+                }
+            }
+            out.push_str("    tag:=C.ba_${f.name}(${bridge_bytes_str(move call)})\n    if s:=C.blood_last_trap_code(); s!=0 { return ${err_prefix},fmt.Errorf(\"Blood trap %d\",s) }\n")
+            if is_os {
+                out.push_str("    if tag==0 { return ${err_prefix},nil }\n")
+            } else if is_rs {
+                if f.ret_err_struct_fields.len() > 0 {
+                    let gv_b = std.bytes.Bytes.with_capacity(32)
+                    for ei in 0..f.ret_err_struct_fields.len() {
+                        if ei > 0 { gv_b.push_str(", ") }
+                        gv_b.push_str("outErr${ei}")
+                    }
+                    out.push_str("    if tag==0 { return ${err_prefix},fmt.Errorf(\"Blood err %v\", ${bridge_bytes_str(move gv_b)}) }\n")
+                } else if err_t == "str" {
+                    out.push_str("    if tag==0 { return ${err_prefix},fmt.Errorf(\"%s\", C.GoStringN((*C.char)(unsafe.Pointer(&outErr[0])), C.int(outErrLen))) }\n")
+                } else {
+                    out.push_str("    if tag==0 { return ${err_prefix},fmt.Errorf(\"Blood err %v\", outErr) }\n")
+                }
+            } else {
+                out.push_str("    _=tag\n")
+            }
+            out.push_str("    if outLen > 1024 { outLen = 1024 }\n")
             for fi in 0..sfs.len() {
                 let gty = abi_to_go_type(sfs[fi].ty)
                 out.push_str("    res${fi} := make([]${gty}, int(outLen))\n    for i := 0; i < int(outLen); i++ { res${fi}[i] = ${gty}(out${fi}[i]) }\n")
@@ -5016,7 +5405,7 @@ priv fn gen_bindings_go(fns: Vec<BridgeFn>) -> str {
                 if fi > 0 { out.push_byte(',') }
                 out.push_str("res${fi}")
             }
-            out.push_str(",nil\n}\n")
+            out.push_str(if is_os { ",true,nil\n}\n" } else { ",nil\n}\n" })
         } else if is_ret_struct {
             let sfs = f.ret_struct_fields
             let is_os = is_opt
@@ -5352,6 +5741,25 @@ priv fn gen_node_addon_c(fns: Vec<BridgeFn>) -> str {
                 out.push_str("    }\n")
                 continue
             }
+            if is_mut_vec_struct_arg(f.args[j]) {
+                let sfs = f.args[j].struct_fields
+                out.push_str("    uint32_t x${j}_n=0;\n    CHECK(napi_get_array_length(env,args[${j}],&x${j}_n)==napi_ok);\n    if (x${j}_n>1024) x${j}_n=1024;\n")
+                for fi in 0..sfs.len() {
+                    if fi > 0 { call.push_str(", ") }
+                    out.push_str("    ${abi_to_go_ctype(sfs[fi].ty)} x${j}_f${fi}_in[1024]; ${abi_to_go_ctype(sfs[fi].ty)} x${j}_f${fi}_out[1024];\n")
+                    call.push_str("x${j}_f${fi}_in, x${j}_n, x${j}_f${fi}_out, 1024")
+                }
+                out.push_str("    uint64_t x${j}_out_l=0;\n")
+                call.push_str(", &x${j}_out_l, 1")
+                out.push_str("    for (uint32_t _si=0;_si<x${j}_n;_si++) {\n        napi_value _el; CHECK(napi_get_element(env,args[${j}],_si,&_el)==napi_ok);\n")
+                for fi in 0..sfs.len() {
+                    out.push_str("        { napi_value _fv; CHECK(napi_get_named_property(env,_el,\"${sfs[fi].name}\",&_fv)==napi_ok);\n")
+                    push_napi_read_scalar(mut out, sfs[fi].ty, "_fv", "x${j}_f${fi}_in[_si]")
+                    out.push_str("        }\n")
+                }
+                out.push_str("    }\n")
+                continue
+            }
             if is_struct_slice_arg(f.args[j]) {
                 let sfs = f.args[j].struct_fields
                 out.push_str("    uint32_t x${j}_n=0;\n    CHECK(napi_get_array_length(env,args[${j}],&x${j}_n)==napi_ok);\n    if (x${j}_n>1024) x${j}_n=1024;\n")
@@ -5595,14 +6003,44 @@ priv fn gen_node_addon_c(fns: Vec<BridgeFn>) -> str {
         out.push_str("    CHECK(blood_thread_enter()==0);\n")
         if is_ret_struct && is_vec_struct_ret(f) {
             let sfs = f.ret_struct_fields
+            let is_os = is_opt
+            let is_rs = is_res
+            let err_t = if is_rs { abi_result_err(f.result) } else { "" }
             if n > 0 { call.push_str(", ") }
             for fi in 0..sfs.len() {
                 if fi > 0 { call.push_str(", ") }
                 out.push_str("    ${abi_to_go_ctype(sfs[fi].ty)} out${fi}[1024];\n")
                 call.push_str("out${fi}, 1024")
             }
-            out.push_str("    uint64_t out_len=0;\n    (void)ba_${f.name}(${bridge_bytes_str(move call)}, &out_len, 1);\n    int trap=blood_last_trap_code();\n    blood_thread_leave();\n    if (trap) { napi_throw_error(env,NULL,\"Blood trap\"); return NULL; }\n")
+            out.push_str("    uint64_t out_len=0;\n")
+            call.push_str(", &out_len, 1")
+            if is_rs {
+                if f.ret_err_struct_fields.len() > 0 {
+                    for ei in 0..f.ret_err_struct_fields.len() {
+                        call.push_str(", &err_${ei}, 1")
+                        out.push_str("    ${abi_to_go_ctype(f.ret_err_struct_fields[ei].ty)} err_${ei}=0;\n")
+                    }
+                } else if err_t == "str" {
+                    call.push_str(", err_buf, 256, &err_len, 1")
+                    out.push_str("    uint8_t err_buf[257]={0}; uint64_t err_len=0;\n")
+                } else {
+                    call.push_str(", &err_val, 1")
+                    out.push_str("    ${abi_to_go_ctype(err_t)} err_val=0;\n")
+                }
+            }
+            out.push_str("    uint8_t tag=ba_${f.name}(${bridge_bytes_str(move call)});\n    int trap=blood_last_trap_code();\n    blood_thread_leave();\n    if (trap) { napi_throw_error(env,NULL,\"Blood trap\"); return NULL; }\n")
             if has_mut_struct_arg(f) || has_mut_struct_slice_arg(f) { push_napi_mut_struct_wb(mut out, f) }
+            if is_os {
+                out.push_str("    if (!tag) { CHECK(napi_get_null(env,&result)==napi_ok); return result; }\n")
+            } else if is_rs {
+                if err_t == "str" {
+                    out.push_str("    if (!tag) { if (err_len > 256) err_len = 256; err_buf[err_len]=0; napi_throw_error(env,NULL,(const char*)err_buf); return NULL; }\n")
+                } else {
+                    out.push_str("    if (!tag) { napi_throw_error(env,NULL,\"Blood result error\"); return NULL; }\n")
+                }
+            } else {
+                out.push_str("    (void)tag;\n")
+            }
             out.push_str("    if (out_len > 1024) out_len = 1024;\n    CHECK(napi_create_array_with_length(env,(size_t)out_len,&result)==napi_ok);\n    for (uint64_t _ri=0;_ri<out_len;_ri++) {\n        napi_value _obj; CHECK(napi_create_object(env,&_obj)==napi_ok);\n")
             for fi in 0..sfs.len() {
                 out.push_str("        { napi_value _ev; ")
@@ -6002,6 +6440,13 @@ priv fn gen_node_dts(fns: Vec<BridgeFn>) -> str {
             if is_opt_struct_arg(f.args[j]) {
                 push_dts_struct_type(mut out, f.args[j].struct_fields)
                 out.push_str(" | null")
+            } else if is_mut_vec_struct_arg(f.args[j]) {
+                for fi in 0..f.args[j].struct_fields.len() {
+                    if fi > 0 { out.push_str(", ") }
+                    let ct = abi_to_c_type(f.args[j].struct_fields[fi].ty)
+                    out.push_str("const ${ct} *x${j}_f${fi}_in_ptr, size_t x${j}_f${fi}_in_len, ${ct} *x${j}_f${fi}_out_ptr, size_t x${j}_f${fi}_out_len")
+                }
+                out.push_str(", uint64_t *x${j}_out_len_ptr, size_t x${j}_out_len_len")
             } else if is_struct_slice_arg(f.args[j]) {
                 out.push_str("Array<")
                 push_dts_struct_type(mut out, f.args[j].struct_fields)
@@ -6018,6 +6463,7 @@ priv fn gen_node_dts(fns: Vec<BridgeFn>) -> str {
                 out.push_str("Array<")
                 push_dts_struct_type(mut out, f.ret_struct_fields)
                 out.push_byte('>')
+                if is_abi_option(f.result) { out.push_str(" | null") }
             } else {
                 push_dts_struct_type(mut out, f.ret_struct_fields)
                 if is_abi_option(f.result) { out.push_str(" | null") }
