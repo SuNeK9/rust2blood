@@ -6999,3 +6999,42 @@ test "emit and e2e blood check wave 59a const generic struct field and subtle ge
         check_emitted_pkg("wave59a_const_gen_struct", src)?
     }
 }
+
+test "emit and e2e blood check wave 60a byte is_ascii to_digit char from get_unchecked write str into iter" {
+    let src = """
+    pub fn byte_ok(b: u8) -> bool {
+        b.is_ascii()
+    }
+
+    pub fn hex_val(b: u8) -> Option<u32> {
+        char::from(b).to_digit(16)
+    }
+
+    pub fn copy_str(s: &str) -> String {
+        s.into()
+    }
+
+    pub fn write_buf(buf: &mut [u8], src: &[u8]) {
+        unsafe {
+            *buf.get_unchecked_mut(0) = *src.get_unchecked(0);
+        }
+    }
+
+    pub fn write_uninit(buf: &mut [u8], v: u8) {
+        unsafe {
+            buf.get_unchecked_mut(0).write(v);
+        }
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("(b < 128)")
+    assert out.code.contains(").to_u32()")
+    assert out.code.contains("Option.Some(")
+    assert out.code.contains("s.clone()")
+    assert out.code.contains("buf[0] = src[0]")
+    assert out.code.contains("buf[0] = v")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave60a_pe_itoa_helpers", src)?
+    }
+}

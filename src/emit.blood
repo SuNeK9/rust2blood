@@ -7387,6 +7387,18 @@ pub fn transpile_parsed_with_ctx(mut ctx: EmitCtx, ast: Ast, sema: SemaResult) -
     if sema.uses_wide_int {
         ctx.out.push_str("// Note: i128/u128 lowered to 64-bit integers\n")
     }
+    if ast.src.contains("slice::Iter<") && !ctx.emitted_types.contains("Iter") {
+        let _ = ctx.emitted_types.insert("Iter")
+        ctx.out.push_str("pub struct Iter<T: std.Storable + std.Clone> {\n")
+        ctx.out.push_str("    pub data: Vec<T>\n")
+        ctx.out.push_str("    pub pos: u64\n")
+        ctx.out.push_str("}\n")
+        ctx.out.push_str("pub fn Iter.new<T: std.Storable + std.Clone>(move data: Vec<T>) -> Iter<T> { Iter { data: data, pos: 0 } }\n")
+        ctx.out.push_str("pub fn Iter.next<T: std.Storable + std.Clone>(mut val: Iter<T>) -> Option<T> { if val.pos >= val.data.len() { return .None }; let out = val.data[val.pos].clone(); val.pos += 1; .Some(out) }\n")
+        ctx.out.push_str("pub fn Iter.len<T: std.Storable + std.Clone>(val: Iter<T>) -> u64 { val.data.len() - val.pos }\n")
+        ctx.out.push_str("pub fn Iter.as_slice<T: std.Storable + std.Clone>(val: Iter<T>) -> Vec<T> { val.data[val.pos..val.data.len()].to_vec() }\n")
+        ctx.out.push_str("pub fn Iter.any<T: std.Storable + std.Clone>(mut val: Iter<T>, f: T -> bool) -> bool { while val.pos < val.data.len() { let cur = val.data[val.pos].clone(); val.pos += 1; if f(cur) { return true } }; false }\n\n")
+    }
 
     let reports: Vec<FnReport> = []
     let translated_count: u64 = 0
