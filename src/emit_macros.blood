@@ -231,7 +231,7 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
         }
         _ => {}
     }
-    match name {
+    match seg {
         "format" => emit_format_macro(mut ctx, ast, sema, args)
         "println" => {
             ctx.current_fn_uses_stdio = true
@@ -308,7 +308,7 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
                     }
                     emit_format_ids(mut ctx, ast, sema, fmt_args)
                     ctx.out.push_byte(')')
-                    if name == "writeln" {
+                    if seg == "writeln" {
                         ctx.out.push_str("; ")
                         emit_expr(mut ctx, ast, sema, buf_id)
                         ctx.out.push_str(".push_str(\"\\n\")")
@@ -329,14 +329,14 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
                     }
                     emit_format_ids(mut ctx, ast, sema, fmt_args)
                     ctx.out.push_byte(')')
-                    if name == "writeln" {
+                    if seg == "writeln" {
                         ctx.out.push_str("; ")
                         emit_expr(mut ctx, ast, sema, buf_id)
                         ctx.out.push_str(".push(\"\\n\")")
                     }
                     if wrap_res { ctx.out.push_str("; .Ok(()) }") }
                 }
-            } else if args.len == 1 && args.start.to_u64() < ast.id_pool.len() && name == "writeln" {
+            } else if args.len == 1 && args.start.to_u64() < ast.id_pool.len() && seg == "writeln" {
                 let buf_id = ast.id_pool[args.start.to_u64()]
                 let is_builder = infer_expr_type(ast, sema, ctx.locals, buf_id) == "std.text.Builder"
                 if is_builder {

@@ -20,6 +20,7 @@ priv enum IterStageKind {
     Cycle
     Intersperse { sep: u32 }
     IntersperseWith { gen_fn: u32 }
+    MapWindows { closure: u32, win_size: u64 }
     Rev
     StepBy { step: u32 }
 }
@@ -215,7 +216,7 @@ priv fn is_iter_chain_expr(ast: Ast, expr_id: u32) -> bool {
                     | "keys" | "into_keys" | "values" | "into_values"
                     | "copied" | "cloned" | "by_ref" | "fuse"
                     | "filter" | "filter_map" | "map_while" | "flat_map" | "flatten" | "scan" | "inspect" | "map" | "enumerate"
-                    | "take" | "take_while" | "skip" | "skip_while" | "zip" | "chain" | "cycle" | "intersperse" | "intersperse_with" | "rev" | "step_by" => true
+                    | "take" | "take_while" | "skip" | "skip_while" | "zip" | "chain" | "cycle" | "intersperse" | "intersperse_with" | "map_windows" | "rev" | "step_by" => true
                     _ => false
                 }
             }
@@ -915,6 +916,14 @@ priv fn collect_iter_chain(ast: Ast, start_expr: u32) -> (bool, u32, IterSrcKind
                     stages_rev.push(IterStageKind.Intersperse { sep: ast.id_pool[margs.start.to_u64()] })
                 } else if m == "intersperse_with" && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
                     stages_rev.push(IterStageKind.IntersperseWith { gen_fn: ast.id_pool[margs.start.to_u64()] })
+                } else if m == "map_windows" && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
+                    let mw_cb = ast.id_pool[margs.start.to_u64()]
+                    let mw_sz = map_windows_size(ast, mw_cb, mtf)
+                    if mw_sz > 0 {
+                        stages_rev.push(IterStageKind.MapWindows { closure: mw_cb, win_size: mw_sz })
+                    } else {
+                        break
+                    }
                 } else if m == "rev" {
                     stages_rev.push(IterStageKind.Rev)
                 } else if m == "step_by" && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
@@ -1341,6 +1350,52 @@ priv fn map_kind_of_ty(ty: str) -> u8 {
         return 1
     }
     0
+}
+
+priv fn map_windows_size(ast: Ast, closure_id: u32, turbofish: IdRange) -> u64 {
+    let cid = unwrap_parens_id(ast, closure_id)
+    if cid != NO_ID && cid.to_u64() < ast.exprs.len() {
+        if ast.exprs[cid.to_u64()].kind is .Closure { params, .. } && params.len >= 1 && params.start.to_u64() < ast.id_pool.len() {
+            let pid = ast.id_pool[params.start.to_u64()]
+            if pid != NO_ID && pid.to_u64() < ast.params.len() {
+                let p0 = ast.params[pid.to_u64()].pat
+                if p0 != NO_ID && p0.to_u64() < ast.pats.len() {
+                    let (is_sl, sl_elems) = unwrap_slice_pat(ast, p0)
+                    if is_sl && sl_elems.len > 0 {
+                        return sl_elems.len.to_u64()
+                    }
+                }
+            }
+        }
+    }
+    if turbofish.len >= 1 && (turbofish.start + turbofish.len - 1).to_u64() < ast.id_pool.len() {
+        let last_tid = ast.id_pool[(turbofish.start + turbofish.len - 1).to_u64()]
+        if last_tid != NO_ID && last_tid.to_u64() < ast.tys.len() {
+            if ast.tys[last_tid.to_u64()].kind is .Path { path, args: _ } {
+                let raw = clean_const_usize_str(span_str(ast.src, path))
+                return std.num.parse_u64(raw) catch { std.Malformed => 0, std.Overflow => 0 }
+            }
+        }
+    }
+    0
+}
+
+priv fn parse_map_kv_tys(mty: str) -> (str, str) {
+    let pfx = if mty.starts_with("std.OrderedMap<") {
+        "std.OrderedMap<"
+    } else if mty.starts_with("OrderedMap<") {
+        "OrderedMap<"
+    } else if mty.starts_with("std.Map<") {
+        "std.Map<"
+    } else {
+        "Map<"
+    }
+    if mty.starts_with(pfx) && mty.ends_with(">") {
+        let inner_v: view str = mty[pfx.len()..(mty.len() - 1)]
+        let inner = "(${inner_v})"
+        return parse_pair_vec_tys(inner)
+    }
+    ("", "")
 }
 
 priv fn expr_map_kind(ast: Ast, sema: SemaResult, locals: Map<str, str>, expr_id: u32) -> u8 {
@@ -2926,10 +2981,11 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                 src_expr = receiver
                 matched_any = true
                 break
-            } else if (m == "values" || m == "into_values") && args.len == 0 {
+            } else if (m == "values" || m == "into_values" || m == "values_mut") && args.len == 0 {
                 let mk = expr_map_kind(ast, sema, ctx.locals, receiver)
                 src_kind = .MapValues { ordered: mk == 2 }
                 src_expr = receiver
+                if m == "values_mut" { is_iter_mut = true }
                 matched_any = true
                 break
             } else if (m == "iter" || m == "into_iter" || m == "iter_mut") && args.len == 0 {
@@ -2937,6 +2993,7 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                 if mk != 0 {
                     src_kind = .MapEntries
                     src_expr = receiver
+                    if m == "iter_mut" { is_iter_mut = true }
                     matched_any = true
                     break
                 }
@@ -3087,6 +3144,98 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
         if pbinds.len() > 0 { insert_pat_locals(mut ctx, pbinds) }
         emit_block_contents(mut ctx, ast, sema, body)
         if pbinds.len() > 0 { ctx.locals = saved_locals }
+        ctx.indent -= 1
+        ctx.write_indent()
+        ctx.out.push_byte('}')
+        return true
+    }
+
+    if is_iter_mut && ((src_kind is .MapEntries) || (src_kind is .MapValues { ordered: _ })) && !has_enum && !has_take && !has_skip && !has_step && !has_chain && !has_zip && !has_pred {
+        let mk = expr_map_kind(ast, sema, ctx.locals, src_expr)
+        let ordered = mk == 2
+        let mkeys = ctx.fresh_tmp("mkeys")
+        let mkv = ctx.fresh_tmp("mk")
+        let mv_tmp = ctx.fresh_tmp("mv")
+        let mty = infer_expr_type(ast, sema, ctx.locals, src_expr)
+        let (kt, vt) = parse_map_kv_tys(mty)
+        let k_annot = if !kt.is_empty() && !has_infer_placeholder(kt) { ": Vec<${kt}>" } else { "" }
+        let k_clone = if kt == "str" || kt == "String" { ".clone()" } else { "" }
+        ctx.out.push_str("{\n")
+        ctx.indent += 1
+        ctx.push_line("let ${mkeys}${k_annot} = []")
+        ctx.write_indent()
+        ctx.out.push_str("for ${mkv} in ")
+        emit_expr(mut ctx, ast, sema, src_expr)
+        if ordered {
+            ctx.out.push_str(".keys() { ${mkeys}.push(${mkv}${k_clone}) }\n")
+        } else {
+            ctx.out.push_str(".keys_view() { ${mkeys}.push(${mkv}${k_clone}) }\n")
+        }
+        if has_rev {
+            let mri = ctx.fresh_tmp("mri")
+            ctx.push_line("let ${mri}: u64 = ${mkeys}.len()")
+            ctx.push_line("while ${mri} > 0 {")
+            ctx.indent += 1
+            ctx.push_line("${mri} -= 1")
+            ctx.push_line("let ${mkv} = ${mkeys}[${mri}]${k_clone}")
+        } else {
+            ctx.push_line("for ${mkv} in ${mkeys} {")
+            ctx.indent += 1
+        }
+        ctx.write_indent()
+        let lookup_m = if ordered { "get_cloned" } else { "lookup" }
+        ctx.out.push_str("let ${mv_tmp} = match ")
+        emit_expr(mut ctx, ast, sema, src_expr)
+        ctx.out.push_str(".${lookup_m}(${mkv}) { .Some(_mv) => _mv, .None => continue }\n")
+        let val_var = mv_tmp.clone()
+        let saved_locals = clone_locals_map(ctx.locals)
+        if src_kind is .MapEntries && pat != NO_ID && pat.to_u64() < ast.pats.len() && ast.pats[pat.to_u64()].kind is .Tuple { elems } && elems.len == 2 && (elems.start + 1).to_u64() < ast.id_pool.len() {
+            let kp = ast.id_pool[elems.start.to_u64()]
+            let vp = ast.id_pool[(elems.start + 1).to_u64()]
+            ctx.write_indent()
+            ctx.out.push_str("let ")
+            emit_pat(mut ctx, ast, sema, kp)
+            ctx.out.push_str(" = ${mkv}${k_clone}\n")
+            let kbinds: Vec<str> = []
+            collect_pat_bindings(ast, kp, mut kbinds)
+            for kb in kbinds {
+                if !kt.is_empty() && !has_infer_placeholder(kt) { ctx.locals.insert(kb.clone(), kt.clone()) }
+            }
+            let vp_u = vp
+            for _ in 0..4 {
+                if vp_u != NO_ID && vp_u.to_u64() < ast.pats.len() && ast.pats[vp_u.to_u64()].kind is .Ref { is_mut: _, inner } {
+                    vp_u = inner
+                } else {
+                    break
+                }
+            }
+            if vp_u != NO_ID && vp_u.to_u64() < ast.pats.len() && ast.pats[vp_u.to_u64()].kind is .Ident { name: vsp, .. } {
+                val_var = escape_blood_ident(span_str(ast.src, vsp))
+                ctx.push_line("let ${val_var} = ${mv_tmp}")
+                if !vt.is_empty() && !has_infer_placeholder(vt) { ctx.locals.insert(val_var.clone(), vt.clone()) }
+            }
+        } else if src_kind is .MapValues { ordered: _ } && pat != NO_ID && pat.to_u64() < ast.pats.len() {
+            let vp_u = pat
+            for _ in 0..4 {
+                if vp_u != NO_ID && vp_u.to_u64() < ast.pats.len() && ast.pats[vp_u.to_u64()].kind is .Ref { is_mut: _, inner } {
+                    vp_u = inner
+                } else {
+                    break
+                }
+            }
+            if vp_u != NO_ID && vp_u.to_u64() < ast.pats.len() && ast.pats[vp_u.to_u64()].kind is .Ident { name: vsp, .. } {
+                val_var = escape_blood_ident(span_str(ast.src, vsp))
+                ctx.push_line("let ${val_var} = ${mv_tmp}")
+                if !vt.is_empty() && !has_infer_placeholder(vt) { ctx.locals.insert(val_var.clone(), vt.clone()) }
+            }
+        }
+        emit_block_contents(mut ctx, ast, sema, body)
+        ctx.locals = saved_locals
+        ctx.write_indent()
+        emit_expr(mut ctx, ast, sema, src_expr)
+        ctx.out.push_str(".insert(${mkv}${k_clone}, ${val_var})\n")
+        ctx.indent -= 1
+        ctx.push_line("}")
         ctx.indent -= 1
         ctx.write_indent()
         ctx.out.push_byte('}')
@@ -5372,19 +5521,8 @@ priv fn infer_chain_elem_ty_upto(ast: Ast, sema: SemaResult, locals: Map<str, st
         }
         .MapKeys { ordered: _ } | .MapValues { ordered: _ } | .MapEntries => {
             let mty = infer_expr_type(ast, sema, locals, chain.source)
-            let pfx = if mty.starts_with("std.OrderedMap<") {
-                "std.OrderedMap<"
-            } else if mty.starts_with("OrderedMap<") {
-                "OrderedMap<"
-            } else if mty.starts_with("std.Map<") {
-                "std.Map<"
-            } else {
-                "Map<"
-            }
-            if mty.starts_with(pfx) && mty.ends_with(">") {
-                let inner_v: view str = mty[pfx.len()..(mty.len() - 1)]
-                let inner = "(${inner_v})"
-                let (kt, vt) = parse_pair_vec_tys(inner)
+            let (kt, vt) = parse_map_kv_tys(mty)
+            if !kt.is_empty() || !vt.is_empty() {
                 match chain.src_kind {
                     .MapKeys { ordered: _ } => kt
                     .MapValues { ordered: _ } => vt
@@ -5426,6 +5564,33 @@ priv fn infer_chain_elem_ty_upto(ast: Ast, sema: SemaResult, locals: Map<str, st
         match st {
             .Filter { closure: _ } | .Inspect { closure: _ } | .Take { count: _ } | .TakeWhile { closure: _ }
             | .Skip { count: _ } | .SkipWhile { closure: _ } | .Rev | .StepBy { step: _ } | .Cycle | .Intersperse { sep: _ } | .IntersperseWith { gen_fn: _ } => continue
+            .MapWindows { closure, win_size: _ } => {
+                let (_, body_id) = unpack_closure1(ast, closure)
+                if body_id == NO_ID { return "" }
+                let tl = clone_locals_map(locals)
+                let cid = unwrap_parens_id(ast, closure)
+                if cid != NO_ID && cid.to_u64() < ast.exprs.len() {
+                    if ast.exprs[cid.to_u64()].kind is .Closure { params, .. } && params.len >= 1 && params.start.to_u64() < ast.id_pool.len() {
+                        let pid = ast.id_pool[params.start.to_u64()]
+                        let p0 = if pid != NO_ID && pid.to_u64() < ast.params.len() { ast.params[pid.to_u64()].pat } else { NO_ID }
+                        let (is_sl, sl_elems) = unwrap_slice_pat(ast, p0)
+                        if is_sl {
+                            for wi in 0..sl_elems.len {
+                                let widx = (sl_elems.start + wi).to_u64()
+                                if widx < ast.id_pool.len() {
+                                    let wp = ast.id_pool[widx]
+                                    if wp != NO_ID && wp.to_u64() < ast.pats.len() && ast.pats[wp.to_u64()].kind is .Ident { name: wsp, .. } {
+                                        tl.insert(escape_blood_ident(span_str(ast.src, wsp)), base.clone())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let nt = infer_expr_type(ast, sema, tl, body_id)
+                if nt.is_empty() || has_infer_placeholder(nt) { return "" }
+                base = nt
+            }
             .Enumerate => base = "(u64, ${base})"
             .Flatten => {
                 let nt = if base.starts_with("Option<") || base.starts_with("Result<") {
@@ -5866,6 +6031,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
     let isp_sep_vars: Vec<str> = []
     let isp_seps: Vec<u32> = []
     let isp_is_with: Vec<bool> = []
+    let mw_vars: Vec<str> = []
     for si in 0..chain.stages.len() {
         let st = chain.stages[si]
         match st {
@@ -5923,6 +6089,11 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                 isp_sep_vars.push(ctx.fresh_tmp("ispsep"))
                 isp_seps.push(gen_fn)
                 isp_is_with.push(true)
+            }
+            .MapWindows { closure: _, win_size: _ } => {
+                has_filter_like = true
+                last_transform_idx = si.to_i64()
+                mw_vars.push(ctx.fresh_tmp("mwbuf"))
             }
             .Take { count } => {
                 has_take = true
@@ -6533,6 +6704,12 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             emit_expr(mut ctx, ast, sema, isp_seps[ispi])
             ctx.out.push_byte('\n')
         }
+    }
+    for mwi in 0..mw_vars.len() {
+        let mwv = mw_vars[mwi]
+        let mw_el = infer_chain_elem_ty_upto(ast, sema, ctx.locals, chain, 0)
+        let mw_annot = if !mw_el.is_empty() && !has_infer_placeholder(mw_el) { ": Vec<${mw_el}>" } else { "" }
+        ctx.push_line("let ${mwv}${mw_annot} = []")
     }
 
     let zip_vars: Vec<str> = []
@@ -7684,6 +7861,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
     let en_pos: u64 = 0
     let scan_pos: u64 = 0
     let isp_pos: u64 = 0
+    let mw_pos: u64 = 0
     for si in 0..chain.stages.len() {
         let st = chain.stages[si]
         match st {
@@ -7902,6 +8080,58 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                 ctx.push_line("${idx_v} += 1")
                 cur_elem = el_v
             }
+            .MapWindows { closure, win_size } => {
+                let mwv = mw_vars[mw_pos]
+                mw_pos += 1
+                let mws = ctx.fresh_tmp("mws")
+                let next_el = ctx.fresh_tmp("mwel")
+                ctx.push_line("${mwv}.push(${cur_elem})")
+                ctx.push_line("if ${mwv}.len() < ${win_size} { continue }")
+                ctx.push_line("let ${mws} = ${mwv}.len() - ${win_size}")
+                let cid = unwrap_parens_id(ast, closure)
+                let (_, body_id) = unpack_closure1(ast, closure)
+                let mw_locals = clone_locals_map(ctx.locals)
+                if cid != NO_ID && cid.to_u64() < ast.exprs.len() {
+                    if ast.exprs[cid.to_u64()].kind is .Closure { params, .. } && params.len >= 1 && params.start.to_u64() < ast.id_pool.len() {
+                        let pid = ast.id_pool[params.start.to_u64()]
+                        let p0 = if pid != NO_ID && pid.to_u64() < ast.params.len() { ast.params[pid.to_u64()].pat } else { NO_ID }
+                        let (is_sl, sl_elems) = unwrap_slice_pat(ast, p0)
+                        if is_sl {
+                            let prev_ty = infer_chain_elem_ty_upto(ast, sema, ctx.locals, chain, si)
+                            for wi in 0..sl_elems.len {
+                                let widx = (sl_elems.start + wi).to_u64()
+                                if widx < ast.id_pool.len() {
+                                    let wp = ast.id_pool[widx]
+                                    if wp != NO_ID && wp.to_u64() < ast.pats.len() {
+                                        let wname = ctx.fresh_tmp("mwitem")
+                                        ctx.write_indent()
+                                        ctx.out.push_str("let ")
+                                        emit_pat(mut ctx, ast, sema, wp)
+                                        ctx.out.push_str(" = ${mwv}[${mws} + ${wi}]\n")
+                                        let _ = wname
+                                        if ast.pats[wp.to_u64()].kind is .Ident { name: wsp, .. } && !prev_ty.is_empty() && !has_infer_placeholder(prev_ty) {
+                                            ctx.locals.insert(escape_blood_ident(span_str(ast.src, wsp)), prev_ty.clone())
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let map_annot = if si.to_i64() == last_transform_idx && !collect_map_item_ty.is_empty() {
+                    ": ${collect_map_item_ty}"
+                } else {
+                    ""
+                }
+                if body_id != NO_ID {
+                    ctx.write_indent()
+                    ctx.out.push_str("let ${next_el}${map_annot} = ")
+                    emit_closure_body_expr(mut ctx, ast, sema, body_id, false)
+                    ctx.out.push_byte('\n')
+                    cur_elem = next_el
+                }
+                ctx.locals = mw_locals
+            }
             .Scan { init: _, closure } => {
                 let scv = scan_vars[scan_pos]
                 scan_pos += 1
@@ -7986,7 +8216,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                 let next_el = ctx.fresh_tmp("en")
                 let eiv = en_idx_vars[en_pos]
                 en_pos += 1
-                let use_rev_idx = enum_before_rev && has_rev && en_idx_vars.len() == 1 && !has_filter_like && !has_skip && !has_step && !has_chain && zip_count == 0 && !src_is_range && ((chain.src_kind is .Normal) || (chain.src_kind is .Bytes) || (chain.src_kind is .Chars))
+                let use_rev_idx = enum_before_rev && has_rev && en_idx_vars.len() == 1 && !has_filter_like && !has_skip && !has_step && !has_chain && zip_count == 0 && !src_is_range && ((chain.src_kind is .Normal) || (chain.src_kind is .Bytes) || (chain.src_kind is .Chars) || (chain.src_kind is .CustomIter))
                 if use_rev_idx {
                     ctx.push_line("let ${next_el} = (_ri, ${cur_elem})")
                 } else {
@@ -13321,5 +13551,103 @@ test "iter wave76d repeat_n intersperse_with step_by_custom and rust2024 syntax 
     assert(!out.code.contains("intersperse_with("))
     provide { std.sys.Host } {
         check_iter_e2e("wave76d_repn_iw_step_2024", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave77d map_iter_mut values_mut map_windows enum_rev and qualified macros e2e" {
+    let src = """
+    use std::collections::{HashMap, BTreeMap};
+
+    pub struct DeIter {
+        pub lo: i64,
+        pub hi: i64,
+    }
+
+    impl DeIter {
+        pub fn new(lo: i64, hi: i64) -> DeIter {
+            DeIter { lo, hi }
+        }
+    }
+
+    impl Iterator for DeIter {
+        type Item = i64;
+        fn next(&mut self) -> Option<i64> {
+            if self.lo >= self.hi { None } else { let v = self.lo; self.lo += 1; Some(v) }
+        }
+    }
+
+    impl DoubleEndedIterator for DeIter {
+        fn next_back(&mut self) -> Option<i64> {
+            if self.lo >= self.hi { None } else { self.hi -= 1; Some(self.hi) }
+        }
+    }
+
+    pub fn map_mut_ops() -> (i64, i64, i64) {
+        let mut hm: HashMap<i64, i64> = HashMap::new();
+        hm.insert(1, 10);
+        hm.insert(2, 20);
+        for (k, v) in hm.iter_mut() {
+            *v += k * 5;
+        }
+        let mut s1: i64 = 0;
+        for v in hm.values_mut() {
+            *v *= 2;
+            s1 += *v;
+        }
+        let mut bm: BTreeMap<String, i64> = BTreeMap::new();
+        bm.insert("a".to_string(), 3);
+        bm.insert("b".to_string(), 7);
+        let mut s2: i64 = 0;
+        for (_, v) in bm.iter_mut() {
+            *v += 10;
+            s2 += *v;
+        }
+        let mut s3: i64 = 0;
+        for v in bm.values_mut() {
+            *v += 1;
+            s3 += *v;
+        }
+        (s1, s2, s3)
+    }
+
+    pub fn map_windows_and_enum_rev() -> (Vec<i64>, Vec<i64>, Vec<(usize, i64)>) {
+        let xs = [1i64, 2, 4, 7];
+        let mw2: Vec<i64> = xs.iter().copied().map_windows(|[a, b]| b - a).collect();
+        let mw3: Vec<i64> = DeIter::new(1, 6).map_windows(|[a, b, c]| a + b + c).collect();
+        let er: Vec<(usize, i64)> = DeIter::new(10, 13).enumerate().rev().collect();
+        (mw2, mw3, er)
+    }
+
+    pub fn qualified_macros() -> (Vec<i64>, String, String, String) {
+        let v: Vec<i64> = alloc::vec![1i64, 2, 3];
+        let f1 = alloc::format!("v={}", v.len());
+        let f2 = std::format!("ok={}", 42i64);
+        let mut buf = String::new();
+        let _ = core::write!(buf, "a={}", 1i64);
+        let _ = core::writeln!(buf, ",b={}", 2i64);
+        (v, f1, f2, buf)
+    }
+
+    #[test]
+    fn test_wave77d_runtime() {
+        assert_eq!(map_mut_ops(), (90, 30, 32));
+        let (mw2, mw3, er) = map_windows_and_enum_rev();
+        assert_eq!(mw2, vec![1, 2, 3]);
+        assert_eq!(mw3, vec![6, 9, 12]);
+        assert_eq!(er, vec![(2, 12), (1, 11), (0, 10)]);
+        let (v, f1, f2, buf) = qualified_macros();
+        assert_eq!(v, vec![1, 2, 3]);
+        assert_eq!(f1, "v=3");
+        assert_eq!(f2, "ok=42");
+        assert_eq!(buf, "a=1,b=2\n");
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(out.parse_errors.is_empty())
+    assert(!out.code.contains("map_windows("))
+    assert(!out.code.contains("alloc.format"))
+    assert(!out.code.contains("core.writeln"))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave77d_mapmut_mw_qmac", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }
