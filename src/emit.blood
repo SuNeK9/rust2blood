@@ -436,7 +436,16 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         if eq_pos > 0 && eq_pos + 1 < entry.len() {
             let fk_v: view str = entry[0..eq_pos]
             let fv_v: view str = entry[(eq_pos + 1)..entry.len()]
-            ext_rets.insert(fk_v.to_owned(), fv_v.to_owned())
+            let fk = fk_v.to_owned()
+            let fv = fv_v.to_owned()
+            ext_rets.insert(fk.clone(), fv.clone())
+            if fk.starts_with("@type:") && fk.len() > 6 {
+                let al_v: view str = fk[6..fk.len()]
+                let al = al_v.to_owned()
+                if !al.is_empty() && !base_nga.contains_str(al) {
+                    base_nga.insert(al, fv)
+                }
+            }
         }
     }
     EmitCtx {
@@ -4053,7 +4062,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
                             if osf.starts_with(pref) { has_owned_sl = true; break }
                         }
                     }
-                    let is_nc_struct = !pty_base.is_empty() && (has_owned_sl || (sema.structs.contains_str(pty_base) && struct_has_noncopy_field(sema, pty_base)))
+                    let is_nc_struct = !pty_base.is_empty() && (has_owned_sl || ctx.ext_fn_ret_types.contains_str("@noncopy:${pty_base}") || (sema.structs.contains_str(pty_base) && struct_has_noncopy_field(sema, pty_base)))
                     if !pname.is_empty() && !pty.is_empty() && (pty.starts_with("Vec<") || pty.starts_with("Map<") || pty.starts_with("Set<") || pty.starts_with("std.OrderedMap<") || pty.starts_with("std.VecDeque<") || pty == "str" || is_nc_struct) {
                         if !p.is_mut {
                             let _ = ctx.borrowed_noncopy_params.insert(pname)

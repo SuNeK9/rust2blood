@@ -6179,3 +6179,65 @@ test "emit wave 46a cross-file field noncopy consumers impl where bounds and bfs
     assert !out.code.contains("@derive(Copy)\npub struct Input")
     assert out.code.contains("std.u32.rotate_left(a, 5)")
 }
+
+test "e2e blood test wave 47a range get result map tail field clone bitxor call clone_from_slice" {
+    let src = """
+    use std::ops::Range;
+
+    pub struct SliceBox {
+        pub bytes: Vec<u8>,
+    }
+
+    impl SliceBox {
+        pub fn subslice(&self, r: Range<usize>) -> Option<SliceBox> {
+            self.bytes.get(r).map(|bs| SliceBox { bytes: bs.to_vec() })
+        }
+    }
+
+    pub struct WrapBox {
+        pub inner: SliceBox,
+    }
+
+    impl WrapBox {
+        pub fn into_inner(&self) -> SliceBox {
+            self.inner
+        }
+    }
+
+    pub fn res_map_unit(x: Result<u64, str>) -> Result<(), str> {
+        x.map(|_| ())
+    }
+
+    pub fn copy_via_clone_from_slice(src: &[u8]) -> [u8; 4] {
+        let mut dst = [0; 4];
+        dst[0..4].clone_from_slice(&src[0..4]);
+        dst
+    }
+
+    #[test]
+    fn test_wave47a_runtime() {
+        let sb = SliceBox { bytes: vec![10, 20, 30, 40] };
+        let sub = sb.subslice(1..3).unwrap();
+        assert_eq!(sub.bytes.len(), 2);
+        assert_eq!(sub.bytes[0], 20);
+        let wb = WrapBox { inner: sb };
+        let inner = wb.into_inner();
+        assert_eq!(inner.bytes[3], 40);
+        assert_eq!(res_map_unit(Ok(7)), Ok(()));
+        let out = copy_via_clone_from_slice(&[5u8, 6, 7, 8]);
+        assert_eq!(out[0], 5);
+        assert_eq!(out[3], 8);
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {
+        fn_ret_types: ["@type:MyWord=u32", "@const:MAGIC=u32"],
+    })
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("val.inner.clone()")
+    assert out.code.contains("let dst: Vec<u8> = Vec.filled(4, 0)")
+    assert !out.code.contains(".clone_from_slice(")
+    provide { std.sys.Host } {
+        test_emitted_pkg("wave47a_untrusted_sha1", src)?
+    }
+}
