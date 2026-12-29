@@ -4870,7 +4870,7 @@ test "emit and e2e blood check wave 18a uninit let if vec slice copy_within slic
     assert !out.code.contains("Default.default()")
     assert out.code.contains("v[0..v.len()]")
     assert out.code.contains(".to_vec(); let _cd_")
-    assert out.code.contains("Option.Some<[u8]>(")
+    assert out.code.contains(": Option<[u8]> = if")
     assert !out.code.contains(".to_vec()") || out.code.contains("let _cw_")
     provide { std.sys.Host } {
         check_emitted_pkg("wave18a_uninit_if_slice_copy_within", src)?
@@ -5351,5 +5351,42 @@ test "emit and e2e blood check wave 30a result tryop without fails max_distance 
     assert !out.code.contains(".to_vec()")
     provide { std.sys.Host } {
         check_emitted_pkg("wave30a_result_tryop_shift_vec_try_into", src)?
+    }
+}
+
+test "emit and e2e blood check wave 31a ok_or tryop slice first untyped bin add" {
+    let src = """
+    #[derive(Debug)]
+    pub enum E {
+        Short,
+    }
+
+    pub fn read_first(input: &[u8]) -> Result<u8, E> {
+        let b = input.first().ok_or(E::Short)?;
+        Ok(*b)
+    }
+
+    pub fn read_range(input: &[u8]) -> Result<Vec<u8>, E> {
+        let s = input.get(0..4).ok_or_else(|| E::Short)?;
+        Ok(s.to_vec())
+    }
+
+    pub fn margin_calc(flag: bool) -> u64 {
+        let mut m = 16 + 18;
+        if flag {
+            m += 17;
+        }
+        m as u64
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert !out.code.contains(".ok_or(")
+    assert !out.code.contains(".ok_or_else(")
+    assert !out.code.contains(".get_view(0)")
+    assert out.code.contains("let m: i32 = 16 + 18")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave31a_ok_or_tryop_slice_first_untyped_bin", src)?
     }
 }
