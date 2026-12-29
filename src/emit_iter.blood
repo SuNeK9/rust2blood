@@ -1479,7 +1479,7 @@ pub fn try_emit_chunks_exact_let(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, p
         return false
     }
     let cm = span_str(ast.src, method)
-    if (cm != "chunks_exact" && cm != "chunks_exact_mut") || args.len != 1 || args.start.to_u64() >= ast.id_pool.len() {
+    if (cm != "chunks_exact" && cm != "chunks_exact_mut" && cm != "rchunks_exact") || args.len != 1 || args.start.to_u64() >= ast.id_pool.len() {
         return false
     }
     let sz_expr = ast.id_pool[args.start.to_u64()]
@@ -1493,7 +1493,8 @@ pub fn try_emit_chunks_exact_let(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, p
     ctx.out.push_str("let ${sz_var}: u64 = ")
     emit_expr(mut ctx, ast, sema, sz_expr)
     ctx.out.push_byte('\n')
-    ctx.locals.insert(var_raw.clone(), "__ce__:${sz_var}")
+    let tag = if cm == "rchunks_exact" { "__rce__:" } else { "__ce__:" }
+    ctx.locals.insert(var_raw.clone(), "${tag}${sz_var}")
     true
 }
 
@@ -1512,9 +1513,31 @@ pub fn try_emit_chunks_exact_remainder(mut ctx: EmitCtx, ast: Ast, sema: SemaRes
                 ctx.out.push_str("${vname}[(${vname}.len() - (${vname}.len() % ${sz_v}))..${vname}.len()]")
                 return true
             }
+            if lts.starts_with("__rce__:") && lts.len() > 8 {
+                let sz_v: view str = lts[8..lts.len()]
+                let vname = escape_blood_ident(rname)
+                ctx.out.push_str("${vname}[0..(${vname}.len() % ${sz_v})]")
+                return true
+            }
         }
     }
-    let _ = sema
+    if ast.exprs[r.to_u64()].kind is .MethodCall { receiver: cr, method: cm, turbofish: _, args } && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+        let mn = span_str(ast.src, cm)
+        if mn == "chunks_exact" || mn == "chunks_exact_mut" || mn == "rchunks_exact" {
+            let cv = ctx.fresh_tmp("cer")
+            let sv = ctx.fresh_tmp("ces")
+            ctx.out.push_str("{ let ${cv} = ")
+            emit_expr(mut ctx, ast, sema, cr)
+            ctx.out.push_str("; let ${sv}: u64 = ")
+            emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
+            if mn == "rchunks_exact" {
+                ctx.out.push_str("; ${cv}[0..(${cv}.len() % ${sv})] }")
+            } else {
+                ctx.out.push_str("; ${cv}[(${cv}.len() - (${cv}.len() % ${sv}))..${cv}.len()] }")
+            }
+            return true
+        }
+    }
     false
 }
 
@@ -1727,9 +1750,38 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                 ctx.out.push_byte('}')
                 return true
             }
+            if lts.starts_with("__rce__:") && lts.len() > 8 {
+                let sz_v: view str = lts[8..lts.len()]
+                let vname = escape_blood_ident(iname)
+                let civ = ctx.fresh_tmp("rceidx")
+                ctx.out.push_str("{\n")
+                ctx.indent += 1
+                ctx.push_line("let ${civ}: u64 = ${vname}.len()")
+                ctx.push_line("while ${civ} >= ${sz_v} {")
+                ctx.indent += 1
+                ctx.push_line("let _rcst = ${civ} - ${sz_v}")
+                ctx.write_indent()
+                ctx.out.push_str("let ")
+                emit_pat(mut ctx, ast, sema, pat)
+                ctx.out.push_str(" = ${vname}[_rcst..${civ}]\n")
+                ctx.push_line("${civ} = _rcst")
+                let pbinds: Vec<str> = []
+                collect_pat_bindings(ast, pat, mut pbinds)
+                let saved_locals = if pbinds.len() > 0 { clone_locals_map(ctx.locals) } else { Map.new<str, str>() }
+                if pbinds.len() > 0 { insert_pat_locals(mut ctx, pbinds) }
+                emit_block_contents(mut ctx, ast, sema, body)
+                if pbinds.len() > 0 { ctx.locals = saved_locals }
+                ctx.indent -= 1
+                ctx.push_line("}")
+                ctx.indent -= 1
+                ctx.write_indent()
+                ctx.out.push_byte('}')
+                return true
+            }
         }
     }
     let has_enum = false
+    let enum_before_rev = false
     let has_rev = false
     let has_take = false
     let take_expr = NO_ID
@@ -1755,6 +1807,9 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
         if ast.exprs[cur.to_u64()].kind is .MethodCall { receiver, method, turbofish: _, args } {
             let m = span_str(ast.src, method)
             if m == "enumerate" && args.len == 0 {
+                if has_rev {
+                    enum_before_rev = true
+                }
                 for_stages_rev.push(IterStageKind.Enumerate)
                 has_enum = true
                 matched_any = true
@@ -2031,6 +2086,54 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
             emit_pat(mut ctx, ast, sema, p0)
             ctx.out.push_str(" = ${ev}\n")
             ctx.push_line("${ev} += 1")
+            let pbinds: Vec<str> = []
+            collect_pat_bindings(ast, pat, mut pbinds)
+            let saved_locals = if pbinds.len() > 0 { clone_locals_map(ctx.locals) } else { Map.new<str, str>() }
+            if pbinds.len() > 0 {
+                insert_pat_locals(mut ctx, pbinds)
+                if p0 != NO_ID && p0.to_u64() < ast.pats.len() && ast.pats[p0.to_u64()].kind is .Ident { name, is_mut: _, is_ref: _, subpat: _ } {
+                    ctx.locals.insert(escape_blood_ident(span_str(ast.src, name)), "u64")
+                }
+            }
+            emit_block_contents(mut ctx, ast, sema, body)
+            if pbinds.len() > 0 { ctx.locals = saved_locals }
+            ctx.indent -= 1
+            ctx.push_line("}")
+            ctx.indent -= 1
+            ctx.write_indent()
+            ctx.out.push_byte('}')
+            return true
+        }
+    }
+
+    // Exact Rust semantics for `for (i, x) in v.iter().enumerate().rev()`:
+    // `i` counts DOWN from `len - 1` to `0` (NOT `0` up to `len - 1`).
+    if enum_before_rev && has_rev && has_enum && for_stages_rev.len() == 1 && !has_skip && !has_take && !has_step && !has_chain && !has_zip && !is_iter_mut && (src_kind is .Normal) && pat != NO_ID && pat.to_u64() < ast.pats.len() {
+        let su = unwrap_parens_id(ast, src_expr)
+        let is_range = su != NO_ID && su.to_u64() < ast.exprs.len() && ast.exprs[su.to_u64()].kind is .Range { .. }
+        if !is_range && ast.pats[pat.to_u64()].kind is .Tuple { elems } && elems.len == 2 && elems.start.to_u64() < ast.id_pool.len() && (elems.start + 1).to_u64() < ast.id_pool.len() {
+            let p0 = ast.id_pool[elems.start.to_u64()]
+            let p1 = ast.id_pool[(elems.start + 1).to_u64()]
+            let rsv = ctx.fresh_tmp("fersrc")
+            let ri = ctx.fresh_tmp("feri")
+            ctx.out.push_str("{\n")
+            ctx.indent += 1
+            ctx.write_indent()
+            ctx.out.push_str("let ${rsv} = ")
+            emit_expr(mut ctx, ast, sema, src_expr)
+            ctx.out.push_byte('\n')
+            ctx.push_line("let ${ri}: u64 = ${rsv}.len()")
+            ctx.push_line("while ${ri} > 0 {")
+            ctx.indent += 1
+            ctx.push_line("${ri} -= 1")
+            ctx.write_indent()
+            ctx.out.push_str("let ")
+            emit_pat(mut ctx, ast, sema, p0)
+            ctx.out.push_str(" = ${ri}\n")
+            ctx.write_indent()
+            ctx.out.push_str("let ")
+            emit_pat(mut ctx, ast, sema, p1)
+            ctx.out.push_str(" = ${rsv}[${ri}]\n")
             let pbinds: Vec<str> = []
             collect_pat_bindings(ast, pat, mut pbinds)
             let saved_locals = if pbinds.len() > 0 { clone_locals_map(ctx.locals) } else { Map.new<str, str>() }
@@ -3980,6 +4083,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
     let en_idx_vars: Vec<str> = []
     let taken_var = ctx.fresh_tmp("taken")
     let has_enum = false
+    let enum_before_rev = false
     let has_take = false
     let take_expr = NO_ID
     let has_skip = false
@@ -4056,7 +4160,12 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                 has_step = true
                 step_expr = step
             }
-            .Rev => has_rev = true
+            .Rev => {
+                if has_enum {
+                    enum_before_rev = true
+                }
+                has_rev = true
+            }
         }
     }
     if chain.terminal == "rfold" {
@@ -5196,8 +5305,13 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                 let next_el = ctx.fresh_tmp("en")
                 let eiv = en_idx_vars[en_pos]
                 en_pos += 1
-                ctx.push_line("let ${next_el} = (${eiv}, ${cur_elem})")
-                ctx.push_line("${eiv} += 1")
+                let use_rev_idx = enum_before_rev && has_rev && en_idx_vars.len() == 1 && !has_filter_like && !has_skip && !has_step && !has_chain && zip_count == 0 && !src_is_range && ((chain.src_kind is .Normal) || (chain.src_kind is .Bytes) || (chain.src_kind is .Chars))
+                if use_rev_idx {
+                    ctx.push_line("let ${next_el} = (_ri, ${cur_elem})")
+                } else {
+                    ctx.push_line("let ${next_el} = (${eiv}, ${cur_elem})")
+                    ctx.push_line("${eiv} += 1")
+                }
                 cur_elem = next_el
             }
             .TakeWhile { closure } => {
@@ -8226,5 +8340,85 @@ test "iter wave48d iter_mut zip chunks_exact_mut enum chars bytes preds cfg_if m
     assert(!out.code.contains("cfg_if!"))
     provide { std.sys.Host } {
         check_iter_e2e("wave48d_mutzip_cfg_if", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave49d windows chains rev step enum.rev rchunks remainder and @internal macro e2e" {
+    let src = """
+    macro_rules! sum_tt {
+        (@acc $$acc:expr;) => { $$acc };
+        (@acc $$acc:expr; $$head:expr $$(, $$tail:expr)*) => {
+            sum_tt!(@acc $$acc + $$head; $$($$tail),*)
+        };
+        ($$($$x:expr),* $$(,)?) => {
+            sum_tt!(@acc 0; $$($$x),*)
+        };
+    }
+
+    pub fn win_queries(xs: &[i64]) -> (bool, Option<usize>, Vec<i64>, usize) {
+        let has_pair = xs.windows(2).any(|w| w[0] + w[1] == 5);
+        let pos = xs.windows(2).position(|w| w[0] == 2 && w[1] == 3);
+        let sums: Vec<i64> = xs.windows(2).map(|w| w[0] + w[1]).collect();
+        let mut ei = 0usize;
+        for (i, w) in xs.windows(2).enumerate() { ei += i + w.len(); }
+        (has_pair, pos, sums, ei)
+    }
+
+    pub fn rev_step_range(n: i64) -> Vec<i64> {
+        (0..=n).rev().step_by(2).collect::<Vec<i64>>()
+    }
+
+    pub fn rev_vs_enum_rev(xs: &[i64]) -> (i64, i64, i64) {
+        let mut a: i64 = 0;
+        for (i, x) in xs.iter().rev().enumerate() {
+            a = a * 100 + (i as i64) * 10 + *x;
+        }
+        let mut b: i64 = 0;
+        for (i, x) in xs.iter().enumerate().rev() {
+            b = b * 100 + (i as i64) * 10 + *x;
+        }
+        let c: i64 = xs.iter().copied().enumerate().rev().map(|(i, x)| (i as i64) * 10 + x).sum();
+        (a, b, c)
+    }
+
+    pub fn rchunks_rem(xs: &[u8]) -> (usize, usize) {
+        let it = xs.rchunks_exact(2);
+        let r1 = it.remainder().len();
+        let r2 = xs.chunks_exact(3).remainder().len();
+        (r1, r2)
+    }
+
+    pub fn tt_munch() -> i64 {
+        sum_tt!(1, 2, 3, 4,)
+    }
+
+    #[test]
+    fn test_wave49d_runtime() {
+        let xs = [1i64, 2, 3, 4];
+        let (hp, pos, sums, ei) = win_queries(&xs);
+        assert!(hp);
+        assert_eq!(pos, Some(1));
+        assert_eq!(sums.len(), 3);
+        assert_eq!(sums[0], 3);
+        assert_eq!(sums[2], 7);
+        assert_eq!(ei, 9);
+        let rs = rev_step_range(6);
+        assert_eq!(rs.len(), 4);
+        assert_eq!(rs[0], 6);
+        assert_eq!(rs[3], 0);
+        let vals = [1i64, 2, 3];
+        assert_eq!(rev_vs_enum_rev(&vals), (31221, 231201, 36));
+        let buf = [10u8, 20, 30, 40, 50];
+        assert_eq!(rchunks_rem(&buf), (1, 2));
+        assert_eq!(tt_munch(), 10);
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(!out.code.contains("unsupported macro: sum_tt!"))
+    assert(!out.code.contains(".remainder("))
+    assert(!out.code.contains(".windows("))
+    assert(!out.code.contains(".enumerate("))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave49d_win_enumrev_tt", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }
