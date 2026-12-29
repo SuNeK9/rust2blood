@@ -711,6 +711,65 @@ priv fn record_pat_local(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u
                 }
             }
         }
+        .TupleStruct { path, elems } => {
+            let sname = strip_raw_ident(last_path_segment(span_str(ast.src, path)))
+            if sema.structs.get_view(sname) is .Some(sinfo) {
+                for ei in 0..elems.len {
+                    let eidx = (elems.start + ei).to_u64()
+                    if eidx < ast.id_pool.len() && ei.to_u64() < sinfo.field_types.len() {
+                        let epid = ast.id_pool[eidx]
+                        if epid != NO_ID && epid.to_u64() < ast.pats.len() {
+                            if ast.pats[epid.to_u64()].kind is .Ident { is_mut: em, name: en, .. } {
+                                let eraw = span_str(ast.src, en)
+                                if em { ctx.mut_vars.insert(eraw.clone()) }
+                                let ety = sinfo.field_types[ei.to_u64()].trim()
+                                if !ety.is_empty() && eraw != "_" {
+                                    ctx.locals.insert(eraw, ety)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .Struct { path, fields, .. } => {
+            let sname = strip_raw_ident(last_path_segment(span_str(ast.src, path)))
+            if sema.structs.get_view(sname) is .Some(sinfo) {
+                for fi in 0..fields.len {
+                    let fidx = (fields.start + fi).to_u64()
+                    if fidx < ast.id_pool.len() {
+                        let fpid = ast.id_pool[fidx]
+                        if fpid != NO_ID && fpid.to_u64() < ast.field_inits.len() {
+                            let fp = ast.field_inits[fpid.to_u64()]
+                            let fname = escape_blood_ident(span_str(ast.src, fp.name))
+                            let bty_f = ""
+                            for sfi in 0..sinfo.fields.len() {
+                                if sinfo.fields[sfi] == fname && sfi < sinfo.field_types.len() {
+                                    bty_f = sinfo.field_types[sfi].trim()
+                                    break
+                                }
+                            }
+                            if !bty_f.is_empty() {
+                                if fp.shorthand || fp.value == NO_ID {
+                                    let rname = span_str(ast.src, fp.name)
+                                    if !rname.is_empty() && rname != "_" {
+                                        ctx.locals.insert(rname, bty_f)
+                                    }
+                                } else if fp.value.to_u64() < ast.pats.len() {
+                                    if ast.pats[fp.value.to_u64()].kind is .Ident { is_mut: em, name: en, .. } {
+                                        let eraw = span_str(ast.src, en)
+                                        if em { ctx.mut_vars.insert(eraw.clone()) }
+                                        if !eraw.is_empty() && eraw != "_" {
+                                            ctx.locals.insert(eraw, bty_f)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -2491,6 +2550,9 @@ priv fn emit_binary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: BinOp, lhs
     }
     if !is_compound {
         let bin_method = match op {
+            .Add => "add"
+            .Sub => "sub"
+            .Mul => "mul"
             .BitAnd => "bitand"
             .BitOr => "bitor"
             .BitXor => "bitxor"
@@ -2498,9 +2560,9 @@ priv fn emit_binary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: BinOp, lhs
         }
         if !bin_method.is_empty() {
             let lhs_ty = strip_generic_args(infer_expr_type(ast, sema, ctx.locals, lhs))
-            if !lhs_ty.is_empty() && sema.structs.contains_str(lhs_ty) {
+            if !lhs_ty.is_empty() && !is_numeric_blood_type(lhs_ty) && lhs_ty != "bool" && lhs_ty != "str" && !lhs_ty.starts_with("Vec<") && !lhs_ty.starts_with("[") {
                 let mk = "${lhs_ty}.${bin_method}"
-                if sema.method_sigs.contains_str(mk) {
+                if sema.method_sigs.contains_str(mk) || ctx.ext_fn_ret_types.contains_str(mk) {
                     emit_expr(mut ctx, ast, sema, lhs)
                     ctx.out.push_byte('.')
                     ctx.out.push_str(bin_method)
@@ -4409,6 +4471,14 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
         }
         "map" => {
             if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                let aid_ff = ast.id_pool[args.start.to_u64()]
+                if aid_ff != NO_ID && aid_ff.to_u64() < ast.exprs.len() && ast.exprs[aid_ff.to_u64()].kind is .Path { path: fp_ff, .. } {
+                    let fpr_ff = span_str(ast.src, fp_ff)
+                    if fpr_ff == "From::from" || fpr_ff == "core::convert::From::from" || fpr_ff == "std::convert::From::from" {
+                        emit_expr(mut ctx, ast, sema, receiver)
+                        return
+                    }
+                }
                 let rty = infer_expr_type(ast, sema, ctx.locals, receiver)
                 if rty.starts_with("Option<") {
                     let aid = ast.id_pool[args.start.to_u64()]

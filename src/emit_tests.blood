@@ -5823,3 +5823,45 @@ test "emit and e2e blood test wave 40a signed wrapping_neg option u8 unwrap and 
         test_emitted_pkg("wave40a_wrapping_neg_u8_self_clone", src)?
     }
 }
+
+test "emit wave 41a struct tuple_struct pat locals ext bin_method and map from" {
+    let src = """
+    #[derive(Copy, Clone)]
+    pub struct Quad {
+        pub a: u32,
+        pub b: u32,
+    }
+
+    #[derive(Copy, Clone)]
+    pub struct Pair(pub u32, pub u32);
+
+    pub fn rot_struct(q: Quad) -> u32 {
+        let Quad { a, b } = q;
+        a.rotate_left(5) ^ b.rotate_left(3)
+    }
+
+    pub fn rot_tuple(p: Pair) -> u32 {
+        let Pair(x, y) = p;
+        x.rotate_left(1) ^ y.rotate_left(7)
+    }
+
+    pub fn add_ext(x: ExtVec, y: ExtVec) -> ExtVec {
+        x + y
+    }
+
+    pub fn map_id(o: Option<u32>) -> Option<u32> {
+        o.map(From::from)
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {
+        fn_ret_types: ["ExtVec.add=ExtVec", "ExtVec.bitxor=ExtVec"]
+    })
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("std.u32.rotate_left(a, 5)")
+    assert out.code.contains("std.u32.rotate_left(b, 3)")
+    assert out.code.contains("std.u32.rotate_left(x, 1)")
+    assert out.code.contains("std.u32.rotate_left(y, 7)")
+    assert out.code.contains("x.add(y)")
+    assert !out.code.contains("From.from")
+}
