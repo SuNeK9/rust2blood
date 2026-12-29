@@ -2881,7 +2881,7 @@ priv fn emit_param_list(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, params: Id
                 } else {
                     false
                 }
-                if !is_param_mut(ast, p) && !is_ref && final_ty == ctx.current_fn_ret && !is_copy_type(sema, final_ty) {
+                if !is_param_mut(ast, p) && !is_ref && !is_copy_type(sema, final_ty) && (final_ty == ctx.current_fn_ret || (!raw.is_empty() && ctx.current_fn_body != NO_ID && (expr_moves_param_into_insert(ast, ctx.current_fn_body, raw) || (final_ty.starts_with("Vec<") && expr_moves_for_elem_into_insert(ast, ctx.current_fn_body, raw))))) {
                     ctx.out.push_str("move ")
                 }
                 ctx.out.push_str(pname)
