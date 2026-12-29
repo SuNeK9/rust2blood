@@ -1412,7 +1412,7 @@ test "emit wave 9 fails filter discard assign compound call nested lt dedup boun
     assert out.code.contains("let _place_")
     assert !out.code.contains("GenericBound<'b>")
     assert out.code.contains("-> i32")
-    assert out.code.contains("(5u64).to_u64()")
+    assert out.code.contains("let _u = 5u64")
     assert !out.code.contains("Eq + Eq")
     assert out.code.contains("T: Eq")
     assert !out.code.contains(" @ ")
@@ -7127,5 +7127,69 @@ test "emit and e2e blood check wave 61a percent_encoding iter writeback ascii_se
     assert out.code.contains("val.bytes.as_slice()")
     provide { std.sys.Host } {
         check_emitted_pkg("wave61a_percent_encoding_fixes", src)?
+    }
+}
+
+test "emit and e2e blood check wave 62a itoa sealed assoc trait supertrait self cast dead size_of u128 from get_unchecked range" {
+    let src = """
+    pub struct Buf {
+        bytes: [u8; 20],
+    }
+
+    impl Buf {
+        pub fn new() -> Buf {
+            Buf { bytes: [0u8; 20] }
+        }
+        pub fn format<I: Integer>(&mut self, i: I) -> usize {
+            let buf_ptr = self.bytes.as_mut_ptr().cast::<I::Buffer>();
+            i.write(buf_ptr)
+        }
+    }
+
+    pub trait Integer: private::Sealed {}
+
+    mod private {
+        pub trait Sealed {
+            type Buffer: 'static;
+            fn write(self, buf: &mut Self::Buffer) -> usize;
+        }
+    }
+
+    impl Integer for u8 {}
+    impl private::Sealed for u8 {
+        type Buffer = [MaybeUninit<u8>; 3];
+        fn write(self, buf: &mut Self::Buffer) -> usize {
+            let mut remain = self;
+            while std::mem::size_of::<u8>() > 1 && remain > 999 {
+                let scale: u8 = 10000;
+                remain /= scale;
+            }
+            let last: u32 = 42;
+            remain = last as Self;
+            buf[0] = remain;
+            slice_tail_len(buf, 0)
+        }
+    }
+
+    fn slice_tail_len(buf: &[u8], offset: usize) -> usize {
+        unsafe { buf.get_unchecked(offset..).len() }
+    }
+
+    pub fn mul_u128_step(x: u64, y: u64) -> u64 {
+        let carry = (u128::from(x) * u128::from(y)) >> 64;
+        let m = u128::from(x) * u128::from(y) + carry;
+        m as u64
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("buf[offset..buf.len()]")
+    assert out.code.contains("(last).to_u8()")
+    assert !out.code.contains("(m).to_u64()")
+    assert out.code.contains("Integer<Vec<u8>> + Sealed<Vec<u8>>")
+    assert out.code.contains("impl Sealed<Vec<u8>> for u8")
+    assert out.code.contains("val.bytes.clone()")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave62a_itoa_fixes", src)?
     }
 }

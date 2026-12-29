@@ -2588,7 +2588,7 @@ priv fn clean_supertrait_name(raw: str) -> str {
     let lt = t.find("<") catch { NotFound => t.len() }
     let head_v: view str = t[0..lt]
     let head = head_v.trim()
-    let base = strip_self_prefix(head)
+    let base = last_path_segment(strip_self_prefix(head))
     if base.is_empty() || base.byte(0) < 'A' || base.byte(0) > 'Z' {
         return ""
     }
@@ -3287,13 +3287,36 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
             allow_prim_local_trait = false
         }
     }
+    let assoc_args_hdr = ""
     if !trait_base.is_empty() && !ctx.is_foreign_impl && imp.generics.len == 0 && is_simple_blood_ident(target_base) && (!is_builtin_prelude_owner(target_base) || allow_prim_local_trait) && !is_rust_only_std_bound(trait_base) {
         let has_assocs = ctx.trait_assocs_map.contains_str(trait_base)
+        if has_assocs && allow_prim_local_trait && !trait_raw.contains("<") {
+            if ctx.trait_assocs_map.get_view(trait_base) is .Some(alist) {
+                let avals: Vec<str> = []
+                let all_ok = true
+                for ai_h in 0..alist.len() {
+                    let an_h = safe_trait_assoc_name(alist[ai_h])
+                    if ctx.impl_assoc_types.get_view(an_h) is .Some(av_h) && !av_h.is_empty() && !av_h.contains("'") && !av_h.contains("&") && !av_h.contains("(") && av_h != "Self" {
+                        avals.push(av_h.to_owned())
+                    } else {
+                        all_ok = false
+                        break
+                    }
+                }
+                if all_ok && !avals.is_empty() {
+                    has_assocs = false
+                    assoc_args_hdr = "<${std.text.join(avals, ", ")}>"
+                }
+            }
+        }
         if !has_assocs {
             for ti in 0..ast.traits.len() {
                 let tr = ast.traits[ti]
                 if escape_blood_ident(span_str(ast.src, tr.name)) == trait_base {
                     if tr.generics.len == 0 && imp.generics.len == 0 {
+                        if !assoc_args_hdr.is_empty() && !trait_impl_hdr.contains("<") {
+                            trait_impl_hdr = "${trait_base}${assoc_args_hdr}"
+                        }
                         matched_trait_idx = ti
                         break
                     } else if tr.generics.len == 1 {
@@ -3338,6 +3361,9 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
                 trait_impl_hdr = strip_self_prefix(norm_sp).replace("<usize>", "<u64>").replace("<isize>", "<i64>").replace("<usize,", "<u64,").replace("<isize,", "<i64,")
                 matched_macro_generic_trait = true
             } else if matched_trait_idx >= ast.traits.len() && imp.generics.len == 0 && allow_prim_local_trait && !trait_raw.contains("<") && ctx.emitted_types.contains(trait_base) {
+                if !assoc_args_hdr.is_empty() && !trait_impl_hdr.contains("<") {
+                    trait_impl_hdr = "${trait_base}${assoc_args_hdr}"
+                }
                 matched_macro_generic_trait = true
             }
         }
@@ -3469,31 +3495,52 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
                             ctx.out.push_str(rstr_w)
                         }
                         ctx.out.push_str(" { ")
-                        ctx.out.push_str(trait_base)
-                        ctx.out.push_byte('.')
-                        ctx.out.push_str(escape_reserved_method(span_str(ast.src, fdw.name)))
-                        ctx.out.push_byte('<')
-                        ctx.out.push_str(target_ty)
-                        ctx.out.push_str(">(")
-                        let arg_w: u64 = 0
-                        for pi_w in 0..fdw.params.len {
-                            let pidx_w = (fdw.params.start + pi_w).to_u64()
-                            if pidx_w >= ast.id_pool.len() { continue }
-                            let pid_w = ast.id_pool[pidx_w]
-                            if pid_w.to_u64() >= ast.params.len() { continue }
-                            let pw = ast.params[pid_w.to_u64()]
-                            if arg_w > 0 { ctx.out.push_str(", ") }
-                            arg_w += 1
-                            match pw.kind {
-                                .SelfVal | .SelfRef => ctx.out.push_str("val")
-                                .SelfMutRef | .SelfMutVal => ctx.out.push_str("mut val")
-                                .Normal => {
+                        if !assoc_args_hdr.is_empty() {
+                            ctx.out.push_str("val.")
+                            ctx.out.push_str(escape_reserved_method(span_str(ast.src, fdw.name)))
+                            ctx.out.push_byte('(')
+                            let arg_w: u64 = 0
+                            for pi_w in 0..fdw.params.len {
+                                let pidx_w = (fdw.params.start + pi_w).to_u64()
+                                if pidx_w >= ast.id_pool.len() { continue }
+                                let pid_w = ast.id_pool[pidx_w]
+                                if pid_w.to_u64() >= ast.params.len() { continue }
+                                let pw = ast.params[pid_w.to_u64()]
+                                if pw.kind is .Normal {
+                                    if arg_w > 0 { ctx.out.push_str(", ") }
+                                    arg_w += 1
                                     if is_param_mut(ast, pw) { ctx.out.push_str("mut ") }
                                     ctx.out.push_str(escape_blood_ident(span_str(ast.src, pw.name)))
                                 }
                             }
+                            ctx.out.push_str(") }\n\n")
+                        } else {
+                            ctx.out.push_str(trait_base)
+                            ctx.out.push_byte('.')
+                            ctx.out.push_str(escape_reserved_method(span_str(ast.src, fdw.name)))
+                            ctx.out.push_byte('<')
+                            ctx.out.push_str(target_ty)
+                            ctx.out.push_str(">(")
+                            let arg_w: u64 = 0
+                            for pi_w in 0..fdw.params.len {
+                                let pidx_w = (fdw.params.start + pi_w).to_u64()
+                                if pidx_w >= ast.id_pool.len() { continue }
+                                let pid_w = ast.id_pool[pidx_w]
+                                if pid_w.to_u64() >= ast.params.len() { continue }
+                                let pw = ast.params[pid_w.to_u64()]
+                                if arg_w > 0 { ctx.out.push_str(", ") }
+                                arg_w += 1
+                                match pw.kind {
+                                    .SelfVal | .SelfRef => ctx.out.push_str("val")
+                                    .SelfMutRef | .SelfMutVal => ctx.out.push_str("mut val")
+                                    .Normal => {
+                                        if is_param_mut(ast, pw) { ctx.out.push_str("mut ") }
+                                        ctx.out.push_str(escape_blood_ident(span_str(ast.src, pw.name)))
+                                    }
+                                }
+                            }
+                            ctx.out.push_str(") }\n\n")
                         }
-                        ctx.out.push_str(") }\n\n")
                     }
                 }
             }
@@ -4198,6 +4245,59 @@ priv fn collect_param_assocs_in_ty(ctx: EmitCtx, ast: Ast, sema: SemaResult, ty_
     }
 }
 
+priv fn infer_macro_assoc_ty_from_src(src: str, assoc_name: str) -> str {
+    let needle = "type ${assoc_name} = "
+    let found = ""
+    let pos: u64 = 0
+    while pos < src.len() {
+        let rest_v: view str = src[pos..src.len()]
+        let rel = rest_v.find(needle) catch { NotFound => { break } }
+        let rhs_start = pos + rel + needle.len()
+        if rhs_start >= src.len() { break }
+        let rhs_v: view str = src[rhs_start..src.len()]
+        let semi = rhs_v.find(";") catch { NotFound => rhs_v.len() }
+        let val_v: view str = rhs_v[0..semi]
+        let vt = val_v.trim()
+        let mapped = if vt.starts_with("[MaybeUninit<u8>") || vt == "[u8" {
+            "Vec<u8>"
+        } else if vt.starts_with("[MaybeUninit<u16>") || vt == "[u16" {
+            "Vec<u16>"
+        } else if vt.starts_with("[MaybeUninit<u32>") || vt == "[u32" {
+            "Vec<u32>"
+        } else if vt.starts_with("[MaybeUninit<u64>") || vt == "[u64" {
+            "Vec<u64>"
+        } else {
+            ""
+        }
+        if !mapped.is_empty() {
+            if found.is_empty() {
+                found = mapped
+            } else if found != mapped {
+                return ""
+            }
+        }
+        pos = rhs_start + semi + 1
+    }
+    found
+}
+
+priv fn resolve_unique_trait_assoc_ty(ctx: EmitCtx, src: str, assoc_name: str) -> str {
+    let found = ""
+    for (_, amap) in ctx.struct_impl_assocs.entries() {
+        if amap.get_view(assoc_name) is .Some(av) && !av.is_empty() && !av.contains("'") && !av.contains("&") && !av.contains("(") && !av.contains("::") && !av.contains(" as ") && (!av.contains(".") || av.starts_with("std.")) && !av.ends_with("_${assoc_name}") && av != "Unknown" && av != assoc_name && av != "Self" {
+            if found.is_empty() {
+                found = av.to_owned()
+            } else if found != av {
+                return ""
+            }
+        }
+    }
+    if found.is_empty() {
+        return infer_macro_assoc_ty_from_src(src, assoc_name)
+    }
+    found
+}
+
 priv fn emit_merged_generics(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, owner_ty: str, owner_generics: IdRange, fn_generics: IdRange, where_bounds: Map<str, str>) {
     let seen = Set.new<str>()
     let items: Vec<(str, str)> = []
@@ -4283,8 +4383,23 @@ priv fn emit_merged_generics(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, owner
             for bp in qbound.split("+") {
                 let bt = bp.trim()
                 if (bt == "Default" || is_clean_blood_trait_bound(bt)) && !seen_vp.contains(bt) {
+                    let bbase = strip_generic_args(bt)
+                    let bt_emit = bt.clone()
+                    if !bt_emit.contains("<") && ctx.trait_assocs_map.get_view(bbase) is .Some(bal) {
+                        let bvals: Vec<str> = []
+                        let bok = true
+                        for bai in 0..bal.len() {
+                            let ban = safe_trait_assoc_name(bal[bai])
+                            let found_bt = resolve_unique_trait_assoc_ty(ctx, ast.src, ban)
+                            if found_bt.is_empty() { bok = false; break }
+                            bvals.push(found_bt)
+                        }
+                        if bok && !bvals.is_empty() {
+                            bt_emit = "${bbase}<${std.text.join(bvals, ", ")}>"
+                        }
+                    }
                     let _ = seen_vp.insert(bt.clone())
-                    valid_parts.push(bt.clone())
+                    valid_parts.push(bt_emit)
                     if bt == "Ord" && ctx.current_fn_body != NO_ID && expr_uses_ordered_map(ast, ctx.current_fn_body) {
                         if !seen_vp.contains("Eq") {
                             let _ = seen_vp.insert("Eq")
@@ -4295,13 +4410,27 @@ priv fn emit_merged_generics(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, owner
                             valid_parts.push("Hash")
                         }
                     }
-                    let bbase = strip_generic_args(bt)
                     if ctx.trait_supers_map.get_view(bbase) is .Some(slist) {
                         for si in 0..slist.len() {
                             let st = slist[si].clone()
-                            if !seen_vp.contains(st) && is_clean_blood_trait_bound(st) && !ctx.trait_assocs_map.contains_str(st) {
-                                let _ = seen_vp.insert(st.clone())
-                                valid_parts.push(st)
+                            if !seen_vp.contains(st) && is_clean_blood_trait_bound(st) {
+                                if !ctx.trait_assocs_map.contains_str(st) {
+                                    let _ = seen_vp.insert(st.clone())
+                                    valid_parts.push(st)
+                                } else if ctx.trait_assocs_map.get_view(st) is .Some(sal) {
+                                    let svals: Vec<str> = []
+                                    let sok = true
+                                    for sai in 0..sal.len() {
+                                        let san = safe_trait_assoc_name(sal[sai])
+                                        let found_st = resolve_unique_trait_assoc_ty(ctx, ast.src, san)
+                                        if found_st.is_empty() { sok = false; break }
+                                        svals.push(found_st)
+                                    }
+                                    if sok && !svals.is_empty() {
+                                        let _ = seen_vp.insert(st.clone())
+                                        valid_parts.push("${st}<${std.text.join(svals, ", ")}>")
+                                    }
+                                }
                             }
                         }
                     }

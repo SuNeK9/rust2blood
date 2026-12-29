@@ -2035,6 +2035,16 @@ priv fn infer_expr_depth(
                         if full == "String::from_utf8" || full == "std::string::String::from_utf8" {
                             return "Result<str, std.Malformed>"
                         }
+                        if base == "from" {
+                            if full.starts_with("u128::") || full.starts_with("u64::") || full.starts_with("usize::") { return "u64" }
+                            if full.starts_with("i128::") || full.starts_with("i64::") || full.starts_with("isize::") { return "i64" }
+                            if full.starts_with("u32::") { return "u32" }
+                            if full.starts_with("i32::") { return "i32" }
+                            if full.starts_with("u16::") { return "u16" }
+                            if full.starts_with("i16::") { return "i16" }
+                            if full.starts_with("u8::") { return "u8" }
+                            if full.starts_with("i8::") { return "i8" }
+                        }
                         if full.ends_with("::from_le_bytes") || full.ends_with("::from_be_bytes") || full.ends_with("::from_ne_bytes") {
                             let head_v: view str = full[0..(full.len() - 15)]
                             let pty = head_v.to_owned()
