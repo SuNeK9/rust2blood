@@ -929,9 +929,15 @@ pub fn ws_unwrap_cfg_if_fallback(src: str) -> str {
             break
         }
         let hit = i + hit_rel
-        // Include optional `cfg_if::` prefix before `cfg_if!`.
+        // Include optional `::cfg_if::` or `cfg_if::` prefix before `cfg_if!`.
         let emit_end = hit
-        if hit >= 8 {
+        if hit >= 10 {
+            let pfx10_v: view str = src[(hit - 10)..hit]
+            if pfx10_v == "::cfg_if::" {
+                emit_end = hit - 10
+            }
+        }
+        if emit_end == hit && hit >= 8 {
             let pfx_v: view str = src[(hit - 8)..hit]
             if pfx_v == "cfg_if::" {
                 emit_end = hit - 8
@@ -955,10 +961,20 @@ pub fn ws_unwrap_cfg_if_fallback(src: str) -> str {
         let end_pos = brace_pos
         let in_str = false
         let in_line = false
+        let in_block = false
         while end_pos < n {
             let ch = src.byte(end_pos)
             if in_line {
                 if ch == '\n' { in_line = false }
+                end_pos += 1
+                continue
+            }
+            if in_block {
+                if ch == '*' && end_pos + 1 < n && src.byte(end_pos + 1) == '/' {
+                    in_block = false
+                    end_pos += 2
+                    continue
+                }
                 end_pos += 1
                 continue
             }
@@ -970,6 +986,11 @@ pub fn ws_unwrap_cfg_if_fallback(src: str) -> str {
             }
             if ch == '/' && end_pos + 1 < n && src.byte(end_pos + 1) == '/' {
                 in_line = true
+                end_pos += 2
+                continue
+            }
+            if ch == '/' && end_pos + 1 < n && src.byte(end_pos + 1) == '*' {
+                in_block = true
                 end_pos += 2
                 continue
             }
@@ -1019,8 +1040,27 @@ pub fn ws_unwrap_cfg_if_fallback(src: str) -> str {
                         if p < bn && body.byte(p) == '{' {
                             let ed: u64 = 0
                             let q = p
+                            let es = false
+                            let el = false
+                            let eb = false
                             while q < bn {
                                 let c2 = body.byte(q)
+                                if el {
+                                    if c2 == '\n' { el = false }
+                                    q += 1; continue
+                                }
+                                if eb {
+                                    if c2 == '*' && q + 1 < bn && body.byte(q + 1) == '/' { eb = false; q += 2; continue }
+                                    q += 1; continue
+                                }
+                                if es {
+                                    if c2 == '\\' && q + 1 < bn { q += 2; continue }
+                                    if c2 == '"' { es = false }
+                                    q += 1; continue
+                                }
+                                if c2 == '/' && q + 1 < bn && body.byte(q + 1) == '/' { el = true; q += 2; continue }
+                                if c2 == '/' && q + 1 < bn && body.byte(q + 1) == '*' { eb = true; q += 2; continue }
+                                if c2 == '"' { es = true; q += 1; continue }
                                 if c2 == '{' { ed += 1 }
                                 else if c2 == '}' {
                                     ed -= 1

@@ -13,6 +13,7 @@ pub struct BridgeArg {
     pub ty: str
     pub is_mut: bool
     pub orig_size: str = ""
+    pub enum_variants: Vec<str> = []
 }
 
 pub struct BridgeFn {
@@ -21,6 +22,7 @@ pub struct BridgeFn {
     pub result: str
     pub has_needs: bool
     pub orig_ret: str = ""
+    pub ret_enum_variants: Vec<str> = []
 }
 
 pub struct BridgeConfig {
@@ -829,7 +831,82 @@ priv fn bridge_contains_str(xs: Vec<str>, needle: str) -> bool {
     false
 }
 
-priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str) -> BridgeArg fails { BridgeError } {
+priv fn bridge_is_valid_type_id(name: str) -> bool {
+    if name.len() == 0 {
+        return false
+    }
+    let c0 = name.byte(0)
+    if !((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_') {
+        return false
+    }
+    for i in 1..name.len() {
+        let c = name.byte(i)
+        if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+            return false
+        }
+    }
+    true
+}
+
+pub fn parse_unit_enums(src: str) -> Map<str, Vec<str>> {
+    let enums = Map.new<str, Vec<str>>()
+    let cleaned = strip_comments(src)
+    let lines = cleaned.lines()
+    let i: u64 = 0
+    let depth: i64 = 0
+    while i < lines.len() {
+        let t = lines[i].trim()
+        if depth == 0 && t.starts_with("pub enum ") && !t.contains("<") {
+            let after_v: view str = t[9..t.len()]
+            let after = after_v.trim()
+            let bp = after.find("{") catch { NotFound { .. } => after.len() }
+            if bp > 0 {
+                let nm_v: view str = after[0..bp]
+                let nm = nm_v.trim()
+                if bridge_is_valid_type_id(nm) {
+                    let acc = std.bytes.Bytes.with_capacity(64)
+                    acc.push_str(after)
+                    let cur = after.clone()
+                    while !cur.contains("}") && i + 1 < lines.len() {
+                        i += 1
+                        cur = lines[i].trim()
+                        acc.push_byte(',')
+                        acc.push_str(cur)
+                    }
+                    let full = bridge_bytes_str(move acc)
+                    let ob = full.find("{") catch { NotFound { .. } => full.len() }
+                    let cb = full.find("}") catch { NotFound { .. } => full.len() }
+                    if ob < cb && cb < full.len() {
+                        let body_v: view str = full[(ob + 1)..cb]
+                        let body = body_v.to_owned()
+                        if !body.contains("(") && !body.contains("{") && !body.contains("=") {
+                            let parts = body.split(",")
+                            let vs: Vec<str> = []
+                            let ok = true
+                            for pi in 0..parts.len() {
+                                let vname = parts[pi].trim()
+                                if vname.is_empty() { continue }
+                                if !bridge_is_valid_type_id(vname) { ok = false; break }
+                                vs.push(vname)
+                            }
+                            if ok && !vs.is_empty() {
+                                enums.insert(nm, move vs)
+                            }
+                        }
+                    }
+                    i += 1
+                    continue
+                }
+            }
+        }
+        depth += count_line_brace_delta(t)
+        if depth < 0 { depth = 0 }
+        i += 1
+    }
+    enums
+}
+
+priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str, enums: Map<str, Vec<str>>) -> BridgeArg fails { BridgeError } {
     let trimmed = raw.trim()
     let colon_pos: u64 = trimmed.find(":") catch {
         NotFound { .. } => fail BridgeError { message: "${fn_name}: invalid argument '$trimmed'" }
@@ -848,36 +925,47 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str) -> BridgeArg f
     }
     let ty: str = ""
     let orig_size: str = ""
+    let enum_vs: Vec<str> = []
     if is_rust {
         let rnorm = normalize_spaces(rhs_raw)
-        if rnorm == "usize" || rnorm == "&[usize]" || rnorm == "&mut [usize]" {
-            orig_size = "usize"
-        } else if rnorm == "isize" || rnorm == "&[isize]" || rnorm == "&mut [isize]" {
-            orig_size = "isize"
-        } else if rnorm == "char" {
-            orig_size = "char"
-        } else if rnorm == "String" {
-            orig_size = "string"
-        } else if rnorm.starts_with("Option<") && rnorm.ends_with(">") && rnorm.len() > 8 {
-            let ev: view str = rnorm[7..(rnorm.len() - 1)]
-            let elem = ev.trim()
-            if elem == "usize" { orig_size = "opt_usize" }
-            else if elem == "isize" { orig_size = "opt_isize" }
-            else { orig_size = "opt" }
-        } else if rnorm.starts_with("Vec<") && rnorm.ends_with(">") && rnorm.len() > 5 {
-            let ev: view str = rnorm[4..(rnorm.len() - 1)]
-            let elem = ev.trim()
-            if elem == "usize" { orig_size = "vec_usize" }
-            else if elem == "isize" { orig_size = "vec_isize" }
-            else { orig_size = "vec" }
-        }
-        ty = rust_to_abi_type(rhs_raw)
-        if is_abi_mut_slice(ty) {
-            is_mut = true
+        if enums.get_view(rnorm) is .Some(evs) {
+            for ei in 0..evs.len() { enum_vs.push(evs[ei].clone()) }
+            orig_size = "enum:${rnorm}"
+            ty = "u32"
+        } else {
+            if rnorm == "usize" || rnorm == "&[usize]" || rnorm == "&mut [usize]" {
+                orig_size = "usize"
+            } else if rnorm == "isize" || rnorm == "&[isize]" || rnorm == "&mut [isize]" {
+                orig_size = "isize"
+            } else if rnorm == "char" {
+                orig_size = "char"
+            } else if rnorm == "String" {
+                orig_size = "string"
+            } else if rnorm.starts_with("Option<") && rnorm.ends_with(">") && rnorm.len() > 8 {
+                let ev: view str = rnorm[7..(rnorm.len() - 1)]
+                let elem = ev.trim()
+                if elem == "usize" { orig_size = "opt_usize" }
+                else if elem == "isize" { orig_size = "opt_isize" }
+                else { orig_size = "opt" }
+            } else if rnorm.starts_with("Vec<") && rnorm.ends_with(">") && rnorm.len() > 5 {
+                let ev: view str = rnorm[4..(rnorm.len() - 1)]
+                let elem = ev.trim()
+                if elem == "usize" { orig_size = "vec_usize" }
+                else if elem == "isize" { orig_size = "vec_isize" }
+                else { orig_size = "vec" }
+            }
+            ty = rust_to_abi_type(rhs_raw)
+            if is_abi_mut_slice(ty) {
+                is_mut = true
+            }
         }
     } else {
         let norm = normalize_spaces(rhs_raw)
-        if is_mut {
+        if enums.get_view(norm) is .Some(evs) {
+            for ei in 0..evs.len() { enum_vs.push(evs[ei].clone()) }
+            orig_size = "enum:${norm}"
+            ty = "u32"
+        } else if is_mut {
             if is_abi_mut_slice("mut ${norm}") {
                 ty = "mut ${norm}"
             } else {
@@ -890,10 +978,10 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str) -> BridgeArg f
     if !is_abi_scalar(ty) && !is_abi_slice(ty) && !(is_abi_option(ty) && is_abi_scalar(abi_option_inner(ty))) {
         fail BridgeError { message: "${fn_name}.${field}: unsupported ABI type" }
     }
-    BridgeArg { name: field, ty: ty, is_mut: is_mut, orig_size: orig_size }
+    BridgeArg { name: field, ty: ty, is_mut: is_mut, orig_size: orig_size, enum_variants: move enum_vs }
 }
 
-priv fn parse_pub_fn_line(line: str, is_rust: bool) -> Option<BridgeFn> fails { BridgeError } {
+priv fn parse_pub_fn_line(line: str, is_rust: bool, enums: Map<str, Vec<str>>) -> Option<BridgeFn> fails { BridgeError } {
     let trimmed = line.trim()
     let after_kw_s: str = ""
     if trimmed.starts_with("pub fn ") {
@@ -948,8 +1036,18 @@ priv fn parse_pub_fn_line(line: str, is_rust: bool) -> Option<BridgeFn> fails { 
     if ret_raw.contains("fails") {
         return .None
     }
-    let orig_ret = if normalize_spaces(ret_raw) == "char" { "char" } else { "" }
-    let ret_ty = parse_abi_return_type(ret_raw)
+    let ret_norm = normalize_spaces(ret_raw)
+    let ret_enum_vs: Vec<str> = []
+    let orig_ret = ""
+    let ret_ty = ""
+    if enums.get_view(ret_norm) is .Some(evs) {
+        for ei in 0..evs.len() { ret_enum_vs.push(evs[ei].clone()) }
+        orig_ret = "enum:${ret_norm}"
+        ret_ty = "u32"
+    } else {
+        orig_ret = if ret_norm == "char" { "char" } else { "" }
+        ret_ty = parse_abi_return_type(ret_raw)
+    }
     if ret_ty.len() == 0 {
         return .None
     }
@@ -968,7 +1066,7 @@ priv fn parse_pub_fn_line(line: str, is_rust: bool) -> Option<BridgeFn> fails { 
                 if p.len() == 0 {
                     continue
                 }
-                let parsed = parse_single_param(p, is_rust, fn_name) catch {
+                let parsed = parse_single_param(p, is_rust, fn_name, enums) catch {
                     BridgeError { .. } => return .None
                 }
                 for j in 0..args.len() {
@@ -980,10 +1078,11 @@ priv fn parse_pub_fn_line(line: str, is_rust: bool) -> Option<BridgeFn> fails { 
             }
         }
     }
-    .Some(BridgeFn { name: fn_name, args: move args, result: ret_ty, has_needs: has_needs, orig_ret: orig_ret })
+    .Some(BridgeFn { name: fn_name, args: move args, result: ret_ty, has_needs: has_needs, orig_ret: orig_ret, ret_enum_variants: move ret_enum_vs })
 }
 
 pub fn parse_bridge_signatures(src: str, is_rust: bool) -> Vec<BridgeFn> fails { BridgeError } {
+    let enums = parse_unit_enums(src)
     let cleaned = strip_comments(src)
     let lines = cleaned.lines()
     let fns: Vec<BridgeFn> = []
@@ -1020,7 +1119,7 @@ pub fn parse_bridge_signatures(src: str, is_rust: bool) -> Vec<BridgeFn> fails {
                 let joined = bridge_bytes_str(move sig_buf)
                 depth += count_line_brace_delta(joined)
                 if depth < 0 { depth = 0 }
-                if parse_pub_fn_line(joined, is_rust)? is .Some(sig) {
+                if parse_pub_fn_line(joined, is_rust, enums)? is .Some(sig) {
                     if bridge_has_fn_name(fns, sig.name) {
                         fail BridgeError { message: "${sig.name}: duplicate function" }
                     }
@@ -1235,6 +1334,26 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
                 call_buf.push_str("_has != 0 { Option.Some(x")
                 call_buf.push_u64(i)
                 call_buf.push_str("_val) } else { Option.None })")
+            } else if f.args[i].orig_size.starts_with("enum:") && f.args[i].enum_variants.len() > 0 {
+                let ename_v: view str = f.args[i].orig_size[5..f.args[i].orig_size.len()]
+                let ename = ename_v.to_owned()
+                let evs = f.args[i].enum_variants
+                call_buf.push_str("(match x")
+                call_buf.push_u64(i)
+                call_buf.push_str(" { ")
+                for ei in 0..evs.len() {
+                    if ei > 0 { call_buf.push_str(", ") }
+                    if ei + 1 == evs.len() {
+                        call_buf.push_str("_ => ")
+                    } else {
+                        call_buf.push_u64(ei)
+                        call_buf.push_str(" => ")
+                    }
+                    call_buf.push_str(ename)
+                    call_buf.push_byte('.')
+                    call_buf.push_str(evs[ei])
+                }
+                call_buf.push_str(" })")
             } else if f.args[i].orig_size.starts_with("vec") {
                 call_buf.push_byte('x')
                 call_buf.push_u64(i)
@@ -1297,6 +1416,18 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
             } else {
                 out.push_str("        .Err(e) => {\n            if out_err.len() > 0 { out_err[0] = e }\n            0\n        }\n    }")
             }
+        } else if f.orig_ret.starts_with("enum:") && f.ret_enum_variants.len() > 0 {
+            out.push_str("match ")
+            out.push_str(call_str)
+            out.push_str(" { ")
+            for ei in 0..f.ret_enum_variants.len() {
+                if ei > 0 { out.push_str(", ") }
+                out.push_byte('.')
+                out.push_str(f.ret_enum_variants[ei])
+                out.push_str(" => ")
+                out.push_u64(ei)
+            }
+            out.push_str(" }")
         } else {
             out.push_str(call_str)
         }

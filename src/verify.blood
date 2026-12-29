@@ -520,7 +520,19 @@ priv fn emit_verify_main_body(
                 let bind_a_str = verify_bytes_str(move bind_args)
                 let orig_call = "original::${prefix}${f.name}(${orig_a_str})${orig_suffix}"
                 let bind_call = "bindings::${f.name}(${bind_a_str}).unwrap()${bind_suffix}"
-                let (orig_expr, bind_expr) = if is_abi_tuple2(f.result) {
+                let (orig_expr, bind_expr) = if f.orig_ret.starts_with("enum:") && f.ret_enum_variants.len() > 0 {
+                let ename_v: view str = f.orig_ret[5..f.orig_ret.len()]
+                let ename = ename_v.to_owned()
+                let arms = std.bytes.Bytes.with_capacity(64)
+                for ei in 0..f.ret_enum_variants.len() {
+                    if ei > 0 { arms.push_str(", ") }
+                    arms.push_str("original::${ename}::${f.ret_enum_variants[ei]} => ${ei}u32")
+                }
+                (
+                    "match original::${prefix}${f.name}(${orig_a_str}) { ${verify_bytes_str(move arms)} }",
+                    "bindings::${f.name}(${bind_a_str}).unwrap()",
+                )
+            } else if is_abi_tuple2(f.result) {
                     verify_tuple2_exprs(f.result, "original::${prefix}${f.name}(${orig_a_str})", "bindings::${f.name}(${bind_a_str}).unwrap()")
                 } else if is_abi_tuple3(f.result) {
                     verify_tuple3_exprs(f.result, "original::${prefix}${f.name}(${orig_a_str})", "bindings::${f.name}(${bind_a_str}).unwrap()")
@@ -590,6 +602,14 @@ priv fn emit_verify_main_body(
                 let aty = f.args[j].ty
                 let osz = f.args[j].orig_size
                 let lit = sample_literal_for(aty, s, opts.edges, mut rng)
+                if osz.starts_with("enum:") && f.args[j].enum_variants.len() > 0 {
+                    let evs = f.args[j].enum_variants
+                    let ename_v: view str = osz[5..osz.len()]
+                    let idx = s % evs.len()
+                    orig_args.push_str("original::${ename_v.to_owned()}::${evs[idx]}")
+                    bind_args.push_str("${idx}u32")
+                    continue
+                }
                 if osz == "char" {
                     let ch_lit = sample_char_literal(s)
                     orig_args.push_str(ch_lit)
@@ -667,7 +687,19 @@ priv fn emit_verify_main_body(
             if is_batch {
                 vectors.push(args_str.clone())
             }
-            let (orig_expr, bind_expr) = if is_abi_tuple2(f.result) {
+            let (orig_expr, bind_expr) = if f.orig_ret.starts_with("enum:") && f.ret_enum_variants.len() > 0 {
+                let ename_v: view str = f.orig_ret[5..f.orig_ret.len()]
+                let ename = ename_v.to_owned()
+                let arms = std.bytes.Bytes.with_capacity(64)
+                for ei in 0..f.ret_enum_variants.len() {
+                    if ei > 0 { arms.push_str(", ") }
+                    arms.push_str("original::${ename}::${f.ret_enum_variants[ei]} => ${ei}u32")
+                }
+                (
+                    "match original::${prefix}${f.name}(${orig_args_str}) { ${verify_bytes_str(move arms)} }",
+                    "bindings::${f.name}(${args_str}).unwrap()",
+                )
+            } else if is_abi_tuple2(f.result) {
                 verify_tuple2_exprs(f.result, "original::${prefix}${f.name}(${orig_args_str})", "bindings::${f.name}(${args_str}).unwrap()")
             } else if is_abi_tuple3(f.result) {
                 verify_tuple3_exprs(f.result, "original::${prefix}${f.name}(${orig_args_str})", "bindings::${f.name}(${args_str}).unwrap()")

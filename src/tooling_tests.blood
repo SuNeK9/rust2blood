@@ -3275,3 +3275,43 @@ test "e2e wave 51b bridge verify tuple3 scalar return" {
         assert dts_src.contains("): [bigint, number, number];")
     }
 }
+
+test "wave 52b cfg_if qualified prefix and block comment resilience" {
+    let src = "::cfg_if::cfg_if! {\n    if #[cfg(target_arch = \"wasm32\")] {\n        /* ignored } brace */\n        pub fn f() -> u32 { 1 }\n    } else {\n        /* ok } brace */\n        pub fn f() -> u32 { 2 }\n    }\n}\n"
+    let out = ws_unwrap_cfg_if_fallback(src)
+    assert !out.contains("cfg_if")
+    assert !out.contains("::")
+    assert out.contains("pub fn f() -> u32 { 2 }")
+}
+
+test "e2e wave 52b bridge verify unit enum param and return" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave52b_unit_enum_verify"
+        let src_path = "${base}/colors.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        pub enum Color {
+            Red,
+            Green,
+            Blue,
+        }
+        pub fn next_color(c: Color) -> Color {
+            match c {
+                Color::Red => Color::Green,
+                Color::Green => Color::Blue,
+                Color::Blue => Color::Red,
+            }
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir.clone(), "--verify", "--count", "6", "--namespace", "colormod"])
+        assert rc == 0
+
+        let h_src = std.sys.Fs.read_text("${out_dir}/bindings.h") catch { _ => { assert false; return } }
+        assert h_src.contains("extern uint32_t ba_next_color(uint32_t x0);")
+
+        let rs_src = std.sys.Fs.read_text("${out_dir}/bindings.rs") catch { _ => { assert false; return } }
+        assert rs_src.contains("-> Result<u32, i32>")
+    }
+}
