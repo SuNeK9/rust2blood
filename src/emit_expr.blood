@@ -1029,6 +1029,20 @@ pub fn emit_expr(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32) {
                 ctx.out.push_str(") => ")
                 ctx.out.push_str(tv)
                 ctx.out.push_str(", .None => { return .None } })")
+            } else if !ctx.in_test_fn && ctx.current_fn_ret.starts_with("Result<") {
+                let tv = ctx.fresh_tmp("tv")
+                let te = ctx.fresh_tmp("te")
+                ctx.out.push_str("(match ")
+                emit_expr(mut ctx, ast, sema, expr)
+                ctx.out.push_str(" { .Ok(")
+                ctx.out.push_str(tv)
+                ctx.out.push_str(") => ")
+                ctx.out.push_str(tv)
+                ctx.out.push_str(", .Err(")
+                ctx.out.push_str(te)
+                ctx.out.push_str(") => { return .Err(")
+                ctx.out.push_str(te)
+                ctx.out.push_str(") } })")
             } else {
                 emit_expr(mut ctx, ast, sema, expr)
                 ctx.out.push_byte('?')
@@ -2318,6 +2332,17 @@ priv fn emit_binary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: BinOp, lhs
             op_str = if op is .BitOr { " || " } else { " && " }
         } else if !saved_bw && (is_int_blood_type(blt) || is_int_blood_type(brt)) {
             ctx.bitwise_int_ctx = true
+        }
+    }
+    if (op is .Shl || op is .Shr) && is_untyped_int_expr(ast, lhs) && !is_untyped_int_expr(ast, rhs) {
+        let rty_u = infer_expr_type(ast, sema, ctx.locals, rhs)
+        if rty_u == "u64" || rty_u == "u32" {
+            emit_expr(mut ctx, ast, sema, lhs)
+            ctx.out.push_str(rty_u)
+            ctx.out.push_str(op_str)
+            emit_expr(mut ctx, ast, sema, rhs)
+            ctx.bitwise_int_ctx = saved_bw
+            return
         }
     }
     emit_expr(mut ctx, ast, sema, lhs)
@@ -5021,9 +5046,14 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                             }
                         }
                         let is_range_slice = r2_un != NO_ID && r2_un.to_u64() < ast.exprs.len() && ast.exprs[r2_un.to_u64()].kind is .Index { index: r2i, .. } && r2i != NO_ID && r2i.to_u64() < ast.exprs.len() && ast.exprs[r2i.to_u64()].kind is .Range { .. }
+                        let is_vec_src = r2_un != NO_ID && r2_un.to_u64() < ast.exprs.len() && (
+                            ast.exprs[r2_un.to_u64()].kind is .ArrayRepeat { .. }
+                            || (ast.exprs[r2_un.to_u64()].kind is .MacroCall { name: mn, .. } && span_str(ast.src, mn).ends_with("vec"))
+                            || (ast.exprs[r2_un.to_u64()].kind is .MethodCall { method: mm, .. } && (span_str(ast.src, mm) == "into_boxed_slice" || span_str(ast.src, mm) == "to_vec"))
+                        )
                         let r2_ty = infer_expr_type(ast, sema, ctx.locals, r2)
                         emit_expr(mut ctx, ast, sema, r2)
-                        if is_range_slice || (!is_untyped_int_expr(ast, r2) && !is_numeric_blood_type(r2_ty)) {
+                        if !is_vec_src && (is_range_slice || (!is_untyped_int_expr(ast, r2) && !is_numeric_blood_type(r2_ty))) {
                             ctx.out.push_str(".to_vec()")
                         }
                         return

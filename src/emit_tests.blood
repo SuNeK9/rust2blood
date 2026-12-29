@@ -5305,3 +5305,51 @@ test "emit and e2e blood check wave 29a array repeat to_vec split_first_chunk sp
     assert !out.code.contains(".split_at_mut(")
     assert !out.code.contains(".get_view(0)")
 }
+
+test "emit and e2e blood check wave 30a result tryop without fails max_distance shift vec into_boxed_slice try_into" {
+    let src = """
+    const SHIFT: usize = 16;
+    pub const MASK: usize = (1 << SHIFT) - 1;
+
+    pub struct Tbl {
+        pub dict: Vec<u16>,
+    }
+
+    impl Tbl {
+        pub fn new() -> Self {
+            let dict = vec![0u16; 8].into_boxed_slice().try_into().unwrap();
+            Self { dict }
+        }
+    }
+
+    #[derive(Debug)]
+    pub enum MyErr {
+        Bad,
+    }
+
+    fn inner(x: u64) -> Result<u64, MyErr> {
+        if x == 0 {
+            return Err(MyErr::Bad);
+        }
+        Ok(x + 1)
+    }
+
+    pub fn outer(x: u64) -> Result<u64, MyErr> {
+        let v = inner(x)?;
+        Ok(v * 2)
+    }
+
+    pub fn passthrough(x: u64) -> Result<u64, MyErr> {
+        inner(x)
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("1u64 << SHIFT")
+    assert !out.code.contains("fails { MyErr }")
+    assert !out.code.contains(".to_vec()")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave30a_result_tryop_shift_vec_try_into", src)?
+    }
+}

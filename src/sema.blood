@@ -1331,7 +1331,7 @@ priv fn build_fn_sig(ast: Ast, sema: SemaResult, fn_id: u32, owner_type: str, is
     }
 
     let fails_types: Vec<str> = []
-    if facts.has_try {
+    if facts.has_try && !ret_type.starts_with("Result<") {
         if extract_two_generic_args(ret_type, "Result<") is .Some((_, err_t)) {
             fails_types.push(err_t)
         }
