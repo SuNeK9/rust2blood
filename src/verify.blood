@@ -276,6 +276,15 @@ priv fn verify_result_suffixes(result_ty: str) -> (str, str) {
     }
     if is_abi_vec_return(result_ty) {
         let inner = abi_vec_inner(result_ty)
+        if is_abi_tuple2(inner) {
+            let a = abi_tuple2_first(inner)
+            let b = abi_tuple2_second(inner)
+            let oa = if a.starts_with("f") { "__t.0.to_bits()" } else if a == "u64" { "__t.0 as u64" } else if a == "i64" { "__t.0 as i64" } else { "__t.0" }
+            let ob = if b.starts_with("f") { "__t.1.to_bits()" } else if b == "u64" { "__t.1 as u64" } else if b == "i64" { "__t.1 as i64" } else { "__t.1" }
+            let ba = if a.starts_with("f") { "__t.0.to_bits()" } else { "__t.0" }
+            let bb = if b.starts_with("f") { "__t.1.to_bits()" } else { "__t.1" }
+            return (".map(|__t| (${oa}, ${ob}))", ".map(|__t| (${ba}, ${bb}))")
+        }
         if inner.starts_with("f") {
             return (".into_iter().map(|v| v.to_bits()).collect::<Vec<_>>()", ".into_iter().map(|v| v.to_bits()).collect::<Vec<_>>()")
         }
@@ -304,6 +313,15 @@ priv fn verify_result_suffixes(result_ty: str) -> (str, str) {
                 return (".map(|v| v.into_iter().map(|x| x as i64).collect::<Vec<_>>())", "")
             }
             return ("", "")
+        }
+        if is_abi_tuple2(inner) {
+            let a = abi_tuple2_first(inner)
+            let b = abi_tuple2_second(inner)
+            let oa = if a.starts_with("f") { "__t.0.to_bits()" } else if a == "u64" { "__t.0 as u64" } else if a == "i64" { "__t.0 as i64" } else { "__t.0" }
+            let ob = if b.starts_with("f") { "__t.1.to_bits()" } else if b == "u64" { "__t.1 as u64" } else if b == "i64" { "__t.1 as i64" } else { "__t.1" }
+            let ba = if a.starts_with("f") { "__t.0.to_bits()" } else { "__t.0" }
+            let bb = if b.starts_with("f") { "__t.1.to_bits()" } else { "__t.1" }
+            return (".map(|__t| (${oa}, ${ob}))", ".map(|__t| (${ba}, ${bb}))")
         }
         if inner.starts_with("f") {
             return (".map(|v| v.to_bits())", ".map(|v| v.to_bits())")

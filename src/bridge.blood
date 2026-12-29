@@ -219,7 +219,10 @@ pub fn is_abi_return(ty: str) -> bool {
     }
     if is_abi_option(ty) {
         let inn = abi_option_inner(ty)
-        return is_abi_scalar(inn) || inn == "str" || (is_abi_vec_return(inn) && is_abi_scalar(abi_vec_inner(inn)))
+        return is_abi_scalar(inn)
+            || inn == "str"
+            || (is_abi_vec_return(inn) && is_abi_scalar(abi_vec_inner(inn)))
+            || (is_abi_tuple2(inn) && is_abi_scalar(abi_tuple2_first(inn)) && is_abi_scalar(abi_tuple2_second(inn)))
     }
     if is_abi_vec_return(ty) {
         return is_abi_scalar(abi_vec_inner(ty))
@@ -272,6 +275,14 @@ pub fn parse_abi_return_type(raw: str) -> str {
             let elem = normalize_abi_scalar_or_size(ev.to_owned())
             if elem.len() > 0 {
                 return "Option<Vec<${elem}>>"
+            }
+            return ""
+        }
+        if is_abi_tuple2(inner_raw) {
+            let a = normalize_abi_scalar_or_size(abi_tuple2_first(inner_raw))
+            let b = normalize_abi_scalar_or_size(abi_tuple2_second(inner_raw))
+            if a.len() > 0 && b.len() > 0 {
+                return "Option<(${a}, ${b})>"
             }
             return ""
         }
@@ -1036,6 +1047,12 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
             out.push_str("mut out_val: [")
             out.push_str(abi_vec_inner(inner))
             out.push_str("], mut out_val_len: [u64]) -> u8 {\n    ")
+        } else if is_abi_tuple2(inner) {
+            out.push_str("mut out_0: [")
+            out.push_str(abi_tuple2_first(inner))
+            out.push_str("], mut out_1: [")
+            out.push_str(abi_tuple2_second(inner))
+            out.push_str("]) -> u8 {\n    ")
         } else {
             out.push_str("mut out_val: [")
             out.push_str(inner)
@@ -1133,6 +1150,8 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
                 out.push_str(" {\n        .Some(v) => {\n            let n = if v.len() < out_val.len() { v.len() } else { out_val.len() }\n            for i in 0..n { out_val[i] = v.byte(i) }\n            if out_val_len.len() > 0 { out_val_len[0] = n }\n            1\n        }\n        .None => 0\n    }")
             } else if is_abi_vec_return(inner) {
                 out.push_str(" {\n        .Some(v) => {\n            let n = if v.len() < out_val.len() { v.len() } else { out_val.len() }\n            for i in 0..n { out_val[i] = v[i] }\n            if out_val_len.len() > 0 { out_val_len[0] = n }\n            1\n        }\n        .None => 0\n    }")
+            } else if is_abi_tuple2(inner) {
+                out.push_str(" {\n        .Some(v) => {\n            if out_0.len() > 0 { out_0[0] = v.0 }\n            if out_1.len() > 0 { out_1[0] = v.1 }\n            1\n        }\n        .None => 0\n    }")
             } else {
                 out.push_str(" {\n        .Some(v) => {\n            if out_val.len() > 0 { out_val[0] = v }\n            1\n        }\n        .None => 0\n    }")
             }
@@ -1297,6 +1316,11 @@ priv fn push_c_proto(mut out: std.bytes.Bytes, f: BridgeFn) {
             } else if is_abi_vec_return(inner) {
                 out.push_str(abi_to_c_type(abi_vec_inner(inner)))
                 out.push_str(" *out_val_ptr, size_t out_val_len, uint64_t *out_val_len_ptr, size_t out_val_len_len")
+            } else if is_abi_tuple2(inner) {
+                out.push_str(abi_to_c_type(abi_tuple2_first(inner)))
+                out.push_str(" *out_0_ptr, size_t out_0_len, ")
+                out.push_str(abi_to_c_type(abi_tuple2_second(inner)))
+                out.push_str(" *out_1_ptr, size_t out_1_len")
             } else {
                 out.push_str(abi_to_c_type(inner))
                 out.push_str(" *out_val_ptr, size_t out_val_len")
@@ -1546,6 +1570,40 @@ priv fn gen_bindings_rs(fns: Vec<BridgeFn>, batch_fns: Vec<str>) -> str {
                 wrappers.push_str("        if tag == 0 { return Ok(None); }\n")
                 wrappers.push_str("        let n = (out_val_len[0] as usize).min(out_val.len());\n")
                 wrappers.push_str("        Ok(Some(out_val[..n].to_vec()))\n")
+                wrappers.push_str("    }\n}\n")
+            } else if is_abi_tuple2(inner) {
+                let t0 = abi_tuple2_first(inner)
+                let t1 = abi_tuple2_second(inner)
+                externs.push_str("out_0: *mut ")
+                externs.push_str(t0)
+                externs.push_str(", out_0_len: usize, out_1: *mut ")
+                externs.push_str(t1)
+                externs.push_str(", out_1_len: usize) -> u8;\n")
+                call_args.push_str("out_0.as_mut_ptr(), 1, out_1.as_mut_ptr(), 1")
+                let call_str = bridge_bytes_str(move call_args)
+                wrappers.push_str(") -> Result<Option<(")
+                wrappers.push_str(t0)
+                wrappers.push_str(", ")
+                wrappers.push_str(t1)
+                wrappers.push_str(")>, i32> {\n")
+                wrappers.push_str("    // SAFETY: slices and out buffers live through the synchronous call.\n")
+                wrappers.push_str("    unsafe {\n")
+                wrappers.push_str("        let status = blood_thread_enter();\n")
+                wrappers.push_str("        if status != 0 { return Err(status); }\n")
+                wrappers.push_str("        let mut out_0 = [<")
+                wrappers.push_str(t0)
+                wrappers.push_str(" as Default>::default(); 1];\n")
+                wrappers.push_str("        let mut out_1 = [<")
+                wrappers.push_str(t1)
+                wrappers.push_str(" as Default>::default(); 1];\n")
+                wrappers.push_str("        let tag = ba_")
+                wrappers.push_str(f.name)
+                wrappers.push_byte('(')
+                wrappers.push_str(call_str)
+                wrappers.push_str(");\n")
+                wrappers.push_str("        let trap = blood_last_trap_code();\n")
+                wrappers.push_str("        blood_thread_leave();\n")
+                wrappers.push_str("        if trap == 0 { Ok(if tag != 0 { Some((out_0[0], out_1[0])) } else { None }) } else { Err(trap) }\n")
                 wrappers.push_str("    }\n}\n")
             } else {
                 externs.push_str("out_val: *mut ")
@@ -1962,6 +2020,37 @@ priv fn gen_bindings_py(fns: Vec<BridgeFn>) -> str {
                 methods.push_str("            return list(_out_val[:n])\n")
                 methods.push_str("        finally:\n")
                 methods.push_str("            self.lib.blood_thread_leave()\n")
+            } else if is_abi_tuple2(inner) {
+                let ct0 = abi_to_ctypes(abi_tuple2_first(inner))
+                let ct1 = abi_to_ctypes(abi_tuple2_second(inner))
+                init.push_str("c.POINTER(c.")
+                init.push_str(ct0)
+                init.push_str("), c.c_size_t, c.POINTER(c.")
+                init.push_str(ct1)
+                init.push_str("), c.c_size_t]\n        self.lib.ba_")
+                init.push_str(f.name)
+                init.push_str(".restype = c.c_uint8\n")
+                pcall.push_str("_out_0, 1, _out_1, 1")
+                let pcall_str = bridge_bytes_str(move pcall)
+                methods.push_str("        _out_0 = (c.")
+                methods.push_str(ct0)
+                methods.push_str(" * 1)()\n        _out_1 = (c.")
+                methods.push_str(ct1)
+                methods.push_str(" * 1)()\n")
+                methods.push_str("        if self.lib.blood_thread_enter() != 0:\n")
+                methods.push_str("            raise RuntimeError(\"Blood thread entry failed\")\n")
+                methods.push_str("        try:\n")
+                methods.push_str("            tag = self.lib.ba_")
+                methods.push_str(f.name)
+                methods.push_byte('(')
+                methods.push_str(pcall_str)
+                methods.push_str(")\n")
+                methods.push_str("            trap = self.lib.blood_last_trap_code()\n")
+                methods.push_str("            if trap:\n")
+                methods.push_str("                raise RuntimeError(f\"Blood trap {trap}\")\n")
+                methods.push_str("            return (_out_0[0], _out_1[0]) if tag else None\n")
+                methods.push_str("        finally:\n")
+                methods.push_str("            self.lib.blood_thread_leave()\n")
             } else {
                 let ct = abi_to_ctypes(inner)
                 init.push_str("c.POINTER(c.")
@@ -2233,16 +2322,17 @@ priv fn gen_bindings_go(fns: Vec<BridgeFn>) -> str {
         let is_tup2 = is_abi_tuple2(f.result)
         let is_str_ret = f.result == "str"
         let is_vec_ret = is_abi_vec_return(f.result)
-        let t0 = if is_tup2 { abi_tuple2_first(f.result) } else { "" }
-        let t1 = if is_tup2 { abi_tuple2_second(f.result) } else { "" }
+        let val_ty = if is_opt { abi_option_inner(f.result) } else if is_res { abi_result_ok(f.result) } else if is_vec_ret { abi_vec_inner(f.result) } else { f.result.clone() }
+        let is_opt_tup2 = is_opt && is_abi_tuple2(val_ty)
+        let t0 = if is_tup2 { abi_tuple2_first(f.result) } else if is_opt_tup2 { abi_tuple2_first(val_ty) } else { "" }
+        let t1 = if is_tup2 { abi_tuple2_second(f.result) } else if is_opt_tup2 { abi_tuple2_second(val_ty) } else { "" }
         let zero0 = if t0 == "bool" { "false" } else { "0" }
         let zero1 = if t1 == "bool" { "false" } else { "0" }
-        let val_ty = if is_opt { abi_option_inner(f.result) } else if is_res { abi_result_ok(f.result) } else if is_vec_ret { abi_vec_inner(f.result) } else { f.result.clone() }
         let val_is_vec = is_vec_ret || is_abi_vec_return(val_ty)
         let val_vec_elem = if is_abi_vec_return(val_ty) { abi_vec_inner(val_ty) } else { val_ty.clone() }
-        let ret = if val_is_vec { "[]${abi_to_go_type(val_vec_elem)}" } else if is_tup2 { "" } else { abi_to_go_type(val_ty) }
+        let ret = if val_is_vec { "[]${abi_to_go_type(val_vec_elem)}" } else if is_tup2 || is_opt_tup2 { "" } else { abi_to_go_type(val_ty) }
         let zero_ret = if val_ty == "bool" { "false" } else if val_ty == "str" { "\"\"" } else if val_is_vec { "nil" } else { "0" }
-        let err_prefix = if is_tup2 { "${zero0},${zero1}" } else if is_opt { "${zero_ret},false" } else { zero_ret.clone() }
+        let err_prefix = if is_tup2 { "${zero0},${zero1}" } else if is_opt_tup2 { "${zero0},${zero1},false" } else if is_opt { "${zero_ret},false" } else { zero_ret.clone() }
         out.push_str("\nfunc ")
         out.push_str(capitalize_ascii(f.name))
         out.push_byte('(')
@@ -2321,6 +2411,12 @@ priv fn gen_bindings_go(fns: Vec<BridgeFn>) -> str {
             out.push_byte(',')
             out.push_str(abi_to_go_type(t1))
             out.push_str(",error) {\n    ")
+        } else if is_opt_tup2 {
+            out.push_str(") (")
+            out.push_str(abi_to_go_type(t0))
+            out.push_byte(',')
+            out.push_str(abi_to_go_type(t1))
+            out.push_str(",bool,error) {\n    ")
         } else if is_opt {
             out.push_str(") (")
             out.push_str(ret)
@@ -2391,6 +2487,29 @@ priv fn gen_bindings_go(fns: Vec<BridgeFn>) -> str {
                 out.push_str(", int(outValLen))\n    for i := 0; i < int(outValLen); i++ { res[i] = ")
                 out.push_str(elem_go)
                 out.push_str("(outVal[i]) }\n    return res,true,nil\n}\n")
+            } else if is_opt_tup2 {
+                call.push_str("&out0, 1, &out1, 1")
+                out.push_str("    var out0 C.")
+                out.push_str(abi_to_go_ctype(t0))
+                out.push_str("\n    var out1 C.")
+                out.push_str(abi_to_go_ctype(t1))
+                out.push_str("\n    tag:=C.ba_")
+                out.push_str(f.name)
+                out.push_byte('(')
+                out.push_str(bridge_bytes_str(move call))
+                out.push_str(")\n    if s:=C.blood_last_trap_code(); s!=0 { return ")
+                out.push_str(zero0)
+                out.push_byte(',')
+                out.push_str(zero1)
+                out.push_str(",false,fmt.Errorf(\"Blood trap %d\",s) }\n    if tag==0 { return ")
+                out.push_str(zero0)
+                out.push_byte(',')
+                out.push_str(zero1)
+                out.push_str(",false,nil }\n    return ")
+                out.push_str(abi_to_go_type(t0))
+                out.push_str("(out0),")
+                out.push_str(abi_to_go_type(t1))
+                out.push_str("(out1),true,nil\n}\n")
             } else {
                 call.push_str("&outVal, 1")
                 out.push_str("    var outVal C.")
@@ -2813,6 +2932,43 @@ priv fn gen_node_addon_c(fns: Vec<BridgeFn>) -> str {
                     out.push_str("double")
                 }
                 out.push_str("(env,vec_buf[i],&el)==napi_ok && napi_set_element(env,result,(uint32_t)i,el)==napi_ok); }\n    return result;\n}\n")
+            } else if is_abi_tuple2(val_ty) {
+                let t0 = abi_tuple2_first(val_ty)
+                let t1 = abi_tuple2_second(val_ty)
+                let js0 = abi_to_js_type(t0)
+                let js1 = abi_to_js_type(t1)
+                call.push_str("&out0, 1, &out1, 1")
+                out.push_str("    ")
+                out.push_str(abi_to_go_ctype(t0))
+                out.push_str(" out0=0; ")
+                out.push_str(abi_to_go_ctype(t1))
+                out.push_str(" out1=0;\n    uint8_t tag=ba_")
+                out.push_str(f.name)
+                out.push_byte('(')
+                out.push_str(bridge_bytes_str(move call))
+                out.push_str(");\n    int trap=blood_last_trap_code();\n    blood_thread_leave();\n")
+                out.push_str("    if (trap) { napi_throw_error(env,NULL,\"Blood trap\"); return NULL; }\n")
+                out.push_str("    if (!tag) { CHECK(napi_get_null(env,&result)==napi_ok); return result; }\n")
+                out.push_str("    napi_value el0, el1;\n    CHECK(napi_create_array_with_length(env,2,&result)==napi_ok);\n")
+                if t0 == "bool" {
+                    out.push_str("    CHECK(napi_get_boolean(env,out0!=0,&el0)==napi_ok);\n")
+                } else if js0 == "bigint" {
+                    out.push_str("    CHECK(napi_create_bigint_")
+                    out.push_str(abi_to_napi_suffix(t0))
+                    out.push_str("(env,out0,&el0)==napi_ok);\n")
+                } else {
+                    out.push_str("    CHECK(napi_create_double(env,(double)out0,&el0)==napi_ok);\n")
+                }
+                if t1 == "bool" {
+                    out.push_str("    CHECK(napi_get_boolean(env,out1!=0,&el1)==napi_ok);\n")
+                } else if js1 == "bigint" {
+                    out.push_str("    CHECK(napi_create_bigint_")
+                    out.push_str(abi_to_napi_suffix(t1))
+                    out.push_str("(env,out1,&el1)==napi_ok);\n")
+                } else {
+                    out.push_str("    CHECK(napi_create_double(env,(double)out1,&el1)==napi_ok);\n")
+                }
+                out.push_str("    CHECK(napi_set_element(env,result,0,el0)==napi_ok && napi_set_element(env,result,1,el1)==napi_ok);\n    return result;\n}\n")
             } else {
                 call.push_str("&value, 1")
                 out.push_str("    ")
@@ -2933,7 +3089,7 @@ priv fn gen_node_addon_c(fns: Vec<BridgeFn>) -> str {
             out.push_str(");\n    int trap=blood_last_trap_code();\n    blood_thread_leave();\n")
             out.push_str("    if (trap) { napi_throw_error(env,NULL,\"Blood trap\"); return NULL; }\n")
         }
-        if !is_tup2 && !(is_opt && (val_ty == "str" || is_abi_vec_return(val_ty))) && !(is_res && (val_ty == "str" || is_abi_vec_return(val_ty))) {
+        if !is_tup2 && !(is_opt && (val_ty == "str" || is_abi_vec_return(val_ty) || is_abi_tuple2(val_ty))) && !(is_res && (val_ty == "str" || is_abi_vec_return(val_ty))) {
             out.push_str("    CHECK(napi_create_")
             if rjs == "bigint" {
                 out.push_str("bigint_")
@@ -2980,6 +3136,14 @@ priv fn gen_node_dts(fns: Vec<BridgeFn>) -> str {
             if is_abi_vec_return(inner) {
                 out.push_str(abi_to_js_type(abi_vec_inner(inner)))
                 out.push_str("[] | null")
+            } else if is_abi_tuple2(inner) {
+                let t0 = abi_tuple2_first(inner)
+                let t1 = abi_tuple2_second(inner)
+                out.push_byte('[')
+                out.push_str(if t0 == "bool" { "boolean" } else { abi_to_js_type(t0) })
+                out.push_str(", ")
+                out.push_str(if t1 == "bool" { "boolean" } else { abi_to_js_type(t1) })
+                out.push_str("] | null")
             } else {
                 out.push_str(abi_to_js_type(inner))
                 out.push_str(" | null")

@@ -3000,44 +3000,101 @@ pub fn ws_parse_cargo_targets(cargo_txt: str) -> Vec<str> {
     targets
 }
 
+priv fn ws_extract_inline_path(rhs: str) -> str {
+    let pkey = "path"
+    let ppos = rhs.find(pkey) catch { NotFound { .. } => return "" }
+    let after_v: view str = rhs[(ppos + pkey.len())..rhs.len()]
+    let after = after_v.trim()
+    if after.starts_with("=") {
+        let av2: view str = after[1..after.len()]
+        return ws_unquote_toml_val(av2.to_owned())
+    }
+    ""
+}
+
+pub fn ws_parse_cargo_path_deps(cargo_toml: str) -> Map<str, str> {
+    let deps = Map.new<str, str>()
+    let in_deps = false
+    let sub_dep = ""
+    let lines = cargo_toml.lines()
+    for line in lines {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        if t.starts_with("[") && t.ends_with("]") {
+            in_deps = t == "[dependencies]"
+            if t.starts_with("[dependencies.") && t.len() > 15 {
+                let sv: view str = t[14..(t.len() - 1)]
+                sub_dep = ws_sanitize_unit_name(sv.trim())
+            } else {
+                sub_dep = ""
+            }
+            continue
+        }
+        let eq = t.find("=") catch { NotFound { .. } => continue }
+        let lhs_v: view str = t[0..eq]
+        let rhs_v: view str = t[(eq + 1)..t.len()]
+        let lhs = lhs_v.trim()
+        let rhs = rhs_v.trim()
+        if in_deps {
+            let dot_pos = lhs.find(".") catch { NotFound { .. } => lhs.len() }
+            if dot_pos < lhs.len() {
+                let k_v: view str = lhs[(dot_pos + 1)..lhs.len()]
+                if k_v.trim() == "path" {
+                    let n_v: view str = lhs[0..dot_pos]
+                    let pv = ws_unquote_toml_val(rhs)
+                    if !pv.is_empty() {
+                        deps.insert(ws_sanitize_unit_name(n_v.trim()), pv)
+                    }
+                }
+            } else {
+                let pv = ws_extract_inline_path(rhs)
+                if !pv.is_empty() {
+                    deps.insert(ws_sanitize_unit_name(lhs), pv)
+                }
+            }
+        } else if !sub_dep.is_empty() && lhs == "path" {
+            let pv = ws_unquote_toml_val(rhs)
+            if !pv.is_empty() {
+                deps.insert(sub_dep.clone(), pv)
+            }
+        }
+    }
+    deps
+}
+
 pub fn ws_parse_workspace_deps(cargo_toml: str) -> Map<str, str> {
     let ws_deps = Map.new<str, str>()
     let in_ws_deps = false
+    let sub_dep = ""
     let lines = cargo_toml.lines()
     for line in lines {
         let t = line.trim()
         if t.is_empty() || t.starts_with("#") { continue }
         if t.starts_with("[") && t.ends_with("]") {
             in_ws_deps = t == "[workspace.dependencies]"
+            if t.starts_with("[workspace.dependencies.") && t.len() > 25 {
+                let sv: view str = t[24..(t.len() - 1)]
+                sub_dep = ws_sanitize_unit_name(sv.trim())
+            } else {
+                sub_dep = ""
+            }
             continue
         }
-        if !in_ws_deps { continue }
         let eq = t.find("=") catch { NotFound { .. } => continue }
         let lhs_v: view str = t[0..eq]
-        let raw_name = lhs_v.trim().replace("-", "_")
-        if raw_name.is_empty() { continue }
         let rhs_v: view str = t[(eq + 1)..t.len()]
+        let lhs = lhs_v.trim()
         let rhs = rhs_v.trim()
-        let path_val = ""
-        let pkey = "path"
-        let ppos = rhs.find(pkey) catch { NotFound { .. } => rhs.len() }
-        if ppos < rhs.len() {
-            let after_v: view str = rhs[(ppos + pkey.len())..rhs.len()]
-            let after = after_v.trim()
-            if after.starts_with("=") {
-                let av2: view str = after[1..after.len()]
-                let av = av2.trim()
-                if av.starts_with("\"") && av.len() >= 2 {
-                    let inn_v: view str = av[1..av.len()]
-                    let q2 = inn_v.find("\"") catch { NotFound { .. } => inn_v.len() }
-                    if q2 < inn_v.len() {
-                        let pv: view str = inn_v[0..q2]
-                        path_val = pv.trim()
-                    }
-                }
+        if in_ws_deps {
+            let raw_name = ws_sanitize_unit_name(lhs)
+            if raw_name.is_empty() { continue }
+            ws_deps.insert(raw_name, ws_extract_inline_path(rhs))
+        } else if !sub_dep.is_empty() && lhs == "path" {
+            let pv = ws_unquote_toml_val(rhs)
+            if !pv.is_empty() {
+                ws_deps.insert(sub_dep.clone(), pv)
             }
         }
-        ws_deps.insert(raw_name, path_val)
     }
     ws_deps
 }
@@ -4872,40 +4929,56 @@ pub fn run_workspace(
             member_pkgs.push(pkg)
             member_raw_deps.push(ws_parse_cargo_deps(cargo_txt))
         }
-        // Resolve `[workspace.dependencies]` path crates referenced via `{ workspace = true }`
+        // Transitively resolve member-local `path = "../foo"` and `[workspace.dependencies]` path crates.
+        let ws_dep_paths = Map.new<str, str>()
         let root_cargo_ws = std.path.join(ws_root, "Cargo.toml")
         if std.sys.Fs.exists(root_cargo_ws)? {
             let root_txt_ws = std.sys.Fs.read_text(root_cargo_ws)?
-            let ws_dep_paths = ws_parse_workspace_deps(root_txt_ws)
-            if !ws_dep_paths.is_empty() {
-                for i in 0..member_raw_deps.len() {
-                    for di in 0..member_raw_deps[i].len() {
-                        let dname = ws_sanitize_unit_name(member_raw_deps[i][di])
-                        if !member_set.contains(dname) {
-                            if ws_dep_paths.get_view(dname) is .Some(rel_p) {
-                                let rel_p_s = rel_p.to_owned()
-                                if !rel_p_s.is_empty() {
-                                    let dabs = std.path.join(ws_root, rel_p_s)
-                                    let dcargo = std.path.join(dabs, "Cargo.toml")
-                                    let dsrc = std.path.join(dabs, "src")
-                                    if std.sys.Fs.exists(dcargo)? && std.sys.Fs.exists(dsrc)? {
-                                        let dtxt = std.sys.Fs.read_text(dcargo)?
-                                        let dnm = ws_parse_cargo_pkg_name(dtxt)
-                                        let pkg_nm = if !dnm.is_empty() { dnm } else { dname.clone() }
-                                        if !member_set.contains(pkg_nm) {
-                                            members.push(rel_p_s)
-                                            member_abs_paths.push(dabs)
-                                            member_set.insert(pkg_nm.clone())
-                                            member_pkgs.push(pkg_nm)
-                                            member_raw_deps.push(ws_parse_cargo_deps(dtxt))
-                                        }
-                                    }
-                                }
-                            }
+            ws_dep_paths = ws_parse_workspace_deps(root_txt_ws)
+        }
+        let pd_i: u64 = 0
+        while pd_i < member_raw_deps.len() {
+            let mabs_cur = member_abs_paths[pd_i].clone()
+            let mcargo_cur = std.path.join(mabs_cur, "Cargo.toml")
+            let local_paths = if std.sys.Fs.exists(mcargo_cur)? {
+                ws_parse_cargo_path_deps(std.sys.Fs.read_text(mcargo_cur)?)
+            } else {
+                Map.new<str, str>()
+            }
+            for di in 0..member_raw_deps[pd_i].len() {
+                let dname = ws_sanitize_unit_name(member_raw_deps[pd_i][di])
+                if member_set.contains(dname) { continue }
+                let dabs = ""
+                let rel_p_s = ""
+                if local_paths.get_view(dname) is .Some(lp) {
+                    rel_p_s = lp.to_owned()
+                    if !rel_p_s.is_empty() {
+                        dabs = std.path.normalize(std.path.join(mabs_cur, rel_p_s))
+                    }
+                } else if ws_dep_paths.get_view(dname) is .Some(wp) {
+                    rel_p_s = wp.to_owned()
+                    if !rel_p_s.is_empty() {
+                        dabs = std.path.normalize(std.path.join(ws_root, rel_p_s))
+                    }
+                }
+                if !dabs.is_empty() {
+                    let dcargo = std.path.join(dabs, "Cargo.toml")
+                    let dsrc = std.path.join(dabs, "src")
+                    if std.sys.Fs.exists(dcargo)? && std.sys.Fs.exists(dsrc)? {
+                        let dtxt = std.sys.Fs.read_text(dcargo)?
+                        let dnm = ws_parse_cargo_pkg_name(dtxt)
+                        let pkg_nm = if !dnm.is_empty() { dnm } else { dname.clone() }
+                        if !member_set.contains(pkg_nm) {
+                            members.push(rel_p_s)
+                            member_abs_paths.push(dabs)
+                            member_set.insert(pkg_nm.clone())
+                            member_pkgs.push(pkg_nm)
+                            member_raw_deps.push(ws_parse_cargo_deps(dtxt))
                         }
                     }
                 }
             }
+            pd_i += 1
         }
         // Discover referenced crates from `--vendor <dir>` (up to depth 2 transitive deps).
         if !opts.vendor_dir.is_empty() && std.sys.Fs.exists(opts.vendor_dir)? {

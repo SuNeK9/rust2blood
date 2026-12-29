@@ -3077,3 +3077,50 @@ test "e2e wave 45b bridge verify Option<Vec<T>> and Result<Vec<T>, E>" {
         assert dts_src.contains("): bigint[];")
     }
 }
+
+test "wave 46b cargo path deps and subtable workspace deps" {
+    let m_toml = "[package]\nname = \"app\"\n[dependencies]\nhelper-a = { path = \"../helper_a\" }\n[dependencies.helper-b]\npath = '../helper_b'\n"
+    let pdeps = ws_parse_cargo_path_deps(m_toml)
+    assert pdeps.get_view("helper_a") is .Some(pa) && pa == "../helper_a"
+    assert pdeps.get_view("helper_b") is .Some(pb) && pb == "../helper_b"
+
+    let ws_toml = "[workspace.dependencies]\nshared = { path = \"crates/shared\" }\n[workspace.dependencies.extra-lib]\npath = 'crates/extra'\n"
+    let wdeps = ws_parse_workspace_deps(ws_toml)
+    assert wdeps.get_view("shared") is .Some(ps) && ps == "crates/shared"
+    assert wdeps.get_view("extra_lib") is .Some(pe) && pe == "crates/extra"
+}
+
+test "e2e wave 46b bridge verify Option<(A, B)> return" {
+    assert parse_abi_return_type("Option<(i64, i64)>") == "Option<(i64, i64)>"
+    assert parse_abi_return_type("Option<(usize, bool)>") == "Option<(u64, bool)>"
+
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave46b_opt_tup2_verify"
+        let src_path = "${base}/opt_tup2.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        pub fn checked_div_rem(a: i64, b: i64) -> Option<(i64, i64)> {
+            if b == 0 { None } else { Some((a / b, a % b)) }
+        }
+        pub fn find_flag(n: usize) -> Option<(usize, bool)> {
+            if n == 0 { None } else { Some((n, n % 2 == 0)) }
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir.clone(), "--verify", "--count", "8", "--namespace", "ot2mod"])
+        assert rc == 0
+
+        let rs_src = std.sys.Fs.read_text("${out_dir}/bindings.rs") catch { _ => { assert false; return } }
+        assert rs_src.contains("-> Result<Option<(i64, i64)>, i32>")
+        assert rs_src.contains("-> Result<Option<(u64, bool)>, i32>")
+
+        let go_src = std.sys.Fs.read_text("${out_dir}/bindings.go") catch { _ => { assert false; return } }
+        assert go_src.contains("(int64,int64,bool,error)")
+        assert go_src.contains("(uint64,bool,bool,error)")
+
+        let dts_src = std.sys.Fs.read_text("${out_dir}/node/index.d.ts") catch { _ => { assert false; return } }
+        assert dts_src.contains("): [bigint, bigint] | null;")
+        assert dts_src.contains("): [bigint, boolean] | null;")
+    }
+}
