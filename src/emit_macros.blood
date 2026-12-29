@@ -25,6 +25,22 @@ priv fn resolve_macro_use_alias(ast: Ast, name: str) -> str {
     ""
 }
 
+priv fn byte_offset_to_line_col(src: str, off: u32) -> (u64, u64) {
+    let lim = off.to_u64()
+    if lim > src.len() { lim = src.len() }
+    let line: u64 = 1
+    let col: u64 = 1
+    for i in 0..lim {
+        if src.byte(i) == '\n' {
+            line += 1
+            col = 1
+        } else {
+            col += 1
+        }
+    }
+    (line, col)
+}
+
 pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, body_start: u32, body_end: u32, args: IdRange) {
     let seg = strip_self_prefix(name)
     match seg {
@@ -71,6 +87,28 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
         }
         "offset_of" => {
             ctx.out.push_byte('0')
+            return
+        }
+        "line" => {
+            let (ln, _) = byte_offset_to_line_col(ast.src, body_start)
+            ctx.out.push_str("${ln}")
+            return
+        }
+        "column" => {
+            let (_, col) = byte_offset_to_line_col(ast.src, body_start)
+            ctx.out.push_str("${col}")
+            return
+        }
+        "file" => {
+            ctx.out.push_str("\"\"")
+            return
+        }
+        "module_path" => {
+            emit_blood_escaped_str_lit(mut ctx, join_mod_path(ctx.current_mod_path, "::"))
+            return
+        }
+        "todo" | "unimplemented" | "unreachable" | "panic" => {
+            ctx.out.push_str("assert(false)")
             return
         }
         "addr_of" | "addr_of_mut" => {
