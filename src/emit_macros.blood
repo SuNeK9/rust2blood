@@ -2332,13 +2332,49 @@ priv fn format_with_rust_spec(ast: Ast, sema: SemaResult, arg_str: str, arg_ty: 
         let rest = rest_v.trim()
         let has_prec = false
         let prec: u64 = 6
-        if rest.starts_with(".") && rest.len() > 1 {
-            let pv: view str = rest[1..rest.len()]
+        let left = rest.clone()
+        let dpos = rest.find(".") catch { NotFound => rest.len() }
+        if dpos < rest.len() {
+            let lv: view str = rest[0..dpos]
+            let pv: view str = rest[(dpos + 1)..rest.len()]
+            left = lv.trim()
             let ps = pv.trim()
             if is_fmt_digits(ps) {
                 has_prec = true
                 prec = std.num.parse_u64(ps) catch { _ => 0 }
             }
+        }
+        let a_pos = left.len()
+        let a_ch: u8 = 0
+        for ai in 0..left.len() {
+            let c = left.byte(ai)
+            if c == '<' || c == '>' || c == '^' {
+                a_pos = ai
+                a_ch = c
+                break
+            }
+        }
+        let fill_ch: u8 = ' '
+        let w_part = left.clone()
+        if a_pos < left.len() {
+            if a_pos > 0 { fill_ch = left.byte(a_pos - 1) }
+            let wv: view str = left[(a_pos + 1)..left.len()]
+            w_part = wv.trim()
+        }
+        let sign_str = ""
+        if w_part.starts_with("+") {
+            sign_str = "+"
+            let sv: view str = w_part[1..w_part.len()]
+            w_part = sv.trim()
+        } else if w_part.starts_with(" ") {
+            sign_str = " "
+            let sv: view str = w_part[1..w_part.len()]
+            w_part = sv.trim()
+        }
+        let align_width: u64 = if !w_part.is_empty() && is_fmt_digits(w_part) {
+            std.num.parse_u64(w_part) catch { _ => 0 }
+        } else {
+            0
         }
         let val_expr = if arg_ty == "f32" || arg_ty.starts_with("i") || arg_ty.starts_with("u") { "(${arg_str}).to_f64()" } else { arg_str.clone() }
         let frac_code = if prec == 0 {
@@ -2348,7 +2384,22 @@ priv fn format_with_rust_spec(ast: Ast, sema: SemaResult, arg_str: str, arg_ty: 
         } else {
             "let _fs = \"$${_fp}\"; let _fz = \"\"; let _fpz: u64 = 0; while _fpz + _fs.len() < ${prec} { _fz.push(\"0\"); _fpz += 1 }; _fz.push(_fs); _fb.push_byte('.'); _fb.push_str(_fz); "
         }
-        return "{ let _fv: f64 = ${val_expr}; let _neg = _fv < 0.0; let _fa = if _neg { -_fv } else { _fv }; let _exp: i64 = 0; if _fa > 0.0 { while _fa >= 10.0 { _fa = _fa / 10.0; _exp += 1 }; while _fa < 1.0 { _fa = _fa * 10.0; _exp -= 1 } }; let _scale: f64 = 1.0; for _ in 0..${prec} { _scale = _scale * 10.0 }; let _scaled = (_fa * _scale + 0.5).to_u64(); let _sp: u64 = 1; for _ in 0..${prec} { _sp = _sp * 10 }; if _scaled >= _sp * 10 { _scaled = _scaled / 10; _exp += 1 }; let _ip = _scaled / _sp; let _fp = _scaled % _sp; let _fb = std.text.Builder.new(); if _neg { _fb.push_byte('-') }; _fb.push_u64(_ip); ${frac_code}_fb.push_str(\"${exp_ch}\"); _fb.push_i64(_exp); _fb.finish() }"
+        let sign_code = if sign_str.is_empty() {
+            "if _neg { _fb.push_byte('-') }; "
+        } else {
+            "if _neg { _fb.push_byte('-') } else { _fb.push_str(\"${sign_str}\") }; "
+        }
+        let raw_sci = "{ let _fv: f64 = ${val_expr}; let _neg = _fv < 0.0; let _fa = if _neg { -_fv } else { _fv }; let _exp: i64 = 0; if _fa > 0.0 { while _fa >= 10.0 { _fa = _fa / 10.0; _exp += 1 }; while _fa < 1.0 { _fa = _fa * 10.0; _exp -= 1 } }; let _scale: f64 = 1.0; for _ in 0..${prec} { _scale = _scale * 10.0 }; let _scaled = (_fa * _scale + 0.5).to_u64(); let _sp: u64 = 1; for _ in 0..${prec} { _sp = _sp * 10 }; if _scaled >= _sp * 10 { _scaled = _scaled / 10; _exp += 1 }; let _ip = _scaled / _sp; let _fp = _scaled % _sp; let _fb = std.text.Builder.new(); ${sign_code}_fb.push_u64(_ip); ${frac_code}_fb.push_str(\"${exp_ch}\"); _fb.push_i64(_exp); _fb.finish() }"
+        if align_width > 0 {
+            if a_ch == '<' {
+                return "{ let _fs = ${raw_sci}; let _ab = std.text.Builder.new(); _ab.push_str(_fs); while _ab.len() < ${align_width} { _ab.push_byte(${fill_ch}) }; _ab.finish() }"
+            } else if a_ch == '^' {
+                return "{ let _fs = ${raw_sci}; let _pad = if ${align_width} > _fs.len() { ${align_width} - _fs.len() } else { 0 }; let _lp = _pad / 2; let _rp = _pad - _lp; let _ab = std.text.Builder.new(); for _ in 0.._lp { _ab.push_byte(${fill_ch}) }; _ab.push_str(_fs); for _ in 0.._rp { _ab.push_byte(${fill_ch}) }; _ab.finish() }"
+            } else {
+                return "{ let _fs = ${raw_sci}; let _ab = std.text.Builder.new(); while _ab.len() + _fs.len() < ${align_width} { _ab.push_byte(${fill_ch}) }; _ab.push_str(_fs); _ab.finish() }"
+            }
+        }
+        return raw_sci
     }
     let dot_pos = s.find(".") catch { NotFound => s.len() }
     if dot_pos < s.len() {

@@ -2073,6 +2073,149 @@ priv fn emit_drain_loop(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, src_expr: 
 }
 
 priv fn emit_extract_if_loop(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, src_expr: u32, range_id: u32, pred_id: u32, elem: str, elem_ty_fb: str, need_indent: bool, is_rev: bool) {
+    let mk = expr_map_kind(ast, sema, ctx.locals, src_expr)
+    if mk != 0 && range_id == NO_ID {
+        let ordered = mk == 2
+        let mkeys = ctx.fresh_tmp("exmk")
+        let mkv = ctx.fresh_tmp("exk")
+        let mvv = ctx.fresh_tmp("exv")
+        let drout = ctx.fresh_tmp("exout")
+        let match_v = ctx.fresh_tmp("exm")
+        let mty = infer_expr_type(ast, sema, ctx.locals, src_expr)
+        let (kt, vt) = parse_map_kv_tys(mty)
+        let k_annot = if !kt.is_empty() && !has_infer_placeholder(kt) { ": Vec<${kt}>" } else { "" }
+        let out_annot = if !kt.is_empty() && !vt.is_empty() && !has_infer_placeholder(kt) && !has_infer_placeholder(vt) { ": Vec<(${kt}, ${vt})>" } else { "" }
+        let k_clone = if kt == "str" || kt == "String" { ".clone()" } else { "" }
+        let v_clone = if vt == "str" || vt == "String" { ".clone()" } else { "" }
+        let lookup_m = if ordered { "get_cloned" } else { "lookup" }
+        if need_indent { ctx.write_indent() }
+        ctx.out.push_str("let ${mkeys}${k_annot} = []\n")
+        ctx.write_indent()
+        ctx.out.push_str("for ${mkv} in ")
+        emit_expr(mut ctx, ast, sema, src_expr)
+        if ordered {
+            ctx.out.push_str(".keys() { ${mkeys}.push(${mkv}${k_clone}) }\n")
+        } else {
+            ctx.out.push_str(".keys_view() { ${mkeys}.push(${mkv}${k_clone}) }\n")
+        }
+        ctx.push_line("let ${drout}${out_annot} = []")
+        ctx.push_line("for ${mkv} in ${mkeys} {")
+        ctx.indent += 1
+        ctx.write_indent()
+        ctx.out.push_str("let ${mvv} = match ")
+        emit_expr(mut ctx, ast, sema, src_expr)
+        ctx.out.push_str(".${lookup_m}(${mkv}) { .Some(_mv) => _mv, .None => continue }\n")
+        let (_, _, pbody) = unpack_closure2(ast, pred_id)
+        let saved_locals = clone_locals_map(ctx.locals)
+        let cb_u = unwrap_parens_id(ast, pred_id)
+        if pbody != NO_ID && cb_u != NO_ID && cb_u.to_u64() < ast.exprs.len() && ast.exprs[cb_u.to_u64()].kind is .Closure { params, .. } && params.len >= 2 {
+            emit_closure_param_pat(mut ctx, ast, sema, pred_id, 0, "${mkv}${k_clone}")
+            emit_closure_param_pat(mut ctx, ast, sema, pred_id, 1, "${mvv}${v_clone}")
+            let kbn = closure_param_binding(ast, ast.id_pool[params.start.to_u64()])
+            let vbn = closure_param_binding(ast, ast.id_pool[(params.start + 1).to_u64()])
+            if !kbn.is_empty() && !kt.is_empty() && !has_infer_placeholder(kt) { ctx.locals.insert(kbn, kt.clone()) }
+            if !vbn.is_empty() && !vt.is_empty() && !has_infer_placeholder(vt) { ctx.locals.insert(vbn, vt.clone()) }
+            ctx.write_indent()
+            ctx.out.push_str("let ${match_v} = ")
+            emit_closure_body_expr(mut ctx, ast, sema, pbody, false)
+            ctx.out.push_byte('\n')
+        } else {
+            ctx.write_indent()
+            ctx.out.push_str("let ${match_v} = false\n")
+        }
+        ctx.locals = saved_locals
+        ctx.push_line("if ${match_v} {")
+        ctx.indent += 1
+        ctx.write_indent()
+        emit_expr(mut ctx, ast, sema, src_expr)
+        ctx.out.push_str(".remove(${mkv}${k_clone})\n")
+        ctx.push_line("${drout}.push((${mkv}${k_clone}, ${mvv}))")
+        ctx.indent -= 1
+        ctx.push_line("}")
+        ctx.indent -= 1
+        ctx.push_line("}")
+        if is_rev {
+            let exri = ctx.fresh_tmp("exri")
+            ctx.push_line("let ${exri}: u64 = ${drout}.len()")
+            ctx.push_line("while ${exri} > 0 {")
+            ctx.indent += 1
+            ctx.push_line("${exri} -= 1")
+            if !k_clone.is_empty() || !v_clone.is_empty() {
+                ctx.push_line("let ${elem} = ${drout}[${exri}].clone()")
+            } else {
+                ctx.push_line("let ${elem} = ${drout}[${exri}]")
+            }
+        } else if !k_clone.is_empty() || !v_clone.is_empty() {
+            let exi = ctx.fresh_tmp("exi")
+            ctx.push_line("let ${exi}: u64 = 0")
+            ctx.push_line("while ${exi} < ${drout}.len() {")
+            ctx.indent += 1
+            ctx.push_line("let ${elem} = ${drout}[${exi}].clone()")
+            ctx.push_line("${exi} += 1")
+        } else {
+            ctx.push_line("for ${elem} in ${drout} {")
+            ctx.indent += 1
+        }
+        return
+    }
+    if expr_is_set(ast, sema, ctx.locals, src_expr) && range_id == NO_ID {
+        let sitems = ctx.fresh_tmp("exsi")
+        let sx = ctx.fresh_tmp("exsx")
+        let drout = ctx.fresh_tmp("exout")
+        let match_v = ctx.fresh_tmp("exm")
+        let el_ty = seq_elem_ty(infer_expr_type(ast, sema, ctx.locals, src_expr))
+        if el_ty.is_empty() || has_infer_placeholder(el_ty) { el_ty = elem_ty_fb.clone() }
+        let vec_annot = if !el_ty.is_empty() && !has_infer_placeholder(el_ty) { ": Vec<${el_ty}>" } else { "" }
+        let s_clone = if el_ty == "str" || el_ty == "String" { ".clone()" } else { "" }
+        if need_indent { ctx.write_indent() }
+        ctx.out.push_str("let ${sitems}${vec_annot} = []\n")
+        ctx.write_indent()
+        ctx.out.push_str("for ${sx} in ")
+        emit_expr(mut ctx, ast, sema, src_expr)
+        ctx.out.push_str(".items_view() { ${sitems}.push(${sx}${s_clone}) }\n")
+        ctx.push_line("let ${drout}${vec_annot} = []")
+        ctx.push_line("for ${sx} in ${sitems} {")
+        ctx.indent += 1
+        let (_, pbody) = unpack_closure1(ast, pred_id)
+        let saved_locals = clone_locals_map(ctx.locals)
+        if pbody != NO_ID {
+            emit_closure_param_pat(mut ctx, ast, sema, pred_id, 0, "${sx}${s_clone}")
+            let pname = closure_param_binding(ast, if ast.exprs[unwrap_parens_id(ast, pred_id).to_u64()].kind is .Closure { params, .. } && params.len >= 1 { ast.id_pool[params.start.to_u64()] } else { NO_ID })
+            if !pname.is_empty() && !el_ty.is_empty() && !has_infer_placeholder(el_ty) { ctx.locals.insert(pname, el_ty.clone()) }
+            ctx.write_indent()
+            ctx.out.push_str("let ${match_v} = ")
+            emit_closure_body_expr(mut ctx, ast, sema, pbody, false)
+            ctx.out.push_byte('\n')
+        } else {
+            ctx.write_indent()
+            ctx.out.push_str("let ${match_v} = ")
+            emit_unary_fn_call(mut ctx, ast, sema, pred_id, sx)
+            ctx.out.push_byte('\n')
+        }
+        ctx.locals = saved_locals
+        ctx.push_line("if ${match_v} {")
+        ctx.indent += 1
+        ctx.write_indent()
+        emit_expr(mut ctx, ast, sema, src_expr)
+        ctx.out.push_str(".remove(${sx}${s_clone})\n")
+        ctx.push_line("${drout}.push(${sx}${s_clone})")
+        ctx.indent -= 1
+        ctx.push_line("}")
+        ctx.indent -= 1
+        ctx.push_line("}")
+        if is_rev {
+            let exri = ctx.fresh_tmp("exri")
+            ctx.push_line("let ${exri}: u64 = ${drout}.len()")
+            ctx.push_line("while ${exri} > 0 {")
+            ctx.indent += 1
+            ctx.push_line("${exri} -= 1")
+            ctx.push_line("let ${elem} = ${drout}[${exri}]")
+        } else {
+            ctx.push_line("for ${elem} in ${drout} {")
+            ctx.indent += 1
+        }
+        return
+    }
     let dro = ctx.fresh_tmp("exold")
     let drl = ctx.fresh_tmp("exlo")
     let drh = ctx.fresh_tmp("exhi")
@@ -2177,7 +2320,7 @@ priv fn emit_extract_if_loop(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, src_e
     }
 }
 
-priv fn emit_slice_split_inclusive_loop(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, src_expr: u32, pred: u32, elem: str) {
+priv fn emit_slice_split_inclusive_loop(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, src_expr: u32, pred: u32, elem: str, is_rev: bool) {
     let cb = unwrap_parens_id(ast, pred)
     let (_, body_id) = unpack_closure1(ast, cb)
     let ssrc = ctx.fresh_tmp("sisrc")
@@ -2190,6 +2333,42 @@ priv fn emit_slice_split_inclusive_loop(mut ctx: EmitCtx, ast: Ast, sema: SemaRe
     emit_expr(mut ctx, ast, sema, src_expr)
     ctx.out.push_byte('\n')
     ctx.push_line("let ${spos}: u64 = 0")
+    if is_rev {
+        let srvec = ctx.fresh_tmp("sirv")
+        let sridx = ctx.fresh_tmp("siri")
+        let sr_el = seq_elem_ty(infer_expr_type(ast, sema, ctx.locals, src_expr))
+        let rv_annot = if !sr_el.is_empty() && !has_infer_placeholder(sr_el) { ": Vec<Vec<${sr_el}>>" } else { "" }
+        ctx.push_line("let ${srvec}${rv_annot} = []")
+        ctx.push_line("while ${spos} < ${ssrc}.len() {")
+        ctx.indent += 1
+        ctx.push_line("let ${sstart} = ${spos}")
+        ctx.push_line("while ${spos} < ${ssrc}.len() {")
+        ctx.indent += 1
+        ctx.push_line("let ${spel} = ${ssrc}[${spos}]")
+        if body_id != NO_ID {
+            emit_closure_param_pat(mut ctx, ast, sema, cb, 0, spel)
+            emit_closure_pred_if(mut ctx, ast, sema, body_id, false)
+            ctx.out.push_str(" { ${spos} += 1; break }\n")
+        } else {
+            ctx.write_indent()
+            ctx.out.push_str("if ")
+            emit_unary_fn_call(mut ctx, ast, sema, cb, spel)
+            ctx.out.push_str(" { ${spos} += 1; break }\n")
+        }
+        ctx.push_line("${spos} += 1")
+        ctx.indent -= 1
+        ctx.push_line("}")
+        ctx.push_line("let ${send} = ${spos}")
+        ctx.push_line("${srvec}.push(${ssrc}[${sstart}..${send}].to_vec())")
+        ctx.indent -= 1
+        ctx.push_line("}")
+        ctx.push_line("let ${sridx}: u64 = ${srvec}.len()")
+        ctx.push_line("while ${sridx} > 0 {")
+        ctx.indent += 1
+        ctx.push_line("${sridx} -= 1")
+        ctx.push_line("let ${elem} = ${srvec}[${sridx}].clone()")
+        return
+    }
     ctx.push_line("while ${spos} < ${ssrc}.len() {")
     ctx.indent += 1
     ctx.push_line("let ${sstart} = ${spos}")
@@ -2526,9 +2705,9 @@ pub fn try_emit_chunks_exact_remainder(mut ctx: EmitCtx, ast: Ast, sema: SemaRes
             }
         }
     }
-    if ast.exprs[r.to_u64()].kind is .MethodCall { receiver: cr, method: cm, turbofish: _, args } && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+    if ast.exprs[r.to_u64()].kind is .MethodCall { receiver: cr, method: cm, turbofish: ctf, args } {
         let mn = span_str(ast.src, cm)
-        if mn == "chunks_exact" || mn == "chunks_exact_mut" || mn == "rchunks_exact" {
+        if (mn == "chunks_exact" || mn == "chunks_exact_mut" || mn == "rchunks_exact") && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
             let cv = ctx.fresh_tmp("cer")
             let sv = ctx.fresh_tmp("ces")
             ctx.out.push_str("{ let ${cv} = ")
@@ -2540,6 +2719,14 @@ pub fn try_emit_chunks_exact_remainder(mut ctx: EmitCtx, ast: Ast, sema: SemaRes
             } else {
                 ctx.out.push_str("; ${cv}[(${cv}.len() - (${cv}.len() % ${sv}))..${cv}.len()] }")
             }
+            return true
+        }
+        if mn == "array_chunks" && args.len == 0 && ctf.len == 1 {
+            let cv = ctx.fresh_tmp("cer")
+            let sz_s = clean_const_usize_str(span_str(ast.src, turbofish_const_size_span(ast, ctf)))
+            ctx.out.push_str("{ let ${cv} = ")
+            emit_expr(mut ctx, ast, sema, cr)
+            ctx.out.push_str("; ${cv}[(${cv}.len() - (${cv}.len() % ${sz_s}))..${cv}.len()] }")
             return true
         }
     }
@@ -4463,7 +4650,7 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
         }
         .SplitInclusive { sep } => {
             if is_closure_expr_id(ast, sep) {
-                emit_slice_split_inclusive_loop(mut ctx, ast, sema, src_expr, sep, elem)
+                emit_slice_split_inclusive_loop(mut ctx, ast, sema, src_expr, sep, elem, has_rev)
             } else {
                 let sis = ctx.fresh_tmp("fsis")
                 let sisep = ctx.fresh_tmp("fsisep")
@@ -5655,9 +5842,18 @@ priv fn infer_chain_elem_ty_upto(ast: Ast, sema: SemaResult, locals: Map<str, st
             let gb = unpack_closure0(ast, gen_fn)
             if gb != NO_ID { unwrap_result_or_option_inner(infer_expr_type(ast, sema, locals, gb)) } else { "" }
         }
-        .SetItems | .Drain { range: _ } | .ExtractIf { range: _, pred: _ } | .Splice { range: _, rep: _ } => {
+        .SetItems | .Drain { range: _ } | .Splice { range: _, rep: _ } => {
             let sty = infer_expr_type(ast, sema, locals, chain.source)
             seq_elem_ty(sty)
+        }
+        .ExtractIf { range: _, pred: _ } => {
+            let sty = infer_expr_type(ast, sema, locals, chain.source)
+            if map_kind_of_ty(sty) != 0 {
+                let (kt, vt) = parse_map_kv_tys(sty)
+                if !kt.is_empty() && !vt.is_empty() { "(${kt}, ${vt})" } else { "" }
+            } else {
+                seq_elem_ty(sty)
+            }
         }
         .OptionItem | .ResultItem => {
             unwrap_result_or_option_inner(infer_expr_type(ast, sema, locals, chain.source))
@@ -7539,7 +7735,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         emit_str_matches_loop(mut ctx, ast, sema, chain.source, spat, elem, with_idx, is_rev, true)
     } else if chain.src_kind is .SplitInclusive { sep } {
         if is_closure_expr_id(ast, sep) {
-            emit_slice_split_inclusive_loop(mut ctx, ast, sema, chain.source, sep, elem)
+            emit_slice_split_inclusive_loop(mut ctx, ast, sema, chain.source, sep, elem, has_rev)
         } else {
             let sis = ctx.fresh_tmp("sis")
             let sisep = ctx.fresh_tmp("sisep")
@@ -13887,5 +14083,81 @@ test "iter wave78d extract_if split_inclusive_rev aligned_alt_hex and qualified_
     assert(!out.code.contains("std.eprintln"))
     provide { std.sys.Host } {
         check_iter_e2e("wave78d_ex_si_ahex_qio", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave79d slice_split_incl_rev map_set_extract_if array_chunks_rem sci_fmt and enum_at e2e" {
+    let src = """
+    use std::collections::{HashMap, BTreeMap, HashSet};
+
+    pub enum Msg {
+        Quit,
+        Move { x: i64, y: i64 },
+    }
+
+    pub fn slice_si_rev(xs: &[u8]) -> Vec<Vec<u8>> {
+        xs.split_inclusive(|b| *b == 0).rev().collect()
+    }
+
+    pub fn map_and_set_extract() -> (Vec<(i64, i64)>, usize, Vec<(String, i64)>, Vec<i64>, usize) {
+        let mut hm: HashMap<i64, i64> = HashMap::new();
+        hm.insert(1, 10);
+        hm.insert(2, 20);
+        hm.insert(3, 30);
+        let removed_hm: Vec<(i64, i64)> = hm.extract_if(|k, v| *k % 2 == 1 && *v >= 10).collect();
+        let mut bm: BTreeMap<String, i64> = BTreeMap::new();
+        bm.insert("a".to_string(), 1);
+        bm.insert("b".to_string(), 5);
+        bm.insert("c".to_string(), 9);
+        let removed_bm: Vec<(String, i64)> = bm.extract_if(|_, v| *v >= 5).collect();
+        let mut hs: HashSet<i64> = HashSet::new();
+        hs.insert(2);
+        hs.insert(3);
+        hs.insert(4);
+        let mut rem_hs: Vec<i64> = Vec::new();
+        for x in hs.extract_if(|v| *v % 2 == 0) {
+            rem_hs.push(x);
+        }
+        (removed_hm, hm.len(), removed_bm, rem_hs, hs.len())
+    }
+
+    pub fn array_chunks_rem_len(xs: &[u8]) -> usize {
+        xs.array_chunks::<3>().remainder().len()
+    }
+
+    pub fn sci_fmt_and_enum_at(msg: Msg) -> (String, String, String, bool) {
+        let s1 = format!("{:>12.2e}", 1234.5);
+        let s2 = format!("{:+10.2E}", 42.0);
+        let s3 = format!("{:<10.1e}", -0.05);
+        let m = matches!(msg, Msg::Move { x: a @ 1..=5, y } if a + y == 10);
+        (s1, s2, s3, m)
+    }
+
+    #[test]
+    fn test_wave79d_runtime() {
+        let parts = slice_si_rev(&[1u8, 0, 2, 3, 0, 4]);
+        assert_eq!(parts, vec![vec![4u8], vec![2u8, 3, 0], vec![1u8, 0]]);
+        let (rhm, hml, rbm, rhs, hsl) = map_and_set_extract();
+        assert_eq!(rhm.len(), 2);
+        assert_eq!(hml, 1);
+        assert_eq!(rbm, vec![("b".to_string(), 5), ("c".to_string(), 9)]);
+        assert_eq!(rhs.len(), 2);
+        assert_eq!(hsl, 1);
+        assert_eq!(array_chunks_rem_len(&[1u8, 2, 3, 4, 5]), 2);
+        let (s1, s2, s3, m1) = sci_fmt_and_enum_at(Msg::Move { x: 4, y: 6 });
+        assert_eq!(s1, "      1.23e3");
+        assert_eq!(s2, "   +4.20E1");
+        assert_eq!(s3, "-5.0e-2   ");
+        assert!(m1);
+        assert!(!sci_fmt_and_enum_at(Msg::Move { x: 6, y: 4 }).3);
+        assert!(!sci_fmt_and_enum_at(Msg::Quit).3);
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(out.parse_errors.is_empty())
+    assert(!out.code.contains(".extract_if("))
+    assert(!out.code.contains(".remainder("))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave79d_ssi_ms_ex_ac_sci", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }
