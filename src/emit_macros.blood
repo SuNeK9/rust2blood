@@ -2223,10 +2223,45 @@ priv fn format_with_rust_spec(ast: Ast, sema: SemaResult, arg_str: str, arg_ty: 
     if last == 'x' || last == 'X' || last == 'b' || last == 'o' {
         let rest_v: view str = s[0..(s.len() - 1)]
         let rest = rest_v.trim()
-        let alt = rest.starts_with("#")
-        if alt {
+        let alt = false
+        if rest.ends_with("#") {
+            alt = true
+            let av: view str = rest[0..(rest.len() - 1)]
+            rest = av.trim()
+        } else if rest.starts_with("#") {
+            alt = true
             let av: view str = rest[1..rest.len()]
             rest = av.trim()
+        }
+        let a_pos = rest.len()
+        let a_ch: u8 = 0
+        for ai in 0..rest.len() {
+            let c = rest.byte(ai)
+            if c == '<' || c == '>' || c == '^' {
+                a_pos = ai
+                a_ch = c
+                break
+            }
+        }
+        let align_width: u64 = 0
+        let align_fill: u8 = ' '
+        let has_align = false
+        if a_pos < rest.len() {
+            let wv: view str = rest[(a_pos + 1)..rest.len()]
+            let ws = wv.trim()
+            if ws.starts_with("#") {
+                alt = true
+                let av: view str = ws[1..ws.len()]
+                ws = av.trim()
+            }
+            if is_fmt_digits(ws) {
+                has_align = true
+                align_width = std.num.parse_u64(ws) catch { _ => 0 }
+                if a_pos > 0 {
+                    align_fill = rest.byte(a_pos - 1)
+                }
+                rest = ""
+            }
         }
         let width_s = rest
         if width_s.starts_with("0") && width_s.len() > 1 {
@@ -2249,7 +2284,7 @@ priv fn format_with_rust_spec(ast: Ast, sema: SemaResult, arg_str: str, arg_ty: 
         } else {
             "(${arg_str}).to_u64()"
         }
-        if last == 'x' || last == 'X' {
+        let raw_expr = if last == 'x' || last == 'X' {
             let case_tok = if last == 'X' { "std.enc.Case.Upper" } else { "std.enc.Case.Lower" }
             let prefix_code = if alt {
                 if last == 'X' { "_fb.push_str(\"0X\"); " } else { "_fb.push_str(\"0x\"); " }
@@ -2261,14 +2296,24 @@ priv fn format_with_rust_spec(ast: Ast, sema: SemaResult, arg_str: str, arg_ty: 
             } else {
                 width
             }
-            return "{ let _fb = std.text.Builder.new(); ${prefix_code}_fb.push_hex(${val_expr}, ${inner_w}, ${case_tok}); _fb.finish() }"
-        }
-        if last == 'b' {
+            "{ let _fb = std.text.Builder.new(); ${prefix_code}_fb.push_hex(${val_expr}, ${inner_w}, ${case_tok}); _fb.finish() }"
+        } else if last == 'b' {
             let prefix_code = if alt { "_bb.push_str(\"0b\"); " } else { "" }
-            return "{ let _bv: u64 = ${val_expr}; let _bd: Vec<u8> = []; if _bv == 0 { _bd.push('0') } else { let _bt = _bv; while _bt > 0 { _bd.push(if (_bt & 1) == 1 { '1' } else { '0' }); _bt >>= 1 } }; let _bb = std.text.Builder.new(); ${prefix_code}while _bb.len() + _bd.len() < ${width} { _bb.push_byte('0') }; let _bi = _bd.len(); while _bi > 0 { _bi -= 1; _bb.push_byte(_bd[_bi]) }; _bb.finish() }"
+            "{ let _bv: u64 = ${val_expr}; let _bd: Vec<u8> = []; if _bv == 0 { _bd.push('0') } else { let _bt = _bv; while _bt > 0 { _bd.push(if (_bt & 1) == 1 { '1' } else { '0' }); _bt >>= 1 } }; let _bb = std.text.Builder.new(); ${prefix_code}while _bb.len() + _bd.len() < ${width} { _bb.push_byte('0') }; let _bi = _bd.len(); while _bi > 0 { _bi -= 1; _bb.push_byte(_bd[_bi]) }; _bb.finish() }"
+        } else {
+            let prefix_code = if alt { "_ob.push_str(\"0o\"); " } else { "" }
+            "{ let _ov: u64 = ${val_expr}; let _od: Vec<u8> = []; if _ov == 0 { _od.push('0') } else { let _ot = _ov; while _ot > 0 { _od.push((_ot & 7).to_u8() + 48); _ot >>= 3 } }; let _ob = std.text.Builder.new(); ${prefix_code}while _ob.len() + _od.len() < ${width} { _ob.push_byte('0') }; let _oi = _od.len(); while _oi > 0 { _oi -= 1; _ob.push_byte(_od[_oi]) }; _ob.finish() }"
         }
-        let prefix_code = if alt { "_ob.push_str(\"0o\"); " } else { "" }
-        return "{ let _ov: u64 = ${val_expr}; let _od: Vec<u8> = []; if _ov == 0 { _od.push('0') } else { let _ot = _ov; while _ot > 0 { _od.push((_ot & 7).to_u8() + 48); _ot >>= 3 } }; let _ob = std.text.Builder.new(); ${prefix_code}while _ob.len() + _od.len() < ${width} { _ob.push_byte('0') }; let _oi = _od.len(); while _oi > 0 { _oi -= 1; _ob.push_byte(_od[_oi]) }; _ob.finish() }"
+        if has_align {
+            if a_ch == '>' {
+                return "{ let _fs = ${raw_expr}; let _ab = std.text.Builder.new(); while _ab.len() + _fs.len() < ${align_width} { _ab.push_byte(${align_fill}) }; _ab.push_str(_fs); _ab.finish() }"
+            } else if a_ch == '<' {
+                return "{ let _fs = ${raw_expr}; let _ab = std.text.Builder.new(); _ab.push_str(_fs); while _ab.len() < ${align_width} { _ab.push_byte(${align_fill}) }; _ab.finish() }"
+            } else {
+                return "{ let _fs = ${raw_expr}; let _pad = if ${align_width} > _fs.len() { ${align_width} - _fs.len() } else { 0 }; let _lp = _pad / 2; let _rp = _pad - _lp; let _ab = std.text.Builder.new(); for _ in 0.._lp { _ab.push_byte(${align_fill}) }; _ab.push_str(_fs); for _ in 0.._rp { _ab.push_byte(${align_fill}) }; _ab.finish() }"
+            }
+        }
+        return raw_expr
     }
     if s == "+" {
         return "{ let _sv = ${arg_str}; if _sv >= 0 { \"+$${_sv}\" } else { \"$${_sv}\" } }"

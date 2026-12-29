@@ -50,6 +50,7 @@ priv enum IterSrcKind {
     ResultItem
     CustomIter
     Drain { range: u32 }
+    ExtractIf { range: u32, pred: u32 }
     Splice { range: u32, rep: u32 }
     ChunkBy { pred: u32 }
     StrMatches { pat: u32, with_idx: bool, is_rev: bool }
@@ -212,7 +213,7 @@ priv fn is_iter_chain_expr(ast: Ast, expr_id: u32) -> bool {
                 let m = span_str(ast.src, msp)
                 return match m {
                     "iter" | "into_iter" | "iter_mut" | "bytes" | "chars" | "char_indices"
-                    | "lines" | "split" | "split_inclusive" | "split_terminator" | "splitn" | "rsplit" | "rsplitn" | "split_whitespace" | "split_ascii_whitespace" | "matches" | "match_indices" | "rmatches" | "rmatch_indices" | "chunks" | "chunks_mut" | "chunks_exact" | "chunks_exact_mut" | "array_chunks" | "rchunks" | "rchunks_exact" | "windows" | "array_windows" | "chunk_by" | "drain" | "splice"
+                    | "lines" | "split" | "split_inclusive" | "split_terminator" | "splitn" | "rsplit" | "rsplitn" | "split_whitespace" | "split_ascii_whitespace" | "matches" | "match_indices" | "rmatches" | "rmatch_indices" | "chunks" | "chunks_mut" | "chunks_exact" | "chunks_exact_mut" | "array_chunks" | "rchunks" | "rchunks_exact" | "windows" | "array_windows" | "chunk_by" | "drain" | "extract_if" | "splice"
                     | "keys" | "into_keys" | "values" | "into_values"
                     | "copied" | "cloned" | "by_ref" | "fuse"
                     | "filter" | "filter_map" | "map_while" | "flat_map" | "flatten" | "scan" | "inspect" | "map" | "enumerate"
@@ -853,6 +854,16 @@ priv fn collect_iter_chain(ast: Ast, start_expr: u32) -> (bool, u32, IterSrcKind
                 } else if m == "drain" && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
                     source_expr = next_recv
                     src_kind = .Drain { range: ast.id_pool[margs.start.to_u64()] }
+                    found_source = true
+                    break
+                } else if m == "extract_if" && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
+                    source_expr = next_recv
+                    src_kind = .ExtractIf { range: NO_ID, pred: ast.id_pool[margs.start.to_u64()] }
+                    found_source = true
+                    break
+                } else if m == "extract_if" && margs.len == 2 && (margs.start + 1).to_u64() < ast.id_pool.len() {
+                    source_expr = next_recv
+                    src_kind = .ExtractIf { range: ast.id_pool[margs.start.to_u64()], pred: ast.id_pool[(margs.start + 1).to_u64()] }
                     found_source = true
                     break
                 } else if m == "splice" && margs.len == 2 && (margs.start + 1).to_u64() < ast.id_pool.len() {
@@ -2061,6 +2072,111 @@ priv fn emit_drain_loop(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, src_expr: 
     ctx.indent += 1
 }
 
+priv fn emit_extract_if_loop(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, src_expr: u32, range_id: u32, pred_id: u32, elem: str, elem_ty_fb: str, need_indent: bool, is_rev: bool) {
+    let dro = ctx.fresh_tmp("exold")
+    let drl = ctx.fresh_tmp("exlo")
+    let drh = ctx.fresh_tmp("exhi")
+    let drout = ctx.fresh_tmp("exout")
+    let drkeep = ctx.fresh_tmp("exkeep")
+    let dri = ctx.fresh_tmp("exi")
+    let drx = ctx.fresh_tmp("exx")
+    let r_lo = NO_ID
+    let r_hi = NO_ID
+    let r_inc = false
+    if range_id != NO_ID {
+        let ru = unwrap_parens_id(ast, range_id)
+        if ru != NO_ID && ru.to_u64() < ast.exprs.len() {
+            if ast.exprs[ru.to_u64()].kind is .Range { lo, hi, inclusive } {
+                r_lo = lo
+                r_hi = hi
+                r_inc = inclusive
+            }
+        }
+    }
+    let src_ty = infer_expr_type(ast, sema, ctx.locals, src_expr)
+    let el_ty = seq_elem_ty(src_ty)
+    if el_ty.is_empty() || has_infer_placeholder(el_ty) {
+        el_ty = elem_ty_fb.clone()
+    }
+    let vec_annot = if !el_ty.is_empty() && !has_infer_placeholder(el_ty) { ": Vec<${el_ty}>" } else { "" }
+    if need_indent { ctx.write_indent() }
+    ctx.out.push_str("let ${dro} = std.mem.replace(mut ")
+    emit_expr(mut ctx, ast, sema, src_expr)
+    ctx.out.push_str(", [])\n")
+    if range_id != NO_ID {
+        ctx.write_indent()
+        ctx.out.push_str("let ${drl}: u64 = ")
+        if r_lo != NO_ID { emit_expr(mut ctx, ast, sema, r_lo) } else { ctx.out.push_byte('0') }
+        ctx.out.push_byte('\n')
+        ctx.write_indent()
+        ctx.out.push_str("let ${drh}: u64 = ")
+        if r_hi != NO_ID {
+            if r_inc { ctx.out.push_byte('(') }
+            emit_expr(mut ctx, ast, sema, r_hi)
+            if r_inc { ctx.out.push_str(") + 1") }
+        } else {
+            ctx.out.push_str("${dro}.len()")
+        }
+        ctx.out.push_byte('\n')
+    }
+    ctx.push_line("let ${drout}${vec_annot} = []")
+    ctx.push_line("let ${drkeep}${vec_annot} = []")
+    if range_id != NO_ID { ctx.push_line("let ${dri}: u64 = 0") }
+    ctx.push_line("for ${drx} in ${dro} {")
+    ctx.indent += 1
+    let (_, pbody) = unpack_closure1(ast, pred_id)
+    let match_v = ctx.fresh_tmp("exm")
+    if range_id != NO_ID {
+        ctx.push_line("let ${match_v} = if ${dri} >= ${drl} && ${dri} < ${drh} {")
+        ctx.indent += 1
+    }
+    let saved_locals = clone_locals_map(ctx.locals)
+    if pbody != NO_ID {
+        emit_closure_param_pat(mut ctx, ast, sema, pred_id, 0, drx)
+        let pname = closure_param_binding(ast, if ast.exprs[unwrap_parens_id(ast, pred_id).to_u64()].kind is .Closure { params, .. } && params.len >= 1 { ast.id_pool[params.start.to_u64()] } else { NO_ID })
+        if !pname.is_empty() && !el_ty.is_empty() && !has_infer_placeholder(el_ty) {
+            ctx.locals.insert(pname, el_ty.clone())
+        }
+        ctx.write_indent()
+        if range_id != NO_ID {
+            emit_closure_body_expr(mut ctx, ast, sema, pbody, false)
+            ctx.out.push_byte('\n')
+        } else {
+            ctx.out.push_str("let ${match_v} = ")
+            emit_closure_body_expr(mut ctx, ast, sema, pbody, false)
+            ctx.out.push_byte('\n')
+        }
+    } else {
+        ctx.write_indent()
+        if range_id == NO_ID { ctx.out.push_str("let ${match_v} = ") }
+        emit_unary_fn_call(mut ctx, ast, sema, pred_id, drx)
+        ctx.out.push_byte('\n')
+    }
+    ctx.locals = saved_locals
+    if range_id != NO_ID {
+        ctx.indent -= 1
+        ctx.push_line("} else { false }")
+    }
+    ctx.push_line("if ${match_v} { ${drout}.push(${drx}) } else { ${drkeep}.push(${drx}) }")
+    if range_id != NO_ID { ctx.push_line("${dri} += 1") }
+    ctx.indent -= 1
+    ctx.push_line("}")
+    ctx.write_indent()
+    emit_expr(mut ctx, ast, sema, src_expr)
+    ctx.out.push_str(" = ${drkeep}\n")
+    if is_rev {
+        let exri = ctx.fresh_tmp("exri")
+        ctx.push_line("let ${exri}: u64 = ${drout}.len()")
+        ctx.push_line("while ${exri} > 0 {")
+        ctx.indent += 1
+        ctx.push_line("${exri} -= 1")
+        ctx.push_line("let ${elem} = ${drout}[${exri}]")
+    } else {
+        ctx.push_line("for ${elem} in ${drout} {")
+        ctx.indent += 1
+    }
+}
+
 priv fn emit_slice_split_inclusive_loop(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, src_expr: u32, pred: u32, elem: str) {
     let cb = unwrap_parens_id(ast, pred)
     let (_, body_id) = unpack_closure1(ast, cb)
@@ -2912,6 +3028,16 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                 break
             } else if m == "drain" && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
                 src_kind = .Drain { range: ast.id_pool[args.start.to_u64()] }
+                src_expr = receiver
+                matched_any = true
+                break
+            } else if m == "extract_if" && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                src_kind = .ExtractIf { range: NO_ID, pred: ast.id_pool[args.start.to_u64()] }
+                src_expr = receiver
+                matched_any = true
+                break
+            } else if m == "extract_if" && args.len == 2 && (args.start + 1).to_u64() < ast.id_pool.len() {
+                src_kind = .ExtractIf { range: ast.id_pool[args.start.to_u64()], pred: ast.id_pool[(args.start + 1).to_u64()] }
                 src_expr = receiver
                 matched_any = true
                 break
@@ -4354,10 +4480,27 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                 ctx.out.push_byte('\n')
                 ctx.push_line("let ${sipos}: u64 = 0")
                 ctx.push_line("let _si_done = ${sis}.is_empty()")
-                ctx.push_line("while !_si_done && ${sipos} < ${sis}.len() {")
-                ctx.indent += 1
-                ctx.push_line("let ${sihit} = ${sis}.find_from(${sisep}, ${sipos}) catch { NotFound => ${sis}.len() }")
-                ctx.push_line("let ${elem} = if ${sihit} < ${sis}.len() && !${sisep}.is_empty() { let ${siend} = ${sihit} + ${sisep}.len(); let _sp = ${sis}[${sipos}..${siend}]; ${sipos} = ${siend}; _sp } else { let _sp = ${sis}[${sipos}..${sis}.len()]; _si_done = true; _sp }")
+                if has_rev {
+                    let sivec = ctx.fresh_tmp("fsivec")
+                    let siidx = ctx.fresh_tmp("fsiidx")
+                    ctx.push_line("let ${sivec}: Vec<str> = []")
+                    ctx.push_line("while !_si_done && ${sipos} < ${sis}.len() {")
+                    ctx.indent += 1
+                    ctx.push_line("let ${sihit} = ${sis}.find_from(${sisep}, ${sipos}) catch { NotFound => ${sis}.len() }")
+                    ctx.push_line("if ${sihit} < ${sis}.len() && !${sisep}.is_empty() { let ${siend} = ${sihit} + ${sisep}.len(); ${sivec}.push(${sis}[${sipos}..${siend}].clone()); ${sipos} = ${siend} } else { ${sivec}.push(${sis}[${sipos}..${sis}.len()].clone()); _si_done = true }")
+                    ctx.indent -= 1
+                    ctx.push_line("}")
+                    ctx.push_line("let ${siidx}: u64 = ${sivec}.len()")
+                    ctx.push_line("while ${siidx} > 0 {")
+                    ctx.indent += 1
+                    ctx.push_line("${siidx} -= 1")
+                    ctx.push_line("let ${elem} = ${sivec}[${siidx}].clone()")
+                } else {
+                    ctx.push_line("while !_si_done && ${sipos} < ${sis}.len() {")
+                    ctx.indent += 1
+                    ctx.push_line("let ${sihit} = ${sis}.find_from(${sisep}, ${sipos}) catch { NotFound => ${sis}.len() }")
+                    ctx.push_line("let ${elem} = if ${sihit} < ${sis}.len() && !${sisep}.is_empty() { let ${siend} = ${sihit} + ${sisep}.len(); let _sp = ${sis}[${sipos}..${siend}].clone(); ${sipos} = ${siend}; _sp } else { let _sp = ${sis}[${sipos}..${sis}.len()].clone(); _si_done = true; _sp }")
+                }
             }
         }
         .SplitTerminator { sep } => {
@@ -4631,6 +4774,9 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
         }
         .Drain { range } => {
             emit_drain_loop(mut ctx, ast, sema, src_expr, range, elem, "", wrap_block)
+        }
+        .ExtractIf { range, pred } => {
+            emit_extract_if_loop(mut ctx, ast, sema, src_expr, range, pred, elem, "", wrap_block, has_rev)
         }
         .Splice { range, rep } => {
             emit_splice_loop(mut ctx, ast, sema, src_expr, range, rep, elem, "", wrap_block)
@@ -5509,7 +5655,7 @@ priv fn infer_chain_elem_ty_upto(ast: Ast, sema: SemaResult, locals: Map<str, st
             let gb = unpack_closure0(ast, gen_fn)
             if gb != NO_ID { unwrap_result_or_option_inner(infer_expr_type(ast, sema, locals, gb)) } else { "" }
         }
-        .SetItems | .Drain { range: _ } | .Splice { range: _, rep: _ } => {
+        .SetItems | .Drain { range: _ } | .ExtractIf { range: _, pred: _ } | .Splice { range: _, rep: _ } => {
             let sty = infer_expr_type(ast, sema, locals, chain.source)
             seq_elem_ty(sty)
         }
@@ -7383,6 +7529,8 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         }
     } else if chain.src_kind is .Drain { range } {
         emit_drain_loop(mut ctx, ast, sema, chain.source, range, elem, collect_elem_ty, true)
+    } else if chain.src_kind is .ExtractIf { range, pred } {
+        emit_extract_if_loop(mut ctx, ast, sema, chain.source, range, pred, elem, collect_elem_ty, true, has_rev)
     } else if chain.src_kind is .Splice { range, rep } {
         emit_splice_loop(mut ctx, ast, sema, chain.source, range, rep, elem, collect_elem_ty, true)
     } else if chain.src_kind is .ChunkBy { pred } {
@@ -7408,10 +7556,27 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             ctx.out.push_byte('\n')
             ctx.push_line("let ${sipos}: u64 = 0")
             ctx.push_line("let _si_done = ${sis}.is_empty()")
-            ctx.push_line("while !_si_done && ${sipos} < ${sis}.len() {")
-            ctx.indent += 1
-            ctx.push_line("let ${sihit} = ${sis}.find_from(${sisep}, ${sipos}) catch { NotFound => ${sis}.len() }")
-            ctx.push_line("let ${elem} = if ${sihit} < ${sis}.len() && !${sisep}.is_empty() { let ${siend} = ${sihit} + ${sisep}.len(); let _sp = ${sis}[${sipos}..${siend}]; ${sipos} = ${siend}; _sp } else { let _sp = ${sis}[${sipos}..${sis}.len()]; _si_done = true; _sp }")
+            if has_rev {
+                let sivec = ctx.fresh_tmp("sivec")
+                let siidx = ctx.fresh_tmp("siidx")
+                ctx.push_line("let ${sivec}: Vec<str> = []")
+                ctx.push_line("while !_si_done && ${sipos} < ${sis}.len() {")
+                ctx.indent += 1
+                ctx.push_line("let ${sihit} = ${sis}.find_from(${sisep}, ${sipos}) catch { NotFound => ${sis}.len() }")
+                ctx.push_line("if ${sihit} < ${sis}.len() && !${sisep}.is_empty() { let ${siend} = ${sihit} + ${sisep}.len(); ${sivec}.push(${sis}[${sipos}..${siend}].clone()); ${sipos} = ${siend} } else { ${sivec}.push(${sis}[${sipos}..${sis}.len()].clone()); _si_done = true }")
+                ctx.indent -= 1
+                ctx.push_line("}")
+                ctx.push_line("let ${siidx}: u64 = ${sivec}.len()")
+                ctx.push_line("while ${siidx} > 0 {")
+                ctx.indent += 1
+                ctx.push_line("${siidx} -= 1")
+                ctx.push_line("let ${elem} = ${sivec}[${siidx}].clone()")
+            } else {
+                ctx.push_line("while !_si_done && ${sipos} < ${sis}.len() {")
+                ctx.indent += 1
+                ctx.push_line("let ${sihit} = ${sis}.find_from(${sisep}, ${sipos}) catch { NotFound => ${sis}.len() }")
+                ctx.push_line("let ${elem} = if ${sihit} < ${sis}.len() && !${sisep}.is_empty() { let ${siend} = ${sihit} + ${sisep}.len(); let _sp = ${sis}[${sipos}..${siend}].clone(); ${sipos} = ${siend}; _sp } else { let _sp = ${sis}[${sipos}..${sis}.len()].clone(); _si_done = true; _sp }")
+            }
         }
     } else if chain.src_kind is .SplitTerminator { sep } {
         let sts = ctx.fresh_tmp("sts")
@@ -13649,5 +13814,78 @@ test "iter wave77d map_iter_mut values_mut map_windows enum_rev and qualified ma
     assert(!out.code.contains("core.writeln"))
     provide { std.sys.Host } {
         check_iter_e2e("wave77d_mapmut_mw_qmac", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave78d extract_if split_inclusive_rev aligned_alt_hex and qualified_stdio e2e" {
+    let src = """
+    pub fn extract_if_ops() -> (Vec<i64>, Vec<i64>, Vec<i64>, Vec<i64>) {
+        let mut v1: Vec<i64> = vec![1, 2, 3, 4, 5, 6];
+        let evens: Vec<i64> = v1.extract_if(|x| *x % 2 == 0).collect();
+        let mut v2: Vec<i64> = vec![10, 15, 20, 25, 30];
+        let mut mid: Vec<i64> = Vec::new();
+        for x in v2.extract_if(1..4, |x| *x % 10 == 5) {
+            mid.push(x);
+        }
+        (evens, v1, mid, v2)
+    }
+
+    pub fn split_incl_ops() -> (Vec<&'static str>, Vec<&'static str>, Vec<&'static str>) {
+        let a: Vec<&'static str> = "a,b,c,".split_inclusive(',').collect();
+        let b: Vec<&'static str> = "one::two::three".split_inclusive("::").rev().collect();
+        let mut c: Vec<&'static str> = Vec::new();
+        for p in "x|y|z".split_inclusive('|').rev() {
+            c.push(p);
+        }
+        (a, b, c)
+    }
+
+    pub fn aligned_alt_radix(n: u64) -> (String, String, String, String, String, String) {
+        let r1 = format!("{:#>10x}", n);
+        let l1 = format!("{:#<10x}", n);
+        let c1 = format!("{:#^10x}", n);
+        let r2 = format!("{:>#10X}", n);
+        let b1 = format!("{:#>12b}", 5u64);
+        let o1 = format!("{:#<8o}", 9u64);
+        (r1, l1, c1, r2, b1, o1)
+    }
+
+    pub fn qualified_stdio_emit(x: i64) {
+        std::print!("p={x}");
+        std::println!("!");
+        std::eprint!("e={x}");
+        std::eprintln!("!");
+    }
+
+    #[test]
+    fn test_wave78d_runtime() {
+        let (ev, v1, mid, v2) = extract_if_ops();
+        assert_eq!(ev, vec![2, 4, 6]);
+        assert_eq!(v1, vec![1, 3, 5]);
+        assert_eq!(mid, vec![15, 25]);
+        assert_eq!(v2, vec![10, 20, 30]);
+        let (a, b, c) = split_incl_ops();
+        assert_eq!(a, vec!["a,", "b,", "c,"]);
+        assert_eq!(b, vec!["three", "two::", "one::"]);
+        assert_eq!(c, vec!["z", "y|", "x|"]);
+        let (r1, l1, c1, r2, b1, o1) = aligned_alt_radix(255);
+        assert_eq!(r1, "      0xff");
+        assert_eq!(l1, "0xff      ");
+        assert_eq!(c1, "   0xff   ");
+        assert_eq!(r2, "      0XFF");
+        assert_eq!(b1, "       0b101");
+        assert_eq!(o1, "0o11    ");
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(out.parse_errors.is_empty())
+    assert(!out.code.contains(".extract_if("))
+    assert(!out.code.contains(".split_inclusive("))
+    assert(out.code.contains("std.sys.Stdio.write_out"))
+    assert(out.code.contains("std.sys.Stdio.eprintln"))
+    assert(!out.code.contains("std.println"))
+    assert(!out.code.contains("std.eprintln"))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave78d_ex_si_ahex_qio", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }
