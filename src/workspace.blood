@@ -240,6 +240,24 @@ pub fn ws_eval_cfg_expr(raw_expr: str, disabled: Set<str>) -> bool {
             return os == "linux"
         }
     }
+    if e.starts_with("target_endian") {
+        let endian = ws_extract_quoted_rhs(e, "target_endian")
+        if !endian.is_empty() {
+            return endian == "little"
+        }
+    }
+    if e.starts_with("target_pointer_width") {
+        let pw = ws_extract_quoted_rhs(e, "target_pointer_width")
+        if !pw.is_empty() {
+            return pw == "64"
+        }
+    }
+    if e.starts_with("target_family") {
+        let fam = ws_extract_quoted_rhs(e, "target_family")
+        if !fam.is_empty() {
+            return fam == "unix"
+        }
+    }
     if e == "windows" {
         return false
     }
@@ -259,7 +277,14 @@ priv fn ws_extract_cfg_inner(line: str) -> str {
 }
 
 priv fn ws_cfg_refs_any_feature(expr: str) -> bool {
-    expr.contains("feature") || expr.contains("target_arch") || expr.contains("target_os") || expr.contains("windows")
+    expr.contains("feature")
+        || expr.contains("target_arch")
+        || expr.contains("target_os")
+        || expr.contains("target_endian")
+        || expr.contains("target_pointer_width")
+        || expr.contains("target_family")
+        || expr.contains("windows")
+        || expr == "unix"
 }
 
 pub fn ws_parse_dev_deps(cargo_toml: str) -> Set<str> {
@@ -474,10 +499,15 @@ pub fn ws_strip_disabled_features(src: str, disabled: Set<str>) -> str {
         let cfg_inner = ws_extract_cfg_inner(lines[i])
         let drop_item = false
         if !cfg_inner.is_empty() && ws_cfg_refs_any_feature(cfg_inner) {
-            if !disabled.is_empty() || cfg_inner.contains("target_arch") || cfg_inner.contains("target_os") || cfg_inner.contains("windows") {
+            if !disabled.is_empty()
+                || cfg_inner.contains("target_arch")
+                || cfg_inner.contains("target_os")
+                || cfg_inner.contains("target_endian")
+                || cfg_inner.contains("target_pointer_width")
+                || cfg_inner.contains("target_family")
+                || cfg_inner.contains("windows")
+            {
                 if !ws_eval_cfg_expr(cfg_inner, disabled) {
-                    // Only drop `not(feature = ...)` when it actually references a disabled or `std`-conflict case,
-                    // and never drop `#[cfg(not(feature = "std"))] extern crate core as std;`.
                     drop_item = true
                 }
             }

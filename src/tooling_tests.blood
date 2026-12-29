@@ -2141,6 +2141,14 @@ test "workspace evaluates boolean cfg all any not combinators" {
     assert ws_eval_cfg_expr("not(feature = \"serde\")", disabled)
     assert !ws_eval_cfg_expr("target_arch = \"aarch64\"", disabled)
     assert !ws_eval_cfg_expr("target_os = \"windows\"", disabled)
+    assert ws_eval_cfg_expr("target_endian = \"little\"", disabled)
+    assert !ws_eval_cfg_expr("target_endian = \"big\"", disabled)
+    assert ws_eval_cfg_expr("target_pointer_width = \"64\"", disabled)
+    assert !ws_eval_cfg_expr("target_pointer_width = \"32\"", disabled)
+    assert ws_eval_cfg_expr("target_family = \"unix\"", disabled)
+    assert !ws_eval_cfg_expr("target_family = \"windows\"", disabled)
+    assert ws_eval_cfg_expr("all(unix, target_endian = \"little\", target_pointer_width = \"64\")", disabled)
+    assert !ws_eval_cfg_expr("all(target_pointer_width = \"32\", target_endian = \"little\")", disabled)
 
     let src = """
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
@@ -2151,12 +2159,21 @@ test "workspace evaluates boolean cfg all any not combinators" {
     pub fn drop_foreign() -> u32 { 3 }
     #[cfg(any(feature = "frame", not(feature = "serde")))]
     pub fn keep_not_serde() -> u32 { 4 }
+    #[cfg(target_pointer_width = "32")]
+    pub fn drop_32bit() -> u32 { 5 }
+    #[cfg(target_endian = "big")]
+    pub fn drop_big_endian() -> u32 { 6 }
+    #[cfg(target_family = "unix")]
+    pub fn keep_unix() -> u32 { 7 }
     """
     let out = ws_strip_disabled_features(src, disabled)
     assert out.contains("keep_linux_std")
     assert out.contains("keep_not_serde")
+    assert out.contains("keep_unix")
     assert !out.contains("drop_serde")
     assert !out.contains("drop_foreign")
+    assert !out.contains("drop_32bit")
+    assert !out.contains("drop_big_endian")
 }
 
 test "e2e wave 14c workspace member globs exclude and workspace dependencies" {
