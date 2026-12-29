@@ -3213,6 +3213,44 @@ priv fn extract_str_conv_bound(bounds: str) -> str {
     ""
 }
 
+priv fn extract_iter_bound_ty(bounds: str) -> str {
+    let parts = bounds.split("+")
+    for p in parts {
+        let t = strip_lifetimes_in_bound(p.trim())
+        let is_iter = t.starts_with("DoubleEndedIterator<")
+            || t.starts_with("Iterator<")
+            || t.starts_with("IntoIterator<")
+            || t.starts_with("ExactSizeIterator<")
+            || t.starts_with("core::iter::Iterator<")
+            || t.starts_with("core::iter::DoubleEndedIterator<")
+            || t.starts_with("std::iter::Iterator<")
+            || t.starts_with("std::iter::DoubleEndedIterator<")
+        if is_iter {
+            let item_pos = t.find("Item") catch { NotFound => t.len() }
+            if item_pos < t.len() {
+                let after_v: view str = t[(item_pos + 4)..t.len()]
+                let eq_pos = after_v.find("=") catch { NotFound => after_v.len() }
+                let gt_pos = after_v.rfind(">") catch { NotFound => after_v.len() }
+                if eq_pos < gt_pos {
+                    let elem_v: view str = after_v[(eq_pos + 1)..gt_pos]
+                    let elem = elem_v.trim()
+                    if !elem.is_empty() && !elem.contains(",") && !elem.contains("&") {
+                        let mapped = match elem {
+                            "char" => "u32"
+                            "usize" => "u64"
+                            "isize" => "i64"
+                            "String" => "str"
+                            _ => elem
+                        }
+                        return "Vec<${mapped}>"
+                    }
+                }
+            }
+        }
+    }
+    ""
+}
+
 priv fn is_clean_blood_trait_bound(raw: str) -> bool {
     let b = raw.trim()
     if b.is_empty() {
@@ -3816,6 +3854,12 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
                         if !sconv.is_empty() {
                             let qsconv = strip_self_crate_prefix(ctx, expand_qualified_non_generic_aliases(ctx, expand_generic_type_aliases(ctx, qualify_dep_ident(ctx, replace_self_ty(sconv, owner_ty)))))
                             ctx.fn_bound_substs.insert(span_str(ast.src, gp.name), qsconv)
+                        } else {
+                            let ity = extract_iter_bound_ty(braw)
+                            if !ity.is_empty() {
+                                let qity = strip_self_crate_prefix(ctx, expand_qualified_non_generic_aliases(ctx, expand_generic_type_aliases(ctx, qualify_dep_ident(ctx, replace_self_ty(ity, owner_ty)))))
+                                ctx.fn_bound_substs.insert(span_str(ast.src, gp.name), qity)
+                            }
                         }
                     }
                 }
@@ -3875,7 +3919,9 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
         ctx.emit_type(ast, sema, fn_d.ret_ty)
         let r = ctx.out.to_str() catch { std.Malformed => "" }
         ctx.out = saved_r
-        if r == "Self" && !owner_ty.is_empty() {
+        if ctx.fn_bound_substs.get_view(r) is .Some(rb) {
+            rb.to_owned()
+        } else if r == "Self" && !owner_ty.is_empty() {
             owner_ty.clone()
         } else if !owner_ty.is_empty() && r.contains("Self") {
             replace_self_ty(r, owner_ty)

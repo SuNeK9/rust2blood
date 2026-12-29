@@ -5119,3 +5119,43 @@ test "emit and e2e blood check wave 24a by-value mut scalar and tuple params" {
         check_emitted_pkg("wave24a_by_val_mut_scalar_tuple", src)?
     }
 }
+
+test "emit and e2e blood check wave 25a iter bound vec chars arg wrapping_add_signed tuple let ext cast" {
+    let src = """
+    pub fn sum_chars<S: DoubleEndedIterator<Item = char>>(s: S) -> u64 {
+        let mut total: u64 = 0;
+        for c in s {
+            total = total.wrapping_add_signed(c as isize);
+        }
+        total
+    }
+
+    pub fn str_sum(val: &str) -> u64 {
+        sum_chars(val.chars())
+    }
+
+    pub fn tup_acc(x: u64) -> u64 {
+        let mut acc = (x.wrapping_mul(3), 0u64);
+        acc.0 = acc.0.wrapping_add(1);
+        acc.0 ^ acc.1
+    }
+
+    pub fn red_cast(x: u64) -> u64 {
+        let y = x as u64;
+        y ^ (!x.wrapping_mul(2))
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("pub fn sum_chars(s: Vec<u32>) -> u64")
+    assert out.code.contains("std.u64.wrapping_add(total,")
+    assert out.code.contains(": Vec<u32> = []")
+    assert out.code.contains("acc.0")
+    assert !out.code.contains("acc.f0")
+    assert !out.code.contains("(x).to_u64()")
+    assert out.code.contains("~std.u64.wrapping_mul")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave25a_iter_bound_wrapping_signed_tup", src)?
+    }
+}
