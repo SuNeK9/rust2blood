@@ -6835,6 +6835,12 @@ priv fn emit_struct_lit(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, path: Span
             }
             if !handled_wild_arr {
                 emit_expr(mut ctx, ast, sema, fi.value)
+                if fi.value != NO_ID && fi.value.to_u64() < ast.exprs.len() && ast.exprs[fi.value.to_u64()].kind is .Path { path: vp_cl, .. } {
+                    let vpr_cl = span_str(ast.src, vp_cl)
+                    if ctx.borrowed_noncopy_params.contains(vpr_cl) {
+                        ctx.out.push_str(".clone()")
+                    }
+                }
             }
             if needs_owned_vec && !infer_expr_type(ast, sema, ctx.locals, fi.value).starts_with("Vec<") {
                 ctx.out.push_str(".to_vec()")

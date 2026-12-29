@@ -146,6 +146,7 @@ pub struct EmitCtx {
     pub active_cursor_params: Map<str, (str, str)>
     pub unit_structs: Set<str>
     pub owned_slice_fields: Set<str>
+    pub generic_trait_names: Set<str>
     pub fn_call_arg_vars: Set<str>
     pub trait_method_muts: Map<str, Vec<u32>>
     pub fn_generic_bounds: Map<str, Vec<str>>
@@ -531,6 +532,7 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         active_cursor_params: Map.new<str, (str, str)>()
         unit_structs: Set.new<str>()
         owned_slice_fields: Set.new<str>()
+        generic_trait_names: Set.new<str>()
         fn_call_arg_vars: Set.new<str>()
         trait_method_muts: Map.new<str, Vec<u32>>()
         fn_generic_bounds: Map.new<str, Vec<str>>()
@@ -614,6 +616,7 @@ pub fn EmitCtx.reset_for_file(mut ctx: EmitCtx) {
     ctx.active_cursor_params.clear()
     ctx.unit_structs.clear()
     ctx.owned_slice_fields.clear()
+    ctx.generic_trait_names.clear()
     ctx.fn_call_arg_vars.clear()
     ctx.trait_method_muts.clear()
     ctx.fn_generic_bounds.clear()
@@ -1712,6 +1715,7 @@ priv fn strip_lifetime_bounds(bounds: str) -> str {
             "PartialOrd" | "std::cmp::PartialOrd" | "core::cmp::PartialOrd" => "Ord"
             "Ord" | "std::cmp::Ord" | "core::cmp::Ord" => "Ord"
             "Hash" | "std::hash::Hash" | "core::hash::Hash" | "hash::Hash" | "hash.Hash" => "Hash"
+            "Hasher" | "std::hash::Hasher" | "core::hash::Hasher" | "hash::Hasher" | "hash.Hasher" => "std.hash.Hasher"
             "Default" | "std::default::Default" | "core::default::Default" => "Default"
             "Clone" | "std::clone::Clone" | "core::clone::Clone" => "Clone"
             "Copy" | "std::marker::Copy" | "core::marker::Copy" => "Copy"
@@ -3006,6 +3010,7 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
     let trait_base = strip_self_prefix(strip_generic_args(trait_raw))
     let trait_impl_hdr = trait_base.clone()
     let matched_trait_idx: u64 = 999999
+    let matched_macro_generic_trait = false
     if !trait_base.is_empty() && !ctx.is_foreign_impl && imp.generics.len == 0 && is_simple_blood_ident(target_base) && !is_builtin_prelude_owner(target_base) && !is_rust_only_std_bound(trait_base) {
         let has_assocs = ctx.trait_assocs_map.contains_str(trait_base)
         if !has_assocs {
@@ -3043,7 +3048,8 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
                             }
                         }
                         if t_args_s.contains("<") && !t_args_s.contains("'") && !t_args_s.contains("&") && !t_args_s.contains("(") {
-                            let norm_t = strip_self_prefix(t_args_s).replace("<usize>", "<u64>").replace("<isize>", "<i64>").replace("<usize,", "<u64,").replace("<isize,", "<i64,")
+                            let norm_sp = t_args_s.replace(" < ", "<").replace("< ", "<").replace(" >", ">").replace(" ,", ",").replace(", ", ", ")
+                            let norm_t = strip_self_prefix(norm_sp).replace("<usize>", "<u64>").replace("<isize>", "<i64>").replace("<usize,", "<u64,").replace("<isize,", "<i64,")
                             trait_impl_hdr = norm_t
                             matched_trait_idx = ti
                             break
@@ -3051,9 +3057,14 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
                     }
                 }
             }
+            if matched_trait_idx >= ast.traits.len() && ctx.generic_trait_names.contains(trait_base) && trait_raw.contains("<") && !trait_raw.contains("'") && !trait_raw.contains("&") && !trait_raw.contains("(") {
+                let norm_sp = trait_raw.replace(" < ", "<").replace("< ", "<").replace(" >", ">").replace(" ,", ",").replace(", ", ", ")
+                trait_impl_hdr = strip_self_prefix(norm_sp).replace("<usize>", "<u64>").replace("<isize>", "<i64>").replace("<usize,", "<u64,").replace("<isize,", "<i64,")
+                matched_macro_generic_trait = true
+            }
         }
     }
-    if matched_trait_idx < ast.traits.len() {
+    if matched_trait_idx < ast.traits.len() || matched_macro_generic_trait {
         for i in 0..imp.items.len {
             let idx = (imp.items.start + i).to_u64()
             if idx >= ast.id_pool.len() { continue }
@@ -3096,18 +3107,20 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
                 reports.push(rep)
             }
         }
-        let tr = ast.traits[matched_trait_idx]
-        for ti in 0..tr.items.len {
-            let tidx = (tr.items.start + ti).to_u64()
-            if tidx >= ast.id_pool.len() { continue }
-            let t_item_id = ast.id_pool[tidx]
-            if t_item_id.to_u64() >= ast.items.len() { continue }
-            if ast.items[t_item_id.to_u64()].kind is .Fn(dfid) && dfid.to_u64() < ast.fns.len() {
-                let dfn = ast.fns[dfid.to_u64()]
-                let dmname = escape_reserved_method(span_str(ast.src, dfn.name))
-                if !impl_methods.contains(dmname) && dfn.body != NO_ID {
-                    let _ = impl_methods.insert(dmname)
-                    let _ = emit_fn_decl(mut ctx, ast, sema, dfid, target_ty, trait_raw, imp.generics)
+        if matched_trait_idx < ast.traits.len() {
+            let tr = ast.traits[matched_trait_idx]
+            for ti in 0..tr.items.len {
+                let tidx = (tr.items.start + ti).to_u64()
+                if tidx >= ast.id_pool.len() { continue }
+                let t_item_id = ast.id_pool[tidx]
+                if t_item_id.to_u64() >= ast.items.len() { continue }
+                if ast.items[t_item_id.to_u64()].kind is .Fn(dfid) && dfid.to_u64() < ast.fns.len() {
+                    let dfn = ast.fns[dfid.to_u64()]
+                    let dmname = escape_reserved_method(span_str(ast.src, dfn.name))
+                    if !impl_methods.contains(dmname) && dfn.body != NO_ID {
+                        let _ = impl_methods.insert(dmname)
+                        let _ = emit_fn_decl(mut ctx, ast, sema, dfid, target_ty, trait_raw, imp.generics)
+                    }
                 }
             }
         }
@@ -3957,7 +3970,9 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
                 if p.kind is .Normal && p.ty != NO_ID {
                     let pname = span_str(ast.src, p.name)
                     let pty = map_rust_type(ast, sema, p.ty)
-                    if !pname.is_empty() && !pty.is_empty() && (pty.starts_with("Vec<") || pty.starts_with("Map<") || pty.starts_with("Set<") || pty.starts_with("std.OrderedMap<") || pty.starts_with("std.VecDeque<") || pty == "str") {
+                    let pty_base = strip_generic_args(pty)
+                    let is_nc_struct = !pty_base.is_empty() && sema.structs.contains_str(pty_base) && struct_has_noncopy_field(sema, pty_base)
+                    if !pname.is_empty() && !pty.is_empty() && (pty.starts_with("Vec<") || pty.starts_with("Map<") || pty.starts_with("Set<") || pty.starts_with("std.OrderedMap<") || pty.starts_with("std.VecDeque<") || pty == "str" || is_nc_struct) {
                         if !p.is_mut {
                             let _ = ctx.borrowed_noncopy_params.insert(pname)
                         } else {
@@ -6562,6 +6577,14 @@ pub fn transpile_parsed_with_ctx(mut ctx: EmitCtx, ast: Ast, sema: SemaResult) -
                         if !cname.is_empty() && cname != "_" {
                             let _ = ctx.seen_const_names.insert(cname.clone())
                             let _ = ctx.local_consts.insert(cname)
+                        }
+                    }
+                }
+                .Trait(tid) => {
+                    if tid.to_u64() < ast.traits.len() {
+                        let td = ast.traits[tid.to_u64()]
+                        if td.generics.len == 1 {
+                            let _ = ctx.generic_trait_names.insert(escape_blood_ident(span_str(ast.src, td.name)))
                         }
                     }
                 }

@@ -5736,3 +5736,47 @@ test "emit and e2e blood check wave 38a read_volatile transmute extend struct se
         check_emitted_pkg("wave38a_subtle_pe_base32", src)?
     }
 }
+
+test "emit wave 39a generic trait macro impl hash hasher and struct lit non-shorthand clone" {
+    let src = """
+    trait Static<T> {
+        fn val(self) -> T;
+    }
+
+    macro_rules! def_num {
+        ($$name:ident: $$ty:ty = $$v:expr) => {
+            #[derive(Copy, Clone)]
+            struct $$name;
+            impl Static<$$ty> for $$name {
+                fn val(self) -> $$ty { $$v }
+            }
+        };
+    }
+
+    def_num!(N1: usize = 1);
+    def_num!(Bf: bool = false);
+
+    pub struct Wrap {
+        pub data: Vec<u8>,
+    }
+
+    pub struct Holder {
+        pub w: Wrap,
+    }
+
+    pub fn make_holder(input: &Wrap) -> Holder {
+        Holder { w: input }
+    }
+
+    pub fn use_hasher<H: core::hash::Hasher>(h: &mut H) {
+        let _ = h;
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("impl Static<u64> for N1")
+    assert out.code.contains("impl Static<bool> for Bf")
+    assert out.code.contains("std.hash.Hasher")
+    assert out.code.contains("w: input.clone()")
+}
