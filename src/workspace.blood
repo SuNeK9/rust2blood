@@ -234,6 +234,12 @@ pub fn ws_eval_cfg_expr(raw_expr: str, disabled: Set<str>) -> bool {
             return arch == "x86_64"
         }
     }
+    if e.starts_with("target_feature") {
+        let tf = ws_extract_quoted_rhs(e, "target_feature")
+        if !tf.is_empty() {
+            return false
+        }
+    }
     if e.starts_with("target_os") {
         let os = ws_extract_quoted_rhs(e, "target_os")
         if !os.is_empty() {
@@ -621,6 +627,7 @@ pub fn ws_strip_disabled_features(src: str, disabled: Set<str>) -> str {
         if !cfg_inner.is_empty() && ws_cfg_refs_any_feature(cfg_inner) {
             if !disabled.is_empty()
                 || cfg_inner.contains("target_arch")
+                || cfg_inner.contains("target_feature")
                 || cfg_inner.contains("target_os")
                 || cfg_inner.contains("target_endian")
                 || cfg_inner.contains("target_pointer_width")
@@ -1016,13 +1023,28 @@ priv fn ws_collect_mod_files(
         let ov = decl.path_override.replace("\\", "/")
         let ov_rel = if prefix.len() == 0 { ov.clone() } else { "${prefix}/${ov}" }
         let ov_abs = std.path.join(dir, ov)
-        if (std.sys.Fs.exists(ov_abs)?) && !ws_contains(seen, ov_rel) {
-            seen.push(ov_rel.clone())
-            out_rel.push(ov_rel.clone())
-            let sub_src = std.sys.Fs.read_text(ov_abs)?
+        let resolved_abs = ov_abs.clone()
+        let resolved_rel = ov_rel.clone()
+        if !(std.sys.Fs.exists(resolved_abs)?) && prefix.len() > 0 {
+            let p_dir = std.path.parent(dir) catch { NotFound { .. } => "" }
+            let p_prefix = std.path.parent(prefix) catch { NotFound { .. } => "" }
+            if p_prefix == "." { p_prefix = "" }
+            if p_dir.len() > 0 {
+                let alt_abs = std.path.join(p_dir, ov)
+                if std.sys.Fs.exists(alt_abs)? {
+                    resolved_abs = alt_abs
+                    resolved_rel = if p_prefix.len() == 0 { ov.clone() } else { "${p_prefix}/${ov}" }
+                }
+            }
+        }
+        if (std.sys.Fs.exists(resolved_abs)?) && !ws_contains(seen, resolved_rel) {
+            seen.push(resolved_rel.clone())
+            out_rel.push(resolved_rel.clone())
+            let sub_src = std.sys.Fs.read_text(resolved_abs)?
             let sub_mods = ws_extract_mod_decls_with_paths_ex(sub_src, disabled)
-            let ov_parent = std.path.parent(ov_abs) catch { NotFound { .. } => dir.clone() }
-            let next_prefix = std.path.parent(ov_rel) catch { NotFound { .. } => "" }
+            let ov_parent = std.path.parent(resolved_abs) catch { NotFound { .. } => dir.clone() }
+            let next_prefix = std.path.parent(resolved_rel) catch { NotFound { .. } => "" }
+            if next_prefix == "." { next_prefix = "" }
             for i in 0..sub_mods.len() {
                 ws_collect_mod_files(ov_parent, next_prefix, sub_mods[i], disabled, mut seen, mut out_rel)?
             }

@@ -2341,3 +2341,28 @@ test "e2e wave 18c workspace custom lib and bin paths with edition 2024" {
         assert rep.check_ok
     }
 }
+
+test "wave 19c target_feature cfg gating and sibling path override discovery" {
+    let empty = Set.new<str>()
+    assert !ws_eval_cfg_expr("target_feature = \"neon\"", empty)
+    assert !ws_eval_cfg_expr("all(any(target_arch = \"aarch64\", target_arch = \"arm64ec\"), target_feature = \"neon\")", empty)
+    assert ws_eval_cfg_expr("not(target_feature = \"avx2\")", empty)
+
+    let rs = "#[cfg(target_feature = \"neon\")]\nfn neon_only() -> u32 {\n    1\n}\npub fn scalar() -> u32 { 2 }\n"
+    let stripped = ws_strip_disabled_features(rs, empty)
+    assert !stripped.contains("neon_only")
+    assert stripped.contains("scalar")
+
+    provide { std.sys.Host } {
+        let base = "/tmp/r2b_wave19c_path_override"
+        let src_dir = "${base}/src"
+        let gen_dir = "${src_dir}/gen"
+        std.sys.Fs.make_dir_all(gen_dir) catch { _ => {} }
+        std.sys.write_text("${base}/Cargo.toml", "[package]\nname = \"ovtest\"\nedition = \"2021\"\n") catch { _ => {} }
+        std.sys.write_text("${src_dir}/lib.rs", "mod lookup;\npub fn call_it(x: u32) -> u32 { lookup::run(x) }\n") catch { _ => {} }
+        std.sys.write_text("${src_dir}/lookup.rs", "#[path = \"gen/lookup.rs\"]\nmod gen;\npub use gen::helper;\npub fn run(x: u32) -> u32 { helper(x) }\n") catch { _ => {} }
+        std.sys.write_text("${gen_dir}/lookup.rs", "pub fn helper(x: u32) -> u32 { x + 7 }\n") catch { _ => {} }
+        let (_, rels) = ws_discover_rs_files(base) catch { _ => { assert false; return } }
+        assert ws_contains(rels, "gen/lookup.rs")
+    }
+}
