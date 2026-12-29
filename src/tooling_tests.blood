@@ -4414,3 +4414,57 @@ test "e2e wave 71b bridge verify unit enum impl methods and multi-impl" {
         assert h_src.contains("ba_Pair__into_sum(")
     }
 }
+
+test "e2e wave 72b bridge verify &mut UnitEnum and &[UnitEnum]/Vec<UnitEnum>" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave72b_mut_slice_enum"
+        let src_path = "${base}/ce.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        #[derive(Copy, Clone, PartialEq)]
+        pub enum Color {
+            Red,
+            Green,
+            Blue,
+        }
+        impl Color {
+            pub fn next(&mut self) {
+                *self = match *self {
+                    Self::Red => Self::Green,
+                    Self::Green => Self::Blue,
+                    Self::Blue => Self::Red,
+                };
+            }
+        }
+        pub fn count_warm(cs: &[Color]) -> u64 {
+            let mut n = 0u64;
+            for c in cs {
+                if matches!(c, Color::Red) { n += 1; }
+            }
+            n
+        }
+        pub fn count_warm_vec(cs: Vec<Color>) -> u64 {
+            let mut n = 0u64;
+            for c in cs {
+                if matches!(c, Color::Red) { n += 1; }
+            }
+            n
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir.clone(), "--verify", "--count", "8", "--namespace", "cemod"])
+        assert rc == 0
+
+        let rs_src = std.sys.Fs.read_text("${out_dir}/bindings.rs") catch { _ => { assert false; return } }
+        assert rs_src.contains("pub fn Color__next(")
+        assert rs_src.contains("x0: &mut [u32]")
+        assert rs_src.contains("pub fn count_warm(x0: &[u32])")
+        assert rs_src.contains("pub fn count_warm_vec(x0: &[u32])")
+
+        let h_src = std.sys.Fs.read_text("${out_dir}/bindings.h") catch { _ => { assert false; return } }
+        assert h_src.contains("ba_Color__next(uint32_t *x0_ptr, size_t x0_len)")
+        assert h_src.contains("ba_count_warm(const uint32_t *x0_ptr, size_t x0_len)")
+        assert h_src.contains("ba_count_warm_vec(const uint32_t *x0_ptr, size_t x0_len)")
+    }
+}

@@ -263,6 +263,28 @@ pub fn sample_literal_for(ty: str, index: u64, edges: bool, mut rng: Rng) -> str
     "${n}${ty}"
 }
 
+priv fn verify_enum_slice_exprs(arg: BridgeArg, s: u64) -> (str, str) {
+    let is_ve = arg.orig_size.starts_with("vec_enum:")
+    let off: u64 = if is_ve { 9 } else { 11 }
+    let ename_v: view str = arg.orig_size[off..arg.orig_size.len()]
+    let ename = ename_v.to_owned()
+    let evs = arg.enum_variants
+    let n = s % 5
+    let ob = std.bytes.Bytes.with_capacity(64)
+    let bb = std.bytes.Bytes.with_capacity(32)
+    ob.push_str(if is_ve { "vec![" } else { "&[" })
+    bb.push_str("&[")
+    for k in 0..n {
+        if k > 0 { ob.push_str(", "); bb.push_str(", ") }
+        let idx = (s + k) % evs.len()
+        ob.push_str("original::${ename}::${evs[idx]}")
+        bb.push_str("${idx}u32")
+    }
+    ob.push_byte(']')
+    bb.push_byte(']')
+    (verify_bytes_str(move ob), verify_bytes_str(move bb))
+}
+
 priv fn verify_parse_arr_len(osz: str) -> u64 {
     let cp = osz.find(":") catch { NotFound { .. } => return 0 }
     if cp + 1 >= osz.len() { return 0 }
@@ -779,6 +801,18 @@ priv fn emit_verify_main_body(
                         let rp = if is_re { "&" } else { "" }
                         orig_args.push_str("${rp}original::${ename_v.to_owned()}::${evs[idx]}")
                         bind_args.push_str("${idx}u32")
+                    } else if f.args[j].orig_size.starts_with("mut_enum:") && f.args[j].enum_variants.len() > 0 {
+                        let evs = f.args[j].enum_variants
+                        let ename_v: view str = f.args[j].orig_size[9..f.args[j].orig_size.len()]
+                        let idx = s % evs.len()
+                        out.push_str("        let mut __orig_a${j} = original::${ename_v.to_owned()}::${evs[idx]};\n")
+                        out.push_str("        let mut __bind_a${j} = [${idx}u32];\n")
+                        orig_args.push_str("&mut __orig_a${j}")
+                        bind_args.push_str("&mut __bind_a${j}")
+                    } else if (f.args[j].orig_size.starts_with("slice_enum:") || f.args[j].orig_size.starts_with("vec_enum:")) && f.args[j].enum_variants.len() > 0 {
+                        let (oe, be) = verify_enum_slice_exprs(f.args[j], s)
+                        orig_args.push_str(oe)
+                        bind_args.push_str(be)
                     } else if f.args[j].orig_size == "mut_str" {
                         let lit = sample_literal_for("str", s, false, mut rng)
                         out.push_str("        let mut __bind_a${j} = (${lit}).to_string();\n        let mut __orig_a${j} = __bind_a${j}.clone();\n")
@@ -942,6 +976,16 @@ priv fn emit_verify_main_body(
                                 out.push_str("                assert_eq!(__orig_s${j}.${acc_o}, __bind_s${j}_f${fi}, \"${f.name} mut struct arg ${j} field ${sfs[fi].name} sample ${s}\");\n")
                             }
                         }
+                    } else if f.args[j].orig_size.starts_with("mut_enum:") && f.args[j].enum_variants.len() > 0 {
+                        let evs = f.args[j].enum_variants
+                        let ename_v: view str = f.args[j].orig_size[9..f.args[j].orig_size.len()]
+                        let ename = ename_v.to_owned()
+                        out.push_str("                assert_eq!(match __orig_a${j} { ")
+                        for ei in 0..evs.len() {
+                            if ei > 0 { out.push_str(", ") }
+                            out.push_str("original::${ename}::${evs[ei]} => ${ei}u32")
+                        }
+                        out.push_str(" }, __bind_a${j}[0], \"${f.name} mut enum arg ${j} sample ${s}\");\n")
                     } else if f.args[j].orig_size.starts_with("mut_arr") || is_abi_mut_slice(f.args[j].ty) {
                         let elem = abi_slice_elem(f.args[j].ty)
                         let osz = f.args[j].orig_size
@@ -1126,6 +1170,12 @@ priv fn emit_verify_main_body(
                         }
                     }
                     orig_args.push_str(verify_rust_struct_ctor(sname, sfs, leaf_exprs, is_ref_s, false))
+                    continue
+                }
+                if (osz.starts_with("slice_enum:") || osz.starts_with("vec_enum:")) && f.args[j].enum_variants.len() > 0 {
+                    let (oe, be) = verify_enum_slice_exprs(f.args[j], s)
+                    orig_args.push_str(oe)
+                    bind_args.push_str(be)
                     continue
                 }
                 if (osz.starts_with("enum:") || osz.starts_with("ref_enum:")) && f.args[j].enum_variants.len() > 0 {
