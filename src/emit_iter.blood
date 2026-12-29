@@ -725,10 +725,104 @@ priv fn expr_has_continue(ast: Ast, expr_id: u32) -> bool {
     }
 }
 
+pub fn try_emit_chunks_exact_let(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat: u32, init: u32) -> bool {
+    if pat == NO_ID || pat.to_u64() >= ast.pats.len() || init == NO_ID {
+        return false
+    }
+    let var_raw = ""
+    match ast.pats[pat.to_u64()].kind {
+        .Ident { is_mut: _, is_ref: _, name, subpat } if subpat == NO_ID => {
+            var_raw = span_str(ast.src, name)
+        }
+        _ => return false
+    }
+    if var_raw.is_empty() || var_raw == "_" {
+        return false
+    }
+    let it = unwrap_parens_id(ast, init)
+    if it == NO_ID || it.to_u64() >= ast.exprs.len() {
+        return false
+    }
+    let .MethodCall { receiver, method, turbofish: _, args } = ast.exprs[it.to_u64()].kind else {
+        return false
+    }
+    if span_str(ast.src, method) != "chunks_exact" || args.len != 1 || args.start.to_u64() >= ast.id_pool.len() {
+        return false
+    }
+    let sz_expr = ast.id_pool[args.start.to_u64()]
+    let vname = escape_blood_ident(var_raw)
+    let sz_var = ctx.fresh_tmp("cesize")
+    // Emit `let chunk_iter = <slice>` and `let _cesize_N: u64 = <size>`
+    ctx.out.push_str("let ${vname} = ")
+    emit_expr(mut ctx, ast, sema, receiver)
+    ctx.out.push_byte('\n')
+    ctx.write_indent()
+    ctx.out.push_str("let ${sz_var}: u64 = ")
+    emit_expr(mut ctx, ast, sema, sz_expr)
+    ctx.out.push_byte('\n')
+    ctx.locals.insert(var_raw.clone(), "__ce__:${sz_var}")
+    true
+}
+
+pub fn try_emit_chunks_exact_remainder(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, receiver: u32) -> bool {
+    let r = unwrap_parens_id(ast, receiver)
+    if r == NO_ID || r.to_u64() >= ast.exprs.len() {
+        return false
+    }
+    if ast.exprs[r.to_u64()].kind is .Path { path, turbofish: _ } {
+        let rname = span_str(ast.src, path)
+        if ctx.locals.get_view(rname) is .Some(lty) {
+            let lts = lty.to_owned()
+            if lts.starts_with("__ce__:") && lts.len() > 7 {
+                let sz_v: view str = lts[7..lts.len()]
+                let vname = escape_blood_ident(rname)
+                ctx.out.push_str("${vname}[(${vname}.len() - (${vname}.len() % ${sz_v}))..${vname}.len()]")
+                return true
+            }
+        }
+    }
+    let _ = sema
+    false
+}
+
 priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat: u32, iter: u32, body: u32) -> bool {
     let cur = unwrap_parens_id(ast, iter)
     if cur == NO_ID || cur.to_u64() >= ast.exprs.len() {
         return false
+    }
+    // Check stored `chunks_exact` binding: `for chunk in chunk_iter`
+    if ast.exprs[cur.to_u64()].kind is .Path { path: ip, turbofish: _ } {
+        let iname = span_str(ast.src, ip)
+        if ctx.locals.get_view(iname) is .Some(lty) {
+            let lts = lty.to_owned()
+            if lts.starts_with("__ce__:") && lts.len() > 7 {
+                let sz_v: view str = lts[7..lts.len()]
+                let vname = escape_blood_ident(iname)
+                let civ = ctx.fresh_tmp("ceidx")
+                ctx.out.push_str("{\n")
+                ctx.indent += 1
+                ctx.push_line("let ${civ}: u64 = 0")
+                ctx.push_line("while ${civ} + ${sz_v} <= ${vname}.len() {")
+                ctx.indent += 1
+                ctx.write_indent()
+                ctx.out.push_str("let ")
+                emit_pat(mut ctx, ast, sema, pat)
+                ctx.out.push_str(" = ${vname}[${civ}..(${civ} + ${sz_v})]\n")
+                ctx.push_line("${civ} += ${sz_v}")
+                let pbinds: Vec<str> = []
+                collect_pat_bindings(ast, pat, mut pbinds)
+                let saved_locals = if pbinds.len() > 0 { clone_locals_map(ctx.locals) } else { Map.new<str, str>() }
+                if pbinds.len() > 0 { insert_pat_locals(mut ctx, pbinds) }
+                emit_block_contents(mut ctx, ast, sema, body)
+                if pbinds.len() > 0 { ctx.locals = saved_locals }
+                ctx.indent -= 1
+                ctx.push_line("}")
+                ctx.indent -= 1
+                ctx.write_indent()
+                ctx.out.push_byte('}')
+                return true
+            }
+        }
     }
     let has_enum = false
     let src_kind: IterSrcKind = .Normal
@@ -3156,4 +3250,39 @@ test "iter wave7b for-loop enumerate chars chunks_exact windows char_indices byt
     provide { std.sys.Host } {
         check_iter_e2e("wave7b_for_adapters", src) catch { std.sys.IoError { .. } => assert(false) }
     }
+}
+
+test "iter wave8a stored chunks_exact let remainder and for loop" {
+    let src = "fn f(bytes: &[u8]) { let chunk_iter = bytes.chunks_exact(4); let rem = chunk_iter.remainder(); for chunk in chunk_iter { let _ = chunk.len(); } let _ = rem.len(); }"
+    let ast = parse_rust(src)
+    let sema = analyze_ast(ast)
+    let ctx = EmitCtx.new(iter_test_opts())
+    let found_let = false
+    let found_rem = false
+    let found_for = false
+    for si in 0..ast.stmts.len() {
+        match ast.stmts[si].kind {
+            .Let { pat, ty: _, init, else_br: _ } => {
+                if !found_let {
+                    found_let = try_emit_chunks_exact_let(mut ctx, ast, sema, pat, init)
+                } else if !found_rem && init != NO_ID {
+                    if ast.exprs[init.to_u64()].kind is .MethodCall { receiver, method: _, turbofish: _, args: _ } {
+                        found_rem = try_emit_chunks_exact_remainder(mut ctx, ast, sema, receiver)
+                    }
+                }
+            }
+            .Expr { expr, has_semi: _ } => {
+                if expr != NO_ID && ast.exprs[expr.to_u64()].kind is .For { label: _, pat, iter, body } {
+                    found_for = try_emit_for_step_by(mut ctx, ast, sema, pat, iter, body)
+                }
+            }
+            _ => {}
+        }
+    }
+    let out = ctx.out.to_str() catch { std.Malformed => { assert(false); "" } }
+    assert(found_let)
+    assert(found_rem)
+    assert(found_for)
+    assert(out.contains("chunk_iter.len() % _cesize"))
+    assert(out.contains("chunk_iter[_ceidx"))
 }
