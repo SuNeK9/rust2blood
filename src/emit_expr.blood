@@ -3381,7 +3381,7 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
         "to_lowercase" | "to_ascii_lowercase" => {
             if args.len == 0 {
                 let rty = infer_expr_type(ast, sema, ctx.locals, receiver)
-                if rty == "u32" || rty == "char" || rty == "u8" || (mraw == "to_ascii_uppercase" && rty != "str") {
+                if rty == "u32" || rty == "char" || rty == "u8" || (mraw == "to_ascii_lowercase" && rty != "str") {
                     let ch = ctx.fresh_tmp("ch")
                     let lo_b = if rty == "u8" { "65u8" } else { "65u32" }
                     let hi_b = if rty == "u8" { "90u8" } else { "90u32" }
