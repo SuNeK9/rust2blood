@@ -1682,6 +1682,97 @@ priv fn ws_is_all_caps_const(name: str) -> bool {
     has_upper
 }
 
+priv fn ws_is_direct_noncopy_ty(raw: str) -> bool {
+    let t = raw.trim()
+    t == "str"
+        || t.contains("Vec<")
+        || t.contains("Map<")
+        || t.contains("Set<")
+        || t.contains("std.OrderedMap<")
+        || t.contains("std.VecDeque<")
+        || (t.starts_with("[") && t.ends_with("]") && !t.contains(";"))
+}
+
+priv fn ws_ty_refs_noncopy(raw: str, noncopy: Set<str>) -> bool {
+    if ws_is_direct_noncopy_ty(raw) {
+        return true
+    }
+    if noncopy.is_empty() {
+        return false
+    }
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let ch = raw.byte(i)
+        if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' {
+            let start = i
+            i += 1
+            while i < n {
+                let c2 = raw.byte(i)
+                if (c2 >= 'a' && c2 <= 'z') || (c2 >= 'A' && c2 <= 'Z') || (c2 >= '0' && c2 <= '9') || c2 == '_' {
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            let tok: view str = raw[start..i]
+            if noncopy.contains(tok) {
+                return true
+            }
+        } else {
+            i += 1
+        }
+    }
+    false
+}
+
+priv fn ws_propagate_noncopy_structs(mut seen: Set<str>, mut out: Vec<str>) {
+    let noncopy = Set.new<str>()
+    let pairs_s: Vec<str> = []
+    let pairs_t: Vec<str> = []
+    for i in 0..out.len() {
+        let entry = out[i]
+        let eq_p = entry.find("=") catch { NotFound => entry.len() }
+        if eq_p == 0 || eq_p + 1 >= entry.len() {
+            continue
+        }
+        if entry.starts_with("@noncopy:") && eq_p > 9 {
+            let sv: view str = entry[9..eq_p]
+            let _ = noncopy.insert(sv.to_owned())
+        } else if entry.starts_with("@field:") && eq_p > 7 {
+            let kv: view str = entry[7..eq_p]
+            let dot_p = kv.find(".") catch { NotFound => kv.len() }
+            if dot_p > 0 && dot_p < kv.len() {
+                let sv: view str = kv[0..dot_p]
+                let tv: view str = entry[(eq_p + 1)..entry.len()]
+                pairs_s.push(sv.to_owned())
+                pairs_t.push(tv.to_owned())
+            }
+        }
+    }
+    let changed = true
+    let iter: u64 = 0
+    while changed && iter < 8 {
+        changed = false
+        iter += 1
+        for i in 0..pairs_s.len() {
+            let sname = pairs_s[i]
+            if noncopy.contains(sname) {
+                continue
+            }
+            if ws_ty_refs_noncopy(pairs_t[i], noncopy) {
+                let _ = noncopy.insert(sname.clone())
+                let nkey = "@noncopy:${sname}"
+                if !seen.contains(nkey) {
+                    let _ = seen.insert(nkey.clone())
+                    out.push("${nkey}=1")
+                }
+                changed = true
+            }
+        }
+    }
+}
+
 priv fn ws_collect_fn_ret_types(sema: SemaResult, mut seen: Set<str>, mut out: Vec<str>) {
     for (fk, fsig) in sema.fn_sigs.entries() {
         if fsig.is_method || fk.is_empty() || seen.contains(fk) {
@@ -1699,6 +1790,26 @@ priv fn ws_collect_fn_ret_types(sema: SemaResult, mut seen: Set<str>, mut out: V
         if !msig.ret_type.is_empty() && msig.ret_type != "()" {
             let _ = seen.insert(mk.clone())
             out.push("${mk}=${msig.ret_type}")
+        }
+    }
+    for (sk, sinfo) in sema.structs.entries() {
+        if sk.is_empty() {
+            continue
+        }
+        for fi in 0..sinfo.fields.len() {
+            if fi >= sinfo.field_types.len() {
+                break
+            }
+            let fname = sinfo.fields[fi]
+            let fty = sinfo.field_types[fi].trim()
+            if fname.is_empty() || fty.is_empty() {
+                continue
+            }
+            let fkey = "@field:${sk}.${fname}"
+            if !seen.contains(fkey) {
+                let _ = seen.insert(fkey.clone())
+                out.push("${fkey}=${fty}")
+            }
         }
     }
 }
@@ -4987,6 +5098,7 @@ priv fn run_single_crate_into(
             }
         }
     }
+    ws_propagate_noncopy_structs(mut sc_fn_ret_seen, mut sc_fn_ret_types)
     let crate_t_opts = TranspileOptions {
         namespace_name: pkg_name.clone(),
         emit_tests: opts.emit_tests,
@@ -6540,6 +6652,7 @@ pub fn run_workspace(
                     }
                 }
             }
+            ws_propagate_noncopy_structs(mut fn_ret_seen, mut fn_ret_list)
             let mout = std.path.join(out_dir, mpkg)
             let self_local_defs: Vec<str> = []
             if crate_def_lists.get_view(mpkg) is .Some(sdl) {

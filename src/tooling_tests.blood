@@ -3402,3 +3402,70 @@ test "e2e wave 54b bridge verify &Struct params Option<Struct> and Result<Struct
         assert dts_src.contains("{ x: bigint; y: bigint } | null;")
     }
 }
+
+test "wave 55b ws_collect_fn_ret_types exports struct fields and propagates noncopy" {
+    let rs_a = """
+    pub struct u32x4(pub u32, pub u32, pub u32, pub u32);
+    pub struct Slice<'a> { pub bytes: &'a [u8] }
+    pub struct Pair { pub a: u32, pub b: u32 }
+    """
+    let rs_b = """
+    pub struct Input<'a> { pub value: Slice<'a> }
+    pub struct Holder { pub p: Pair, pub tag: u8 }
+    """
+    let ast_a = parse_rust(rs_a)
+    let sema_a = analyze_ast(ast_a)
+    let ast_b = parse_rust(rs_b)
+    let sema_b = analyze_ast(ast_b)
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    ws_collect_fn_ret_types(sema_a, mut seen, mut out)
+    ws_collect_fn_ret_types(sema_b, mut seen, mut out)
+    ws_propagate_noncopy_structs(mut seen, mut out)
+
+    assert ws_contains(out, "@field:u32x4.f0=u32")
+    assert ws_contains(out, "@field:u32x4.f1=u32")
+    assert ws_contains(out, "@field:u32x4.f2=u32")
+    assert ws_contains(out, "@field:u32x4.f3=u32")
+    assert ws_contains(out, "@field:Slice.bytes=[u8]")
+    assert ws_contains(out, "@field:Pair.a=u32")
+    assert ws_contains(out, "@field:Input.value=Slice")
+    assert ws_contains(out, "@noncopy:Slice=1")
+    assert ws_contains(out, "@noncopy:Input=1")
+    assert !ws_contains(out, "@noncopy:u32x4=1")
+    assert !ws_contains(out, "@noncopy:Pair=1")
+    assert !ws_contains(out, "@noncopy:Holder=1")
+}
+
+test "wave 55b ws_propagate_noncopy_structs handles Option and tuple wrapping" {
+    let seen = Set.new<str>()
+    let out: Vec<str> = [
+        "@field:Inner.name=str",
+        "@field:Mid.opt=Option<Inner>",
+        "@field:Outer.pair=(u32, Mid)",
+        "@field:Pure.x=i64",
+    ]
+    ws_propagate_noncopy_structs(mut seen, mut out)
+    assert ws_contains(out, "@noncopy:Inner=1")
+    assert ws_contains(out, "@noncopy:Mid=1")
+    assert ws_contains(out, "@noncopy:Outer=1")
+    assert !ws_contains(out, "@noncopy:Pure=1")
+}
+
+test "e2e wave 55b cross-file struct fields and noncopy propagate in workspace" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave55b_cross_file_structs"
+        let crate_dir = "${base}/crate"
+        let src_dir = "${crate_dir}/src"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(src_dir) catch { _ => {} }
+        std.sys.write_text("${crate_dir}/Cargo.toml", "[package]\nname = \"xstruct\"\nversion = \"0.1.0\"\nedition = \"2021\"\n") catch { _ => {} }
+        std.sys.write_text("${src_dir}/simd.rs", "pub struct u32x4(pub u32, pub u32, pub u32, pub u32);\n") catch { _ => {} }
+        std.sys.write_text("${src_dir}/slice.rs", "pub struct RawSlice<'a> { pub data: &'a [u8] }\n") catch { _ => {} }
+        std.sys.write_text("${src_dir}/lib.rs", "pub mod simd;\npub mod slice;\npub use simd::u32x4;\npub use slice::RawSlice;\npub struct Wrapper<'a> { pub inner: RawSlice<'a> }\npub fn rot0(v: u32x4, n: u32) -> u32 { v.0.rotate_left(n) }\n") catch { _ => {} }
+        let rc = run_cli(["workspace", crate_dir, out_dir.clone()])
+        assert rc == 0
+        let lib_blood = std.sys.Fs.read_text("${out_dir}/src/lib.blood") catch { _ => { assert false; return } }
+        assert lib_blood.contains("fn rot0(")
+    }
+}
