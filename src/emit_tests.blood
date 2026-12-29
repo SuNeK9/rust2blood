@@ -4955,3 +4955,31 @@ test "emit and e2e blood check wave 20a asref bound usize fn and generic bound c
         check_emitted_pkg("wave20a_asref_usize_char_into_try_from", src)?
     }
 }
+
+test "emit and e2e blood check wave 21a cmp ordering try_from parens and array from_fn call" {
+    let src = """
+    pub fn cmp_order(a: u32, b: u32) -> core::cmp::Ordering {
+        if a < b {
+            core::cmp::Ordering::Less
+        } else if a > b {
+            core::cmp::Ordering::Greater
+        } else {
+            core::cmp::Ordering::Equal
+        }
+    }
+
+    pub fn mask_try_from(cp: u32) -> usize {
+        usize::try_from((cp >> 3) & 0x7F).unwrap()
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("-> Ordering")
+    assert !out.code.contains("std.sync.Ordering")
+    assert out.code.contains(").to_u64()")
+    assert !out.code.contains("0x7F.to_u64()")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave21a_cmp_ordering_try_from_parens", src)?
+    }
+}

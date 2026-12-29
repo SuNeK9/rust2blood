@@ -969,6 +969,10 @@ priv fn EmitCtx.emit_type_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty
                     return
                 }
             }
+            if raw_path == "cmp::Ordering" || raw_path == "std::cmp::Ordering" || raw_path == "core::cmp::Ordering" {
+                ctx.out.push_str("Ordering")
+                return
+            }
             if raw_path == "Ordering" || raw_path == "atomic::Ordering"
                 || raw_path == "std::sync::atomic::Ordering" || raw_path == "core::sync::atomic::Ordering"
             {

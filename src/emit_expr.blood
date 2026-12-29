@@ -1020,7 +1020,17 @@ pub fn emit_expr(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32) {
                 ctx.out.push_str(escape_blood_ident(fraw))
             }
         }
-        .Call { callee, args } => emit_call(mut ctx, ast, sema, callee, args)
+        .Call { callee, args } => {
+            if callee != NO_ID && callee.to_u64() < ast.exprs.len() && ast.exprs[callee.to_u64()].kind is .Path { path: cp, .. } {
+                let cpr = span_str(ast.src, cp)
+                if cpr.ends_with("array::from_fn") || cpr.ends_with("from_fn") {
+                    if try_emit_iter_chain(mut ctx, ast, sema, expr_id) {
+                        return
+                    }
+                }
+            }
+            emit_call(mut ctx, ast, sema, callee, args)
+        }
         .MethodCall { receiver, method, turbofish: _, args } => {
             emit_method_call(mut ctx, ast, sema, expr_id, receiver, method, args)
         }
@@ -1698,6 +1708,7 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
     }
     if raw.starts_with("Ordering::") || raw.starts_with("atomic::Ordering::")
         || raw.starts_with("std::sync::atomic::Ordering::") || raw.starts_with("core::sync::atomic::Ordering::")
+        || raw.starts_with("cmp::Ordering::") || raw.starts_with("std::cmp::Ordering::") || raw.starts_with("core::cmp::Ordering::")
     {
         let variant = strip_self_prefix(raw)
         if variant == "Less" || variant == "Equal" || variant == "Greater" {
@@ -4594,11 +4605,14 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                             if !tprim.is_empty() {
                                 let a0 = ast.id_pool[ta.start.to_u64()]
                                 let a0_ty = infer_expr_type(ast, sema, ctx.locals, a0)
-                                emit_expr(mut ctx, ast, sema, a0)
                                 if a0_ty != tprim {
-                                    ctx.out.push_str(".to_")
+                                    ctx.out.push_byte('(')
+                                    emit_expr(mut ctx, ast, sema, a0)
+                                    ctx.out.push_str(").to_")
                                     ctx.out.push_str(tprim)
                                     ctx.out.push_str("()")
+                                } else {
+                                    emit_expr(mut ctx, ast, sema, a0)
                                 }
                                 return
                             }
