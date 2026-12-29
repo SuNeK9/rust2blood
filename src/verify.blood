@@ -263,9 +263,48 @@ pub fn sample_literal_for(ty: str, index: u64, edges: bool, mut rng: Rng) -> str
     "${n}${ty}"
 }
 
+priv fn verify_parse_arr_len(osz: str) -> u64 {
+    let cp = osz.find(":") catch { NotFound { .. } => return 0 }
+    if cp + 1 >= osz.len() { return 0 }
+    let lv: view str = osz[(cp + 1)..osz.len()]
+    let n: u64 = 0
+    for i in 0..lv.len() {
+        let ch = lv.byte(i)
+        if ch < '0' || ch > '9' { return 0 }
+        n = n * 10 + (ch - '0').to_u64()
+    }
+    n
+}
+
+priv fn verify_arr_orig_elem(osz: str) -> str {
+    if osz.contains("_usize:") { "usize" } else if osz.contains("_isize:") { "isize" } else { "" }
+}
+
+priv fn sample_fixed_array_literal(elem: str, n: u64, sample: u64, mut rng: Rng) -> str {
+    let out = std.bytes.Bytes.with_capacity(n * 8 + 4)
+    out.push_byte('[')
+    for i in 0..n {
+        if i > 0 { out.push_str(", ") }
+        out.push_str(sample_literal_for(elem, sample + i, false, mut rng))
+    }
+    out.push_byte(']')
+    verify_bytes_str(move out)
+}
+
 priv fn verify_result_suffixes_for(result_ty: str, orig_ret: str) -> (str, str) {
     if orig_ret == "char" {
         return (" as u32", "")
+    }
+    if orig_ret.starts_with("arr") && is_abi_vec_return(result_ty) {
+        let inner = abi_vec_inner(result_ty)
+        let orig_e = verify_arr_orig_elem(orig_ret)
+        if inner.starts_with("f") {
+            return (".iter().map(|v| v.to_bits()).collect::<Vec<_>>()", ".iter().map(|v| v.to_bits()).collect::<Vec<_>>()")
+        } else if !orig_e.is_empty() {
+            return (".iter().map(|&v| v as ${inner}).collect::<Vec<_>>()", "")
+        } else {
+            return (".to_vec()", "")
+        }
     }
     verify_result_suffixes(result_ty)
 }
@@ -616,6 +655,20 @@ priv fn emit_verify_main_body(
                             }
                         }
                         orig_args.push_str(verify_rust_struct_ctor(sname, sfs, leaf_exprs, is_ref_s, false))
+                    } else if f.args[j].orig_size.starts_with("mut_arr") {
+                        let osz = f.args[j].orig_size
+                        let elem = abi_slice_elem(aty)
+                        let alen = verify_parse_arr_len(osz)
+                        let orig_e = verify_arr_orig_elem(osz)
+                        let lit = sample_fixed_array_literal(elem, alen, s, mut rng)
+                        out.push_str("        let mut __bind_a${j} = (${lit}).to_vec();\n")
+                        if !orig_e.is_empty() {
+                            out.push_str("        let mut __orig_a${j}: [${orig_e}; ${alen}] = std::array::from_fn(|k| __bind_a${j}[k] as ${orig_e});\n")
+                        } else {
+                            out.push_str("        let mut __orig_a${j}: [${elem}; ${alen}] = std::array::from_fn(|k| __bind_a${j}[k]);\n")
+                        }
+                        orig_args.push_str("&mut __orig_a${j}")
+                        bind_args.push_str("&mut __bind_a${j}")
                     } else if is_abi_mut_slice(aty) {
                         let osz = f.args[j].orig_size
                         let lit = sample_int_vec_literal(abi_slice_elem(aty), s, mut rng)
@@ -642,6 +695,20 @@ priv fn emit_verify_main_body(
                         orig_args.push_u64(j)
                         bind_args.push_str("&mut __bind_a")
                         bind_args.push_u64(j)
+                    } else if f.args[j].orig_size.starts_with("arr") || f.args[j].orig_size.starts_with("ref_arr") {
+                        let osz = f.args[j].orig_size
+                        let is_ref = osz.starts_with("ref_arr")
+                        let elem = abi_slice_elem(aty)
+                        let alen = verify_parse_arr_len(osz)
+                        let orig_e = verify_arr_orig_elem(osz)
+                        let lit = sample_fixed_array_literal(elem, alen, s, mut rng)
+                        let ref_p = if is_ref { "&" } else { "" }
+                        if !orig_e.is_empty() {
+                            orig_args.push_str("${ref_p}std::array::from_fn::<${orig_e}, ${alen}, _>(|k| (${lit})[k] as ${orig_e})")
+                        } else {
+                            orig_args.push_str("${ref_p}${lit}")
+                        }
+                        bind_args.push_str("&${lit}")
                     } else {
                         let osz = f.args[j].orig_size
                         let lit = sample_literal_for(aty, s, opts.edges, mut rng)
@@ -734,16 +801,17 @@ priv fn emit_verify_main_body(
                                 out.push_str("                assert_eq!(__orig_s${j}.${acc_o}, __bind_s${j}_f${fi}, \"${f.name} mut struct arg ${j} field ${sfs[fi].name} sample ${s}\");\n")
                             }
                         }
-                    } else if is_abi_mut_slice(f.args[j].ty) {
+                    } else if f.args[j].orig_size.starts_with("mut_arr") || is_abi_mut_slice(f.args[j].ty) {
                         let elem = abi_slice_elem(f.args[j].ty)
                         let osz = f.args[j].orig_size
+                        let is_us_is = osz == "usize" || osz == "isize" || osz.contains("_usize:") || osz.contains("_isize:")
                         if elem == "f32" || elem == "f64" {
                             out.push_str("                assert_eq!(__orig_a")
                             out.push_u64(j)
                             out.push_str(".iter().map(|v| v.to_bits()).collect::<Vec<_>>(), __bind_a")
                             out.push_u64(j)
                             out.push_str(".iter().map(|v| v.to_bits()).collect::<Vec<_>>(), \"")
-                        } else if osz == "usize" || osz == "isize" {
+                        } else if is_us_is {
                             out.push_str("                assert_eq!(__orig_a")
                             out.push_u64(j)
                             out.push_str(".iter().map(|&v| v as ")
@@ -751,6 +819,8 @@ priv fn emit_verify_main_body(
                             out.push_str(").collect::<Vec<_>>(), __bind_a")
                             out.push_u64(j)
                             out.push_str(", \"")
+                        } else if osz.starts_with("mut_arr") {
+                            out.push_str("                assert_eq!(__orig_a${j}.as_slice(), __bind_a${j}.as_slice(), \"")
                         } else {
                             out.push_str("                assert_eq!(__orig_a")
                             out.push_u64(j)
@@ -854,6 +924,21 @@ priv fn emit_verify_main_body(
                         bind_args.push_str(iv)
                         bind_args.push_byte(')')
                     }
+                    continue
+                }
+                if osz.starts_with("arr") || osz.starts_with("ref_arr") {
+                    let is_ref = osz.starts_with("ref_arr")
+                    let elem = abi_slice_elem(aty)
+                    let alen = verify_parse_arr_len(osz)
+                    let orig_e = verify_arr_orig_elem(osz)
+                    let lit_a = sample_fixed_array_literal(elem, alen, s, mut rng)
+                    let ref_p = if is_ref { "&" } else { "" }
+                    if !orig_e.is_empty() {
+                        orig_args.push_str("${ref_p}std::array::from_fn::<${orig_e}, ${alen}, _>(|k| (${lit_a})[k] as ${orig_e})")
+                    } else {
+                        orig_args.push_str("${ref_p}${lit_a}")
+                    }
+                    bind_args.push_str("&${lit_a}")
                     continue
                 }
                 if osz == "vec" {

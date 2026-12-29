@@ -481,6 +481,10 @@ pub fn parse_abi_return_type(raw: str) -> str {
         }
         return ""
     }
+    let (ae, am, _, _) = parse_fixed_array_ty(norm)
+    if am == "val" && ae.len() > 0 {
+        return "Vec<${ae}>"
+    }
     ""
 }
 
@@ -1286,6 +1290,67 @@ priv fn bridge_strip_mut_ref(raw: str) -> str {
     ""
 }
 
+priv fn parse_fixed_array_ty(raw: str) -> (str, str, str, u64) {
+    let r = normalize_spaces(raw)
+    let mode = "val"
+    if r.starts_with("&") {
+        let mut_i = bridge_strip_mut_ref(r)
+        let imm_i = bridge_strip_imm_ref(r)
+        if !mut_i.is_empty() {
+            mode = "mut"
+            r = mut_i
+        } else if !imm_i.is_empty() {
+            mode = "ref"
+            r = imm_i
+        } else {
+            return ("", "", "", 0)
+        }
+    }
+    if !r.starts_with("[") || !r.ends_with("]") || r.len() < 5 {
+        return ("", "", "", 0)
+    }
+    let inner_v: view str = r[1..(r.len() - 1)]
+    let inner = inner_v.trim()
+    let semi = inner.find(";") catch { NotFound { .. } => return ("", "", "", 0) }
+    let elem_v: view str = inner[0..semi]
+    let len_v: view str = inner[(semi + 1)..inner.len()]
+    let elem_raw = elem_v.trim()
+    let len_str = len_v.trim()
+    if len_str.is_empty() || len_str.len() > 4 {
+        return ("", "", "", 0)
+    }
+    let n: u64 = 0
+    for i in 0..len_str.len() {
+        let ch = len_str.byte(i)
+        if ch < '0' || ch > '9' {
+            return ("", "", "", 0)
+        }
+        n = n * 10 + (ch - '0').to_u64()
+    }
+    if n == 0 || n > 1024 {
+        return ("", "", "", 0)
+    }
+    let elem_abi = normalize_abi_scalar_or_size(elem_raw)
+    if elem_abi.is_empty() {
+        return ("", "", "", 0)
+    }
+    let orig_e = if elem_raw == "usize" || elem_raw == "isize" { elem_raw } else { "" }
+    (elem_abi, mode, orig_e, n)
+}
+
+priv fn is_mut_arr_arg(arg: BridgeArg) -> bool {
+    arg.orig_size.starts_with("mut_arr")
+}
+
+priv fn has_mut_arr_arg(f: BridgeFn) -> bool {
+    for j in 0..f.args.len() {
+        if is_mut_arr_arg(f.args[j]) {
+            return true
+        }
+    }
+    false
+}
+
 priv fn is_mut_struct_arg(arg: BridgeArg) -> bool {
     arg.orig_size.starts_with("mut_struct:") && arg.struct_fields.len() > 0
 }
@@ -1311,6 +1376,9 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str, enums: Map<str
     if field.starts_with("mut ") {
         is_mut = true
         let rest: view str = field[4..field.len()]
+        field = rest.trim()
+    } else if !is_rust && field.starts_with("move ") {
+        let rest: view str = field[5..field.len()]
         field = rest.trim()
     }
     if !bridge_is_valid_id(field) {
@@ -1342,30 +1410,46 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str, enums: Map<str
             orig_size = "ref_struct:${ref_inner}"
             ty = "struct:${ref_inner}"
         } else {
-            if rnorm == "usize" || rnorm == "&[usize]" || rnorm == "&mut [usize]" {
-                orig_size = "usize"
-            } else if rnorm == "isize" || rnorm == "&[isize]" || rnorm == "&mut [isize]" {
-                orig_size = "isize"
-            } else if rnorm == "char" {
-                orig_size = "char"
-            } else if rnorm == "String" {
-                orig_size = "string"
-            } else if rnorm.starts_with("Option<") && rnorm.ends_with(">") && rnorm.len() > 8 {
-                let ev: view str = rnorm[7..(rnorm.len() - 1)]
-                let elem = ev.trim()
-                if elem == "usize" { orig_size = "opt_usize" }
-                else if elem == "isize" { orig_size = "opt_isize" }
-                else { orig_size = "opt" }
-            } else if rnorm.starts_with("Vec<") && rnorm.ends_with(">") && rnorm.len() > 5 {
-                let ev: view str = rnorm[4..(rnorm.len() - 1)]
-                let elem = ev.trim()
-                if elem == "usize" { orig_size = "vec_usize" }
-                else if elem == "isize" { orig_size = "vec_isize" }
-                else { orig_size = "vec" }
-            }
-            ty = rust_to_abi_type(rhs_raw)
-            if is_abi_mut_slice(ty) {
-                is_mut = true
+            let (ae, am, aorig, alen) = parse_fixed_array_ty(rnorm)
+            if am.len() > 0 && ae.len() > 0 {
+                let sfx = if aorig == "usize" { "_usize" } else if aorig == "isize" { "_isize" } else { "" }
+                if am == "mut" {
+                    is_mut = true
+                    orig_size = "mut_arr${sfx}:${alen}"
+                    ty = "mut [${ae}]"
+                } else if am == "ref" {
+                    orig_size = "ref_arr${sfx}:${alen}"
+                    ty = "[${ae}]"
+                } else {
+                    orig_size = "arr${sfx}:${alen}"
+                    ty = "[${ae}]"
+                }
+            } else {
+                if rnorm == "usize" || rnorm == "&[usize]" || rnorm == "&mut [usize]" {
+                    orig_size = "usize"
+                } else if rnorm == "isize" || rnorm == "&[isize]" || rnorm == "&mut [isize]" {
+                    orig_size = "isize"
+                } else if rnorm == "char" {
+                    orig_size = "char"
+                } else if rnorm == "String" {
+                    orig_size = "string"
+                } else if rnorm.starts_with("Option<") && rnorm.ends_with(">") && rnorm.len() > 8 {
+                    let ev: view str = rnorm[7..(rnorm.len() - 1)]
+                    let elem = ev.trim()
+                    if elem == "usize" { orig_size = "opt_usize" }
+                    else if elem == "isize" { orig_size = "opt_isize" }
+                    else { orig_size = "opt" }
+                } else if rnorm.starts_with("Vec<") && rnorm.ends_with(">") && rnorm.len() > 5 {
+                    let ev: view str = rnorm[4..(rnorm.len() - 1)]
+                    let elem = ev.trim()
+                    if elem == "usize" { orig_size = "vec_usize" }
+                    else if elem == "isize" { orig_size = "vec_isize" }
+                    else { orig_size = "vec" }
+                }
+                ty = rust_to_abi_type(rhs_raw)
+                if is_abi_mut_slice(ty) {
+                    is_mut = true
+                }
             }
         }
     } else {
@@ -1378,6 +1462,18 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str, enums: Map<str
             for si in 0..sfs.len() { struct_fs.push(sfs[si].clone()) }
             orig_size = if is_mut { "mut_struct:${norm}" } else { "struct:${norm}" }
             ty = "struct:${norm}"
+        } else if norm.starts_with("Vec<") && norm.ends_with(">") && norm.len() > 5 {
+            let ev: view str = norm[4..(norm.len() - 1)]
+            let elem = normalize_abi_scalar_or_size(ev.trim())
+            if !elem.is_empty() {
+                if is_mut {
+                    orig_size = "mut_arr:0"
+                    ty = "mut [${elem}]"
+                } else {
+                    orig_size = "vec"
+                    ty = "[${elem}]"
+                }
+            }
         } else if is_mut {
             if is_abi_mut_slice("mut ${norm}") {
                 ty = "mut ${norm}"
@@ -1499,8 +1595,15 @@ priv fn parse_pub_fn_line(line: str, is_rust: bool, enums: Map<str, Vec<str>>, s
             ret_ty = "Result<struct:${sname}, ${err_ty}>"
         }
     } else {
-        orig_ret = if ret_norm == "char" { "char" } else { "" }
-        ret_ty = parse_abi_return_type(ret_raw)
+        let (rae, ram, raorig, ralen) = parse_fixed_array_ty(ret_norm)
+        if ram == "val" && rae.len() > 0 {
+            let sfx = if raorig == "usize" { "_usize" } else if raorig == "isize" { "_isize" } else { "" }
+            orig_ret = "arr${sfx}:${ralen}"
+            ret_ty = "Vec<${rae}>"
+        } else {
+            orig_ret = if ret_norm == "char" { "char" } else { "" }
+            ret_ty = parse_abi_return_type(ret_raw)
+        }
     }
     if ret_ty.len() == 0 {
         return .None
@@ -1803,10 +1906,12 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
             if i > 0 {
                 call_buf.push_str(", ")
             }
-            if is_abi_mut_slice(f.args[i].ty) {
+            if is_abi_mut_slice(f.args[i].ty) && !is_mut_arr_arg(f.args[i]) {
                 call_buf.push_str("mut ")
             }
-            if f.args[i].ty == "str" {
+            if is_mut_arr_arg(f.args[i]) {
+                call_buf.push_str("mut _mv${i}")
+            } else if f.args[i].ty == "str" {
                 call_buf.push_str("(std.text.from_utf8_slice(x")
                 call_buf.push_u64(i)
                 call_buf.push_str(") catch { std.Malformed { .. } => \"\" })")
@@ -1842,7 +1947,7 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
                     call_buf.push_str(evs[ei])
                 }
                 call_buf.push_str(" })")
-            } else if f.args[i].orig_size.starts_with("vec") {
+            } else if f.args[i].orig_size.starts_with("vec") || f.args[i].orig_size.starts_with("arr") || f.args[i].orig_size.starts_with("ref_arr") {
                 call_buf.push_byte('x')
                 call_buf.push_u64(i)
                 call_buf.push_str(".to_vec()")
@@ -1853,7 +1958,7 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
         }
         call_buf.push_byte(')')
         let call_str = bridge_bytes_str(move call_buf)
-        let has_ms = has_mut_struct_arg(f)
+        let has_ms = has_mut_struct_arg(f) || has_mut_arr_arg(f)
         if f.has_needs {
             out.push_str("provide { BaFfi } {\n        ")
         }
@@ -1866,6 +1971,8 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
                     out.push_str("let _ms${mi} = ")
                     push_blood_struct_ctor(mut out, ms_name, sfs, mi, true)
                     out.push_str("\n    ")
+                } else if is_mut_arr_arg(f.args[mi]) {
+                    out.push_str("let _mv${mi} = x${mi}.to_vec()\n    ")
                 }
             }
             out.push_str("let _ret = {\n    ")
@@ -1983,6 +2090,9 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
                         push_struct_field_from_blood(mut out, sfs[fi], "_ms${mi}.${bridge_sf_access(sfs[fi])}")
                         out.push_str(" }\n")
                     }
+                } else if is_mut_arr_arg(f.args[mi]) {
+                    out.push_str("    let _mn${mi} = if _mv${mi}.len() < x${mi}.len() { _mv${mi}.len() } else { x${mi}.len() }\n")
+                    out.push_str("    for _mi${mi} in 0.._mn${mi} { x${mi}[_mi${mi}] = _mv${mi}[_mi${mi}] }\n")
                 }
             }
             out.push_str("    _ret")
