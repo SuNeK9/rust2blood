@@ -13,6 +13,7 @@ priv enum IterStageKind {
     SkipWhile { closure: u32 }
     Zip { other: u32 }
     Chain { other: u32 }
+    Cycle
     Rev
     StepBy { step: u32 }
 }
@@ -59,7 +60,7 @@ priv fn is_iter_chain_expr(ast: Ast, expr_id: u32) -> bool {
                     | "lines" | "split" | "split_whitespace" | "chunks" | "chunks_exact" | "windows"
                     | "copied" | "cloned" | "by_ref" | "fuse"
                     | "filter" | "filter_map" | "flat_map" | "map" | "enumerate"
-                    | "take" | "take_while" | "skip" | "skip_while" | "zip" | "chain" | "rev" | "step_by" => true
+                    | "take" | "take_while" | "skip" | "skip_while" | "zip" | "chain" | "cycle" | "rev" | "step_by" => true
                     _ => false
                 }
             }
@@ -117,6 +118,15 @@ pub fn try_emit_iter_chain_typed(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, e
     }
     let (found_source, source_expr, src_kind, stages) = collect_iter_chain(ast, receiver)
     if !found_source || source_expr == NO_ID {
+        return false
+    }
+    let has_cycle = false
+    let has_take = false
+    for st in stages {
+        if st is .Cycle { has_cycle = true }
+        if st is .Take { count: _ } { has_take = true }
+    }
+    if has_cycle && !has_take {
         return false
     }
     let chain = IterChain {
@@ -256,6 +266,8 @@ priv fn collect_iter_chain(ast: Ast, start_expr: u32) -> (bool, u32, IterSrcKind
                     stages_rev.push(IterStageKind.Zip { other: ast.id_pool[margs.start.to_u64()] })
                 } else if m == "chain" && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
                     stages_rev.push(IterStageKind.Chain { other: ast.id_pool[margs.start.to_u64()] })
+                } else if m == "cycle" && margs.len == 0 {
+                    stages_rev.push(IterStageKind.Cycle)
                 } else if m == "rev" {
                     stages_rev.push(IterStageKind.Rev)
                 } else if m == "step_by" && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
@@ -1443,7 +1455,9 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
     let last_transform_idx: i64 = -1
     let zip_count: u64 = 0
     let has_chain = false
+    let has_cycle = false
     let chain_other_id = NO_ID
+    let take_end_var = ctx.fresh_tmp("tend")
     let sw_vars: Vec<str> = []
     for si in 0..chain.stages.len() {
         let st = chain.stages[si]
@@ -1470,6 +1484,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                 has_chain = true
                 chain_other_id = other
             }
+            .Cycle => has_cycle = true
             .Take { count } => {
                 has_take = true
                 take_expr = count
@@ -1706,6 +1721,14 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
     }
     if has_take {
         ctx.push_line("let ${taken_var}: u64 = 0")
+        if has_cycle {
+            ctx.write_indent()
+            ctx.out.push_str("let ${take_end_var}: u64 = ")
+            emit_expr(mut ctx, ast, sema, take_expr)
+            ctx.out.push_byte('\n')
+            ctx.push_line("while ${taken_var} < ${take_end_var} {")
+            ctx.indent += 1
+        }
     }
     if direct_range_step {
         range_step_var = ctx.fresh_tmp("step")
@@ -2157,7 +2180,11 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         ctx.out.push_str("if ")
         ctx.out.push_str(taken_var)
         ctx.out.push_str(" >= ")
-        emit_expr(mut ctx, ast, sema, take_expr)
+        if has_cycle {
+            ctx.out.push_str(take_end_var)
+        } else {
+            emit_expr(mut ctx, ast, sema, take_expr)
+        }
         ctx.out.push_str(" { break }\n")
         ctx.push_line("${taken_var} += 1")
     }
@@ -2380,6 +2407,11 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
 
     ctx.indent -= 1
     ctx.push_line("}")
+
+    if has_cycle && has_take {
+        ctx.indent -= 1
+        ctx.push_line("}")
+    }
 
     if chain.terminal == "try_fold" {
         if try_fold_is_result {
@@ -3374,5 +3406,28 @@ test "iter wave10a range collect turbofish Vec<usize> matches elem type e2e" {
     """
     provide { std.sys.Host } {
         check_iter_e2e("wave10a_range_collect_turbofish", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave11 cycle take over range slice and bytes e2e" {
+    let src = """
+    pub fn lz4_cycle_bytes() -> Vec<u8> {
+        let first: Vec<u8> = (0u8..255).cycle().take(100 + 12).collect();
+        first
+    }
+
+    pub fn cycle_slice_sum(xs: &[i64], n: usize) -> i64 {
+        xs.iter().copied().cycle().take(n).sum()
+    }
+
+    pub fn cycle_str_bytes(s: &str, n: usize) -> Vec<u8> {
+        s.bytes().cycle().take(n).collect()
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(!out.code.contains(".cycle("))
+    assert(out.code.contains("while _taken_"))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave11_cycle_take", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }
