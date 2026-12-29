@@ -801,6 +801,45 @@ pub fn replace_self_ty(s: str, self_ty: str) -> str {
     out.to_str() catch { std.Malformed => s.clone() }
 }
 
+priv fn replace_ident_word(s: str, word: str, repl: str) -> str {
+    if word.is_empty() || !s.contains(word) {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16)
+    let n = s.len()
+    let wn = word.len()
+    let i: u64 = 0
+    while i < n {
+        if i + wn <= n {
+            let match_w = true
+            for j in 0..wn {
+                if s.byte(i + j) != word.byte(j) {
+                    match_w = false
+                    break
+                }
+            }
+            if match_w {
+                let prev_id = if i > 0 {
+                    let pb = s.byte(i - 1)
+                    (pb >= 'a' && pb <= 'z') || (pb >= 'A' && pb <= 'Z') || (pb >= '0' && pb <= '9') || pb == '_'
+                } else { false }
+                let next_id = if i + wn < n {
+                    let nb = s.byte(i + wn)
+                    (nb >= 'a' && nb <= 'z') || (nb >= 'A' && nb <= 'Z') || (nb >= '0' && nb <= '9') || nb == '_'
+                } else { false }
+                if !prev_id && !next_id {
+                    out.push_str(repl)
+                    i += wn
+                    continue
+                }
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.to_str() catch { std.Malformed => s.clone() }
+}
+
 priv fn is_const_generic_ast_ty(ast: Ast, ty_id: u32) -> bool {
     if ty_id == NO_ID || ty_id.to_u64() >= ast.tys.len() {
         return false
@@ -2700,7 +2739,7 @@ priv fn seed_param_locals(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, params: 
                 } else if bty == "Self" && !self_ty.is_empty() {
                     self_ty.clone()
                 } else {
-                    bty
+                    qualify_dep_ident(ctx, replace_self_ty(subst_impl_assoc_types(ctx, expand_generic_type_aliases(ctx, strip_lifetimes_in_bound(bty))), self_ty))
                 }
                 if !raw.is_empty() && raw != "_" {
                     ctx.locals.insert(raw, final_ty)
@@ -2881,7 +2920,7 @@ priv fn emit_param_list(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, params: Id
                 } else {
                     false
                 }
-                if !is_param_mut(ast, p) && !is_ref && !is_copy_type(sema, final_ty) && (final_ty == ctx.current_fn_ret || (!raw.is_empty() && ctx.current_fn_body != NO_ID && (expr_moves_param_into_insert(ast, ctx.current_fn_body, raw) || (final_ty.starts_with("Vec<") && expr_moves_for_elem_into_insert(ast, ctx.current_fn_body, raw))))) {
+                if !is_param_mut(ast, p) && !is_ref && !is_copy_type(sema, final_ty) && (final_ty == ctx.current_fn_ret || (!raw.is_empty() && ctx.current_fn_body != NO_ID && (expr_moves_param_into_insert(ast, ctx.current_fn_body, raw) || (final_ty.starts_with("Vec<") && expr_moves_for_elem_into_insert(ast, ctx.current_fn_body, raw)) || expr_moves_param_in_cursor_walk(ast, ctx.current_fn_body, raw)))) {
                     ctx.out.push_str("move ")
                 }
                 ctx.out.push_str(pname)
@@ -3738,6 +3777,14 @@ priv fn emit_merged_generics(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, owner
             }
             let name = span_str(ast.src, gp.name)
             if ctx.fn_bound_substs.contains_str(name) { continue }
+            if ctx.current_fn_body != NO_ID && gp.bounds.start < gp.bounds.end {
+                let gb_add = span_str(ast.src, gp.bounds)
+                if gb_add.contains("Add<Output = ${name}>") || gb_add.contains("Add<Output=${name}>") {
+                    if span_str(ast.src, ast.exprs[ctx.current_fn_body.to_u64()].span).contains(" + ") {
+                        continue
+                    }
+                }
+            }
             let ename = escape_blood_ident(name)
             if seen.contains(ename) { continue }
             let _ = seen.insert(ename.clone())
@@ -3813,6 +3860,18 @@ priv fn emit_merged_generics(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, owner
                             }
                         }
                     }
+                }
+            }
+            if ctx.current_fn_body != NO_ID && expr_uses_entry_cursor_walk(ast, ctx.current_fn_body) {
+                if !seen_vp.contains("std.Storable") && !seen_vp.contains("Storable") {
+                    let _ = seen_vp.insert("std.Storable")
+                    valid_parts.push("std.Storable")
+                }
+            }
+            if ctx.current_fn_body != NO_ID && expr_uses_map_get_cursor_walk(ast, ctx.current_fn_body) {
+                if !seen_vp.contains("Clone") && !seen_vp.contains("std.Clone") {
+                    let _ = seen_vp.insert("Clone")
+                    valid_parts.push("Clone")
                 }
             }
             if !valid_parts.is_empty() {
@@ -4433,6 +4492,26 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
             }
         }
         let hdr_tail = std.mem.replace(mut ctx.out, saved_hdr_tail).to_str() catch { std.Malformed => "" }
+        if fn_d.body != NO_ID {
+            let body_txt_add = span_str(ast.src, ast.exprs[fn_d.body.to_u64()].span)
+            if body_txt_add.contains(" + ") {
+                for gi_a in 0..fn_d.generics.len {
+                    let gidx_a = (fn_d.generics.start + gi_a).to_u64()
+                    if gidx_a >= ast.id_pool.len() { continue }
+                    let gid_a = ast.id_pool[gidx_a]
+                    if gid_a.to_u64() >= ast.generic_params.len() { continue }
+                    let gp_a = ast.generic_params[gid_a.to_u64()]
+                    if gp_a.is_const || gp_a.bounds.start >= gp_a.bounds.end { continue }
+                    let gnm_a = span_str(ast.src, gp_a.name)
+                    let gb_a = span_str(ast.src, gp_a.bounds)
+                    if !gnm_a.is_empty() && (gb_a.contains("Add<Output = ${gnm_a}>") || gb_a.contains("Add<Output=${gnm_a}>")) {
+                        hdr_params = replace_ident_word(hdr_params, gnm_a, "u64")
+                        hdr_tail = replace_ident_word(hdr_tail, gnm_a, "u64")
+                        rendered_body = replace_ident_word(rendered_body, gnm_a, "u64")
+                    }
+                }
+            }
+        }
 
         if !cursor_decls.is_empty() {
             // Emit `<name>__cur(..., mut _co_N: u64)` so same-file callers observe `&mut &[T]` advances.

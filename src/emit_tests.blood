@@ -6448,6 +6448,115 @@ test "emit wave 51a ord eq hash impl fn where merge pop_first and map index for"
     assert out.parse_errors.is_empty()
     assert out.code.contains("T.ins<K: Default + Eq + Hash, V: Default>")
     assert out.code.contains("add_edge<V: Ord + Eq + Hash + Copy")
-    assert out.code.contains(".items_view()")
-    assert out.code.contains(".get_view(")
+    assert out.code.contains(".items()")
+    assert out.code.contains(".get_cloned(")
+}
+
+test "emit and e2e blood test wave 52a trie cursor walk and dijkstra ordered map" {
+    let src = """
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+    use std::hash::Hash;
+    use std::ops::Add;
+
+    #[derive(Default)]
+    struct Node<Key: Default, Type: Default> {
+        children: HashMap<Key, Node<Key, Type>>,
+        value: Option<Type>,
+    }
+
+    #[derive(Default)]
+    pub struct Trie<Key, Type>
+    where
+        Key: Default + Eq + Hash,
+        Type: Default,
+    {
+        root: Node<Key, Type>,
+    }
+
+    impl<Key, Type> Trie<Key, Type>
+    where
+        Key: Default + Eq + Hash,
+        Type: Default,
+    {
+        pub fn new() -> Self { Self { root: Node::default() } }
+        pub fn insert(&mut self, key: impl IntoIterator<Item = Key>, value: Type)
+        where Key: Eq + Hash {
+            let mut node = &mut self.root;
+            for c in key {
+                node = node.children.entry(c).or_default();
+            }
+            node.value = Some(value);
+        }
+        pub fn get(&self, key: impl IntoIterator<Item = Key>) -> Option<&Type>
+        where Key: Eq + Hash {
+            let mut node = &self.root;
+            for c in key {
+                node = node.children.get(&c)?;
+            }
+            node.value.as_ref()
+        }
+    }
+
+    type Graph<V, E> = BTreeMap<V, BTreeMap<V, E>>;
+
+    pub fn dijkstra<V: Ord + Copy, E: Ord + Copy + Add<Output = E>>(
+        graph: &Graph<V, E>,
+        start: V,
+    ) -> BTreeMap<V, Option<(V, E)>> {
+        let mut ans = BTreeMap::new();
+        let mut prio = BTreeSet::new();
+        ans.insert(start, None);
+        for (new, weight) in &graph[&start] {
+            ans.insert(*new, Some((start, *weight)));
+            prio.insert((*weight, *new));
+        }
+        while let Some((path_weight, vertex)) = prio.pop_first() {
+            for (next, weight) in &graph[&vertex] {
+                let new_weight = path_weight + *weight;
+                match ans.get(next) {
+                    Some(Some((_, dist_next))) if new_weight >= *dist_next => {}
+                    Some(None) => {}
+                    _ => {
+                        if let Some(Some((_, prev_weight))) = ans.insert(*next, Some((vertex, new_weight))) {
+                            prio.remove(&(prev_weight, *next));
+                        }
+                        prio.insert((new_weight, *next));
+                    }
+                }
+            }
+        }
+        ans
+    }
+
+    fn add_edge<V: Ord + Copy, E: Ord>(graph: &mut Graph<V, E>, v1: V, v2: V, c: E) {
+        graph.entry(v1).or_default().insert(v2, c);
+        graph.entry(v2).or_default();
+    }
+
+    #[test]
+    fn t_wave52a() {
+        let mut trie = Trie::new();
+        trie.insert(vec![1, 2, 3], 7);
+        assert_eq!(trie.get(vec![1, 2, 3]), Some(&7));
+        assert_eq!(trie.get(vec![1, 2]), None);
+        let mut graph = BTreeMap::new();
+        add_edge(&mut graph, 'a', 'c', 12);
+        add_edge(&mut graph, 'c', 'd', 32);
+        let mut dists_a = BTreeMap::new();
+        dists_a.insert('a', None);
+        dists_a.insert('c', Some(('a', 12)));
+        dists_a.insert('d', Some(('c', 44)));
+        assert_eq!(dijkstra(&graph, 'a'), dists_a);
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("std.mem.take(mut val.root)")
+    assert out.code.contains("ans.replace(")
+    assert out.code.contains("graph.remove(")
+    assert out.code.contains("prio.items()")
+    assert out.code.contains("let trie: Trie<i32, i32> = Trie.new()")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave52a_trie_dijkstra", src)?
+    }
 }

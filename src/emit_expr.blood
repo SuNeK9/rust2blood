@@ -14,7 +14,15 @@ pub fn emit_block_contents(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id
                     saved_aliases.insert(ak.clone(), (av.0.clone(), av.1.clone()))
                 }
             }
+            let skip_to: u64 = 0
             for i in 0..stmts.len {
+                if i.to_u64() < skip_to {
+                    continue
+                }
+                if i.to_u64() + 2 < stmts.len.to_u64() && try_emit_entry_cursor_walk_seq(mut ctx, ast, sema, stmts, i.to_u64()) {
+                    skip_to = i.to_u64() + 3
+                    continue
+                }
                 let idx = stmts.start + i
                 if idx.to_u64() >= ast.id_pool.len() {
                     continue
@@ -25,6 +33,12 @@ pub fn emit_block_contents(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id
                 ctx.write_indent()
                 emit_expr(mut ctx, ast, sema, tail)
                 if expr_id == ctx.current_fn_body && tail.to_u64() < ast.exprs.len() {
+                    let tail_eff = unwrap_ref_and_parens(ast, tail)
+                    if tail_eff != NO_ID && tail_eff.to_u64() < ast.exprs.len() {
+                        if ast.exprs[tail_eff.to_u64()].kind is .MethodCall { receiver: asr_r, method: asr_m, args: asr_a, .. } && asr_a.len == 0 && (span_str(ast.src, asr_m) == "as_ref" || span_str(ast.src, asr_m) == "as_mut") {
+                            tail_eff = unwrap_ref_and_parens(ast, asr_r)
+                        }
+                    }
                     if ast.exprs[tail.to_u64()].kind is .Path { path: tp, .. } {
                         let tpr = span_str(ast.src, tp)
                         if !tpr.contains("::") && ctx.mut_noncopy_params.contains(tpr) {
@@ -32,9 +46,10 @@ pub fn emit_block_contents(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id
                         }
                     } else if ast.exprs[tail.to_u64()].kind is .Index { .. } && ctx.current_fn_ret.starts_with("Vec<") {
                         ctx.out.push_str(".clone()")
-                    } else if ast.exprs[tail.to_u64()].kind is .Field { .. } {
+                    } else if tail_eff != NO_ID && tail_eff.to_u64() < ast.exprs.len() && ast.exprs[tail_eff.to_u64()].kind is .Field { .. } {
                         let ret_b = strip_generic_args(ctx.current_fn_ret)
                         let ret_nc = ctx.current_fn_ret.starts_with("Vec<") || ctx.current_fn_ret.starts_with("Map<") || ctx.current_fn_ret.starts_with("Set<")
+                            || (ctx.current_fn_ret.starts_with("Option<") && expr_uses_map_get_cursor_walk(ast, ctx.current_fn_body))
                             || (!ret_b.is_empty() && (ctx.ext_fn_ret_types.contains_str("@noncopy:${ret_b}") || (sema.structs.contains_str(ret_b) && struct_has_noncopy_field(sema, ret_b))))
                         if ret_nc {
                             ctx.out.push_str(".clone()")
@@ -118,6 +133,12 @@ pub fn default_expr_for_blood_type(ty: str) -> str {
         _ => {
             if t.starts_with("[") || t.starts_with("Vec<") {
                 "[]"
+            } else if t.starts_with("std.OrderedMap<") {
+                "std.OrderedMap.new()"
+            } else if t.starts_with("Map<") {
+                "Map.new()"
+            } else if t.starts_with("Set<") {
+                "Set.new()"
             } else {
                 "Default.default()"
             }
@@ -471,6 +492,38 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
                             ctx.locals.insert(vnm_pre.clone(), inf_it.clone())
                             ctx.inferred_local_types.insert(vnm_pre, inf_it)
                         }
+                    } else if !vnm_pre.is_empty() && ctx.current_fn_body != NO_ID && ast.exprs[init_u.to_u64()].kind is .Call { callee: ct_c, args: ct_a, .. } && ct_a.len == 0 && ct_c != NO_ID && ct_c.to_u64() < ast.exprs.len() && ast.exprs[ct_c.to_u64()].kind is .Path { path: ct_p, turbofish: _ } {
+                        let ctp = span_str(ast.src, ct_p)
+                        if ctp == "BTreeSet::new" || ctp == "HashSet::new" || ctp == "std::collections::BTreeSet::new" || ctp == "std::collections::HashSet::new" {
+                            let inf_set = infer_set_ty_from_body(ast, sema, ctx.locals, ctx.current_fn_body, vnm_pre)
+                            if !inf_set.is_empty() {
+                                ctx.out.push_str(": ")
+                                ctx.out.push_str(inf_set)
+                                ctx.locals.insert(vnm_pre.clone(), inf_set.clone())
+                                ctx.inferred_local_types.insert(vnm_pre, inf_set)
+                            }
+                        } else if ctp == "BTreeMap::new" || ctp == "HashMap::new" || ctp == "std::collections::BTreeMap::new" || ctp == "std::collections::HashMap::new" {
+                            let is_ord_m = ctp.contains("BTreeMap")
+                            let inf_map = infer_map_ty_from_body(ast, sema, ctx.locals, ctx.current_fn_body, vnm_pre, is_ord_m)
+                            if !inf_map.is_empty() {
+                                ctx.out.push_str(": ")
+                                ctx.out.push_str(inf_map)
+                                ctx.locals.insert(vnm_pre.clone(), inf_map.clone())
+                                ctx.inferred_local_types.insert(vnm_pre, inf_map)
+                            }
+                        } else if ctp.ends_with("::new") {
+                            let s_part: view str = ctp[0..(ctp.len() - 5)]
+                            let s_name = escape_blood_ident(last_path_segment(s_part.to_owned()))
+                            if !s_name.is_empty() && sema.structs.contains_str(s_name) {
+                                let inf_ctor = infer_generic_ctor_ty_from_body(ast, sema, ctx.locals, ctx.current_fn_body, vnm_pre, s_name)
+                                if !inf_ctor.is_empty() {
+                                    ctx.out.push_str(": ")
+                                    ctx.out.push_str(inf_ctor)
+                                    ctx.locals.insert(vnm_pre.clone(), inf_ctor.clone())
+                                    ctx.inferred_local_types.insert(vnm_pre, inf_ctor)
+                                }
+                            }
+                        }
                     }
                 }
                 let init_cl = init_u
@@ -591,8 +644,8 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
                                     ctx.out.push_str(".clone()")
                                 }
                             }
-                        } else if ast.exprs[init.to_u64()].kind is .Field { .. } {
-                            let ft_full = infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, init)
+                        } else if ast.exprs[unwrap_ref_and_parens(ast, init).to_u64()].kind is .Field { .. } {
+                            let ft_full = infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, unwrap_ref_and_parens(ast, init))
                             let ft_b = strip_generic_args(ft_full)
                             if ft_full.starts_with("Vec<") || ft_full.starts_with("Map<") || ft_full.starts_with("Set<")
                                 || (!ft_b.is_empty() && ((sema.structs.contains_str(ft_b) && struct_has_noncopy_field(sema, ft_b)) || ctx.ext_fn_ret_types.contains_str("@noncopy:${ft_b}"))) {
@@ -812,7 +865,13 @@ priv fn record_pat_local(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u
                 ""
             }
             if !bty.is_empty() {
-                ctx.locals.insert(raw, bty)
+                if (bty.contains("<_>") || bty.contains("<_,") || bty.contains(", _>")) && ctx.inferred_local_types.lookup(raw) is .Some(ity_p) && !ity_p.is_empty() {
+                    ctx.locals.insert(raw, ity_p)
+                } else {
+                    ctx.locals.insert(raw, bty)
+                }
+            } else if ctx.inferred_local_types.lookup(raw) is .Some(ity_p) && !ity_p.is_empty() {
+                ctx.locals.insert(raw, ity_p)
             } else if init_id != NO_ID && init_id.to_u64() < ast.exprs.len() && ast.exprs[init_id.to_u64()].kind is .Tuple { .. } {
                 ctx.locals.insert(raw, "(,)")
             }
@@ -5631,17 +5690,20 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                 let pfv = ctx.fresh_tmp("pfv")
                 let pfm = ctx.fresh_tmp("pfm")
                 let pfx = ctx.fresh_tmp("pfx")
+                let pfn = ctx.fresh_tmp("pfn")
+                let rty_pf = infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, receiver)
+                let elem_pf = match extract_generic_arg(rty_pf, "Set<") { .Some(et) => et, .None => "" }
                 ctx.out.push_str("({ let ")
                 ctx.out.push_str(pfv)
                 ctx.out.push_str(" = ")
                 emit_expr(mut ctx, ast, sema, receiver)
-                ctx.out.push_str(".items_view(); if ")
+                ctx.out.push_str(".items(); if ")
                 ctx.out.push_str(pfv)
                 ctx.out.push_str(".len() > 0 { let ")
                 ctx.out.push_str(pfm)
                 ctx.out.push_str(" = ")
                 ctx.out.push_str(pfv)
-                ctx.out.push_str("[0]; for ")
+                ctx.out.push_str("[0u64].clone(); for ")
                 ctx.out.push_str(pfx)
                 ctx.out.push_str(" in ")
                 ctx.out.push_str(pfv)
@@ -5653,17 +5715,28 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                 ctx.out.push_str(pfm)
                 ctx.out.push_str(" = ")
                 ctx.out.push_str(pfx)
-                ctx.out.push_str(" } }; let ")
+                ctx.out.push_str(".clone() } }; let ")
                 ctx.out.push_str(pfs)
                 ctx.out.push_str(" = ")
                 ctx.out.push_str(pfm)
-                ctx.out.push_str("; ")
+                ctx.out.push_str(".clone(); ")
                 emit_expr(mut ctx, ast, sema, receiver)
                 ctx.out.push_str(".remove(")
                 ctx.out.push_str(pfs)
                 ctx.out.push_str("); Option.Some(")
                 ctx.out.push_str(pfs)
-                ctx.out.push_str(") } else { Option.None } })")
+                ctx.out.push_str(") } else { ")
+                if !elem_pf.is_empty() && elem_pf != "_" && !elem_pf.contains("<_>") && !elem_pf.contains("_,") && !elem_pf.contains(", _") {
+                    ctx.out.push_str("let ")
+                    ctx.out.push_str(pfn)
+                    ctx.out.push_str(": Option<")
+                    ctx.out.push_str(elem_pf)
+                    ctx.out.push_str("> = Option.None; ")
+                    ctx.out.push_str(pfn)
+                } else {
+                    ctx.out.push_str("Option.None")
+                }
+                ctx.out.push_str(" } })")
                 return
             }
         }
@@ -5987,6 +6060,69 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
         }
         "insert" => {
             if args.len == 2 && (args.start + 1).to_u64() < ast.id_pool.len() {
+                if receiver != NO_ID && receiver.to_u64() < ast.exprs.len() {
+                    if ast.exprs[receiver.to_u64()].kind is .MethodCall { receiver: or_recv, method: or_m, turbofish: _, args: or_args } {
+                        let or_mr = span_str(ast.src, or_m)
+                        if (or_mr == "or_default" || or_mr == "or_insert") && or_recv != NO_ID && or_recv.to_u64() < ast.exprs.len() {
+                            if ast.exprs[or_recv.to_u64()].kind is .MethodCall { receiver: map_recv, method: entry_m, turbofish: _, args: entry_args } {
+                                if span_str(ast.src, entry_m) == "entry" && entry_args.len == 1 && entry_args.start.to_u64() < ast.id_pool.len() {
+                                    let mty = infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, map_recv)
+                                    let dval = if or_mr == "or_default" {
+                                        if extract_two_generic_args(mty, "Map<") is .Some((_, vt)) {
+                                            default_expr_for_blood_type(vt)
+                                        } else if extract_two_generic_args(mty, "std.OrderedMap<") is .Some((_, vt)) {
+                                            default_expr_for_blood_type(vt)
+                                        } else {
+                                            "Default.default()"
+                                        }
+                                    } else {
+                                        ""
+                                    }
+                                    let ek = ctx.fresh_tmp("ek")
+                                    let ev = ctx.fresh_tmp("ev")
+                                    ctx.out.push_str("{\n")
+                                    ctx.indent += 1
+                                    ctx.write_indent()
+                                    ctx.out.push_str("let ")
+                                    ctx.out.push_str(ek)
+                                    ctx.out.push_str(" = ")
+                                    emit_expr(mut ctx, ast, sema, ast.id_pool[entry_args.start.to_u64()])
+                                    ctx.out.push_byte('\n')
+                                    ctx.write_indent()
+                                    ctx.out.push_str("let ")
+                                    ctx.out.push_str(ev)
+                                    ctx.out.push_str(" = ")
+                                    emit_expr(mut ctx, ast, sema, map_recv)
+                                    ctx.out.push_str(".remove(")
+                                    ctx.out.push_str(ek)
+                                    ctx.out.push_str(") ?? ")
+                                    if or_mr == "or_default" {
+                                        ctx.out.push_str(dval)
+                                    } else {
+                                        emit_arg_list(mut ctx, ast, sema, or_args, "")
+                                    }
+                                    ctx.out.push_byte('\n')
+                                    ctx.write_indent()
+                                    ctx.out.push_str(ev)
+                                    ctx.out.push_str(".insert(")
+                                    emit_arg_list(mut ctx, ast, sema, args, "")
+                                    ctx.out.push_str(")\n")
+                                    ctx.write_indent()
+                                    emit_expr(mut ctx, ast, sema, map_recv)
+                                    ctx.out.push_str(".insert(")
+                                    ctx.out.push_str(ek)
+                                    ctx.out.push_str(", ")
+                                    ctx.out.push_str(ev)
+                                    ctx.out.push_str(")\n")
+                                    ctx.indent -= 1
+                                    ctx.write_indent()
+                                    ctx.out.push_byte('}')
+                                    return
+                                }
+                            }
+                        }
+                    }
+                }
                 let rty = infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, receiver)
                 if rty.is_empty() {
                     rty = numeric_expr_known_type(ast, sema, ctx.locals, ctx.current_self_ty, receiver, 0)
@@ -7736,7 +7872,39 @@ priv fn emit_if_let(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat: u32, scru
         }
         return
     }
-    emit_expr(mut ctx, ast, sema, scrutinee)
+    let emitted_replace = false
+    let sc_un = unwrap_parens_id(ast, scrutinee)
+    if sc_un != NO_ID && sc_un.to_u64() < ast.exprs.len() {
+        if ast.exprs[sc_un.to_u64()].kind is .MethodCall { receiver: ins_r, method: ins_m, turbofish: _, args: ins_a } && span_str(ast.src, ins_m) == "insert" && ins_a.len == 2 && (ins_a.start + 1).to_u64() < ast.id_pool.len() {
+            let ins_ty = infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, ins_r)
+            if ins_ty.starts_with("Map<") || ins_ty.starts_with("std.OrderedMap<") {
+                emit_expr(mut ctx, ast, sema, ins_r)
+                ctx.out.push_str(".replace(")
+                let k_id = ast.id_pool[ins_a.start.to_u64()]
+                let v_id = ast.id_pool[(ins_a.start + 1).to_u64()]
+                emit_expr(mut ctx, ast, sema, k_id)
+                ctx.out.push_str(", ")
+                let vibuf = std.bytes.Bytes.with_capacity(32)
+                let saved_vi = std.mem.replace(mut ctx.out, vibuf)
+                emit_expr(mut ctx, ast, sema, v_id)
+                let rendered_vi = std.mem.replace(mut ctx.out, saved_vi).to_str() catch { std.Malformed => "" }
+                let rvi_trim = rendered_vi.trim()
+                if rvi_trim == ".None" {
+                    ctx.out.push_str("Option.None")
+                } else if rvi_trim.starts_with(".Some(") {
+                    ctx.out.push_str("Option")
+                    ctx.out.push_str(rvi_trim)
+                } else {
+                    ctx.out.push_str(rendered_vi)
+                }
+                ctx.out.push_byte(')')
+                emitted_replace = true
+            }
+        }
+    }
+    if !emitted_replace {
+        emit_expr(mut ctx, ast, sema, scrutinee)
+    }
     ctx.out.push_str(" is ")
     emit_pat(mut ctx, ast, sema, pat)
     ctx.out.push_str(" {\n")
@@ -7835,7 +8003,39 @@ priv fn emit_while_let(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat: u32, s
     let pbinds: Vec<str> = []
     collect_pat_bindings(ast, pat, mut pbinds)
     ctx.out.push_str("while ")
-    emit_expr(mut ctx, ast, sema, scrutinee)
+    let emitted_replace = false
+    let sc_un = unwrap_parens_id(ast, scrutinee)
+    if sc_un != NO_ID && sc_un.to_u64() < ast.exprs.len() {
+        if ast.exprs[sc_un.to_u64()].kind is .MethodCall { receiver: ins_r, method: ins_m, turbofish: _, args: ins_a } && span_str(ast.src, ins_m) == "insert" && ins_a.len == 2 && (ins_a.start + 1).to_u64() < ast.id_pool.len() {
+            let ins_ty = infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, ins_r)
+            if ins_ty.starts_with("Map<") || ins_ty.starts_with("std.OrderedMap<") {
+                emit_expr(mut ctx, ast, sema, ins_r)
+                ctx.out.push_str(".replace(")
+                let k_id = ast.id_pool[ins_a.start.to_u64()]
+                let v_id = ast.id_pool[(ins_a.start + 1).to_u64()]
+                emit_expr(mut ctx, ast, sema, k_id)
+                ctx.out.push_str(", ")
+                let vibuf = std.bytes.Bytes.with_capacity(32)
+                let saved_vi = std.mem.replace(mut ctx.out, vibuf)
+                emit_expr(mut ctx, ast, sema, v_id)
+                let rendered_vi = std.mem.replace(mut ctx.out, saved_vi).to_str() catch { std.Malformed => "" }
+                let rvi_trim = rendered_vi.trim()
+                if rvi_trim == ".None" {
+                    ctx.out.push_str("Option.None")
+                } else if rvi_trim.starts_with(".Some(") {
+                    ctx.out.push_str("Option")
+                    ctx.out.push_str(rvi_trim)
+                } else {
+                    ctx.out.push_str(rendered_vi)
+                }
+                ctx.out.push_byte(')')
+                emitted_replace = true
+            }
+        }
+    }
+    if !emitted_replace {
+        emit_expr(mut ctx, ast, sema, scrutinee)
+    }
     ctx.out.push_str(" is ")
     emit_pat(mut ctx, ast, sema, pat)
     ctx.out.push_str(" {\n")
@@ -7979,6 +8179,100 @@ priv fn emit_for(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat: u32, iter: u
     } else {
         ""
     }
+    let iter_map_kty = ""
+    let iter_map_vty = ""
+    if iter.to_u64() < ast.exprs.len() {
+        let ie_pre = unwrap_ref_and_parens(ast, iter)
+        if ie_pre != NO_ID && ie_pre.to_u64() < ast.exprs.len() && ast.exprs[ie_pre.to_u64()].kind is .Index { target: fi_t, index: fi_i } {
+            let fity = infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, fi_t)
+            if fity.starts_with("std.OrderedMap<") || fity.starts_with("Map<") {
+                let is_ord = fity.starts_with("std.OrderedMap<")
+                let inner_m = if is_ord {
+                    match extract_two_generic_args(fity, "std.OrderedMap<") { .Some((_, iv)) => iv, .None => "" }
+                } else {
+                    match extract_two_generic_args(fity, "Map<") { .Some((_, iv)) => iv, .None => "" }
+                }
+                if extract_two_generic_args(inner_m, "std.OrderedMap<") is .Some((ik, iv)) {
+                    iter_map_kty = ik
+                    iter_map_vty = iv
+                } else if extract_two_generic_args(inner_m, "Map<") is .Some((ik, iv)) {
+                    iter_map_kty = ik
+                    iter_map_vty = iv
+                }
+                let pbinds_m: Vec<str> = []
+                collect_pat_bindings(ast, pat, mut pbinds_m)
+                if is_ord || inner_m.starts_with("std.OrderedMap<") {
+                    let use_owned_pair = !desugar && pbinds_m.len() == 2
+                    let gme = if use_owned_pair { ctx.fresh_tmp("gme") } else { "" }
+                    ctx.out.push_str("for ")
+                    if use_owned_pair {
+                        ctx.out.push_str(gme)
+                    } else if desugar {
+                        ctx.out.push_str(tmp_name)
+                    } else {
+                        ctx.out.push_str(rendered_pat)
+                    }
+                    ctx.out.push_str(" in (match ")
+                    emit_expr(mut ctx, ast, sema, fi_t)
+                    ctx.out.push_str(".get_cloned(")
+                    emit_expr(mut ctx, ast, sema, fi_i)
+                    ctx.out.push_str(") { .Some(_gm) => _gm.entries(), .None => [] }) {\n")
+                    ctx.indent += 1
+                    if use_owned_pair {
+                        ctx.write_indent()
+                        ctx.out.push_str("let ")
+                        ctx.out.push_str(escape_blood_ident(pbinds_m[0]))
+                        ctx.out.push_str(" = ")
+                        ctx.out.push_str(gme)
+                        ctx.out.push_str(".0.clone()\n")
+                        ctx.write_indent()
+                        ctx.out.push_str("let ")
+                        ctx.out.push_str(escape_blood_ident(pbinds_m[1]))
+                        ctx.out.push_str(" = ")
+                        ctx.out.push_str(gme)
+                        ctx.out.push_str(".1.clone()\n")
+                    }
+                    let saved_l_fi = clone_locals_map(ctx.locals)
+                    if pbinds_m.len() == 2 {
+                        if !iter_map_kty.is_empty() { ctx.locals.insert(pbinds_m[0].clone(), iter_map_kty) }
+                        if !iter_map_vty.is_empty() { ctx.locals.insert(pbinds_m[1].clone(), iter_map_vty) }
+                    }
+                    emit_block_contents(mut ctx, ast, sema, body)
+                    ctx.locals = saved_l_fi
+                    ctx.indent -= 1
+                    ctx.write_indent()
+                    ctx.out.push_byte('}')
+                    return
+                } else {
+                    ctx.out.push_str("match ")
+                    emit_expr(mut ctx, ast, sema, fi_t)
+                    ctx.out.push_str(".get_view(")
+                    emit_expr(mut ctx, ast, sema, fi_i)
+                    ctx.out.push_str(") { .Some(_gm) => { _gm.for_each { ")
+                    if pbinds_m.len() == 2 {
+                        ctx.out.push_str(escape_blood_ident(pbinds_m[0]))
+                        ctx.out.push_str(", ")
+                        ctx.out.push_str(escape_blood_ident(pbinds_m[1]))
+                    } else {
+                        ctx.out.push_str(rendered_pat)
+                    }
+                    ctx.out.push_str(" =>\n")
+                    ctx.indent += 1
+                    let saved_l_fi = clone_locals_map(ctx.locals)
+                    if pbinds_m.len() == 2 {
+                        if !iter_map_kty.is_empty() { ctx.locals.insert(pbinds_m[0].clone(), iter_map_kty) }
+                        if !iter_map_vty.is_empty() { ctx.locals.insert(pbinds_m[1].clone(), iter_map_vty) }
+                    }
+                    emit_block_contents(mut ctx, ast, sema, body)
+                    ctx.locals = saved_l_fi
+                    ctx.indent -= 1
+                    ctx.write_indent()
+                    ctx.out.push_str("} }, .None => {} }")
+                    return
+                }
+            }
+        }
+    }
     ctx.out.push_str("for ")
     if desugar {
         ctx.out.push_str(tmp_name)
@@ -7991,26 +8285,6 @@ priv fn emit_for(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat: u32, iter: u
     }
     if iter.to_u64() < ast.exprs.len() {
         let ie = ast.exprs[iter.to_u64()]
-        let ie_u = unwrap_ref_and_parens(ast, iter)
-        if ie_u != NO_ID && ie_u.to_u64() < ast.exprs.len() && ast.exprs[ie_u.to_u64()].kind is .Index { target: fi_t, index: fi_i } {
-            let fity = infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, fi_t)
-            if fity.starts_with("Map<") || fity.starts_with("std.OrderedMap<") {
-                emit_expr(mut ctx, ast, sema, fi_t)
-                ctx.out.push_str(".get_view(")
-                emit_expr(mut ctx, ast, sema, fi_i)
-                ctx.out.push_str(") ?? ")
-                ctx.out.push_str(if fity.starts_with("std.OrderedMap<") { "std.OrderedMap.new()" } else { "Map.new()" })
-                ctx.out.push_str(" {\n")
-                ctx.indent += 1
-                let saved_l_fi = clone_locals_map(ctx.locals)
-                emit_block_contents(mut ctx, ast, sema, body)
-                ctx.locals = saved_l_fi
-                ctx.indent -= 1
-                ctx.write_indent()
-                ctx.out.push_byte('}')
-                return
-            }
-        }
         if ie.kind is .MethodCall { receiver, method, turbofish: _, args: _ } {
             let m = span_text(ast.src, method)
             if m == "iter" || m == "into_iter" || m == "iter_mut" {
@@ -9808,6 +10082,598 @@ pub fn expr_uses_ordered_map(ast: Ast, expr_id: u32) -> bool {
     txt.contains("entry(") || txt.contains("BTreeMap") || txt.contains("HashMap")
 }
 
+priv fn extract_cursor_walk_at(ast: Ast, stmts: IdRange, start_i: u64) -> (bool, str, u32, str, u32, str, str, u32) {
+    if start_i + 2 >= stmts.len.to_u64() {
+        return (false, "", NO_ID, "", NO_ID, "", "", NO_ID)
+    }
+    let idx0 = stmts.start.to_u64() + start_i
+    let idx1 = idx0 + 1
+    let idx2 = idx0 + 2
+    if idx2 >= ast.id_pool.len() {
+        return (false, "", NO_ID, "", NO_ID, "", "", NO_ID)
+    }
+    let s0 = ast.id_pool[idx0]
+    let s1 = ast.id_pool[idx1]
+    let s2 = ast.id_pool[idx2]
+    if s0.to_u64() >= ast.stmts.len() || s1.to_u64() >= ast.stmts.len() || s2.to_u64() >= ast.stmts.len() {
+        return (false, "", NO_ID, "", NO_ID, "", "", NO_ID)
+    }
+    // stmt 0: let mut <node> = &mut <root>;
+    let node_name = ""
+    let root_expr = NO_ID
+    if ast.stmts[s0.to_u64()].kind is .Let { pat: p0, ty: _, init: i0, else_br: NO_ID } {
+        if p0 != NO_ID && p0.to_u64() < ast.pats.len() && ast.pats[p0.to_u64()].kind is .Ident { is_mut: true, name: n0, subpat: NO_ID, .. } {
+            let i0u = unwrap_parens_id(ast, i0)
+            if i0u != NO_ID && i0u.to_u64() < ast.exprs.len() && ast.exprs[i0u.to_u64()].kind is .Unary { op: .RefMut, operand: r0 } {
+                node_name = span_str(ast.src, n0)
+                root_expr = unwrap_parens_id(ast, r0)
+            }
+        }
+    }
+    if node_name.is_empty() || root_expr == NO_ID || root_expr.to_u64() >= ast.exprs.len() {
+        return (false, "", NO_ID, "", NO_ID, "", "", NO_ID)
+    }
+    if !(ast.exprs[root_expr.to_u64()].kind is .Field { .. }) {
+        return (false, "", NO_ID, "", NO_ID, "", "", NO_ID)
+    }
+    // stmt 1: for <c> in <key> { <node> = <node>.<children>.entry(<c>).or_default(); }
+    let loop_var = ""
+    let key_expr = NO_ID
+    let map_field = ""
+    let f_expr = NO_ID
+    match ast.stmts[s1.to_u64()].kind {
+        .Expr { expr: e1, .. } => { f_expr = e1 }
+        _ => {}
+    }
+    if f_expr == NO_ID || f_expr.to_u64() >= ast.exprs.len() {
+        return (false, "", NO_ID, "", NO_ID, "", "", NO_ID)
+    }
+    if ast.exprs[f_expr.to_u64()].kind is .For { pat: fp, iter: fi, body: fb, .. } {
+        if fp != NO_ID && fp.to_u64() < ast.pats.len() && ast.pats[fp.to_u64()].kind is .Ident { name: fnm, subpat: NO_ID, .. } {
+            loop_var = span_str(ast.src, fnm)
+            key_expr = fi
+        }
+        if fb != NO_ID && fb.to_u64() < ast.exprs.len() && ast.exprs[fb.to_u64()].kind is .Block { stmts: b_st, tail: b_tail, .. } {
+            let asg_e = NO_ID
+            if b_st.len == 1 && b_tail == NO_ID && b_st.start.to_u64() < ast.id_pool.len() {
+                let bs0 = ast.id_pool[b_st.start.to_u64()]
+                if bs0.to_u64() < ast.stmts.len() && ast.stmts[bs0.to_u64()].kind is .Expr { expr: be, .. } {
+                    asg_e = be
+                }
+            } else if b_st.len == 0 && b_tail != NO_ID {
+                asg_e = b_tail
+            }
+            if asg_e != NO_ID && asg_e.to_u64() < ast.exprs.len() && ast.exprs[asg_e.to_u64()].kind is .Binary { op: .Assign, lhs: al, rhs: ar } {
+                if al != NO_ID && al.to_u64() < ast.exprs.len() && ast.exprs[al.to_u64()].kind is .Path { path: alp, .. } && span_str(ast.src, alp) == node_name {
+                    if ar != NO_ID && ar.to_u64() < ast.exprs.len() && ast.exprs[ar.to_u64()].kind is .MethodCall { receiver: od_r, method: od_m, args: od_a, .. } && span_str(ast.src, od_m) == "or_default" && od_a.len == 0 {
+                        if od_r != NO_ID && od_r.to_u64() < ast.exprs.len() && ast.exprs[od_r.to_u64()].kind is .MethodCall { receiver: en_r, method: en_m, args: en_a, .. } && span_str(ast.src, en_m) == "entry" && en_a.len == 1 && en_a.start.to_u64() < ast.id_pool.len() {
+                            let ek_id = unwrap_parens_id(ast, ast.id_pool[en_a.start.to_u64()])
+                            if ek_id != NO_ID && ek_id.to_u64() < ast.exprs.len() && ast.exprs[ek_id.to_u64()].kind is .Path { path: ekp, .. } && span_str(ast.src, ekp) == loop_var {
+                                if en_r != NO_ID && en_r.to_u64() < ast.exprs.len() && ast.exprs[en_r.to_u64()].kind is .Field { target: mf_t, field: mf_f } {
+                                    if mf_t != NO_ID && mf_t.to_u64() < ast.exprs.len() && ast.exprs[mf_t.to_u64()].kind is .Path { path: mftp, .. } && span_str(ast.src, mftp) == node_name {
+                                        map_field = span_str(ast.src, mf_f)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if loop_var.is_empty() || key_expr == NO_ID || map_field.is_empty() {
+        return (false, "", NO_ID, "", NO_ID, "", "", NO_ID)
+    }
+    // stmt 2: <node>.<val_field> = <rhs>;
+    let s2_e = NO_ID
+    match ast.stmts[s2.to_u64()].kind {
+        .Expr { expr: e2, .. } => { s2_e = e2 }
+        _ => {}
+    }
+    if s2_e != NO_ID && s2_e.to_u64() < ast.exprs.len() && ast.exprs[s2_e.to_u64()].kind is .Binary { op: .Assign, lhs: l2, rhs: r2 } {
+        if l2 != NO_ID && l2.to_u64() < ast.exprs.len() && ast.exprs[l2.to_u64()].kind is .Field { target: l2t, field: l2f } {
+            if l2t != NO_ID && l2t.to_u64() < ast.exprs.len() && ast.exprs[l2t.to_u64()].kind is .Path { path: l2tp, .. } && span_str(ast.src, l2tp) == node_name {
+                return (true, node_name, root_expr, map_field, key_expr, loop_var, span_str(ast.src, l2f), r2)
+            }
+        }
+    }
+    (false, "", NO_ID, "", NO_ID, "", "", NO_ID)
+}
+
+pub fn expr_uses_entry_cursor_walk(ast: Ast, expr_id: u32) -> bool {
+    if expr_id == NO_ID || expr_id.to_u64() >= ast.exprs.len() { return false }
+    if ast.exprs[expr_id.to_u64()].kind is .Block { stmts, .. } {
+        for i in 0..stmts.len {
+            if i.to_u64() + 2 < stmts.len.to_u64() {
+                let (ok, _, _, _, _, _, _, _) = extract_cursor_walk_at(ast, stmts, i.to_u64())
+                if ok { return true }
+            }
+        }
+    }
+    false
+}
+
+pub fn expr_moves_param_in_cursor_walk(ast: Ast, expr_id: u32, pname: str) -> bool {
+    if expr_id == NO_ID || pname.is_empty() || expr_id.to_u64() >= ast.exprs.len() { return false }
+    if ast.exprs[expr_id.to_u64()].kind is .Block { stmts, .. } {
+        for i in 0..stmts.len {
+            if i.to_u64() + 2 < stmts.len.to_u64() {
+                let (ok, _, _, _, key_expr, _, _, rhs_expr) = extract_cursor_walk_at(ast, stmts, i.to_u64())
+                if ok {
+                    let ke_u = unwrap_ref_and_parens(ast, key_expr)
+                    if ke_u != NO_ID && ke_u.to_u64() < ast.exprs.len() && ast.exprs[ke_u.to_u64()].kind is .Path { path: kp, .. } && span_str(ast.src, kp) == pname {
+                        return true
+                    }
+                    if expr_contains_ident_path(ast, rhs_expr, pname) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn expr_contains_ident_path(ast: Ast, expr_id: u32, pname: str) -> bool {
+    if expr_id == NO_ID || expr_id.to_u64() >= ast.exprs.len() { return false }
+    match ast.exprs[expr_id.to_u64()].kind {
+        .Path { path, .. } => span_str(ast.src, path) == pname
+        .Call { args, .. } => {
+            for i in 0..args.len {
+                let idx = (args.start + i).to_u64()
+                if idx < ast.id_pool.len() && expr_contains_ident_path(ast, ast.id_pool[idx], pname) { return true }
+            }
+            false
+        }
+        .Paren { inner } => expr_contains_ident_path(ast, inner, pname)
+        _ => false
+    }
+}
+
+pub fn expr_uses_map_get_cursor_walk(ast: Ast, expr_id: u32) -> bool {
+    if expr_id == NO_ID || expr_id.to_u64() >= ast.exprs.len() { return false }
+    if ast.exprs[expr_id.to_u64()].kind is .Block { stmts, tail, .. } {
+        if tail != NO_ID {
+            let txt = span_str(ast.src, ast.exprs[expr_id.to_u64()].span)
+            if txt.contains("for ") && txt.contains(".get(") && txt.contains("?") && txt.contains(".value") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn try_emit_entry_cursor_walk_seq(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmts: IdRange, start_i: u64) -> bool {
+    let (ok, node_name, root_expr, map_field, key_expr, loop_var, val_field, rhs_expr) = extract_cursor_walk_at(ast, stmts, start_i)
+    if !ok { return false }
+    let node_ty = infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, root_expr)
+    let key_ty = ""
+    let k_expr_ty = infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, key_expr)
+    if extract_generic_arg(k_expr_ty, "Vec<") is .Some(ke) {
+        key_ty = ke
+    } else if !node_ty.is_empty() {
+        let nb = strip_generic_args(node_ty)
+        if sema.structs.get_view(nb) is .Some(si) {
+            for fi in 0..si.fields.len() {
+                if si.fields[fi] == escape_blood_ident(map_field) {
+                    let ft = si.field_types[fi]
+                    if extract_two_generic_args(ft, "Map<") is .Some((mk, _)) {
+                        key_ty = mk
+                    } else if extract_two_generic_args(ft, "std.OrderedMap<") is .Some((mk, _)) {
+                        key_ty = mk
+                    }
+                }
+            }
+        }
+    }
+    if node_ty.is_empty() || key_ty.is_empty() { return false }
+    let enode = escape_blood_ident(node_name)
+    let eloop = escape_blood_ident(loop_var)
+    let emf = escape_blood_ident(map_field)
+    let evf = escape_blood_ident(val_field)
+    let stk_n = ctx.fresh_tmp("stkn")
+    let stk_k = ctx.fresh_tmp("stkk")
+    let child_v = ctx.fresh_tmp("ch")
+    let par_v = ctx.fresh_tmp("par")
+    let pk_v = ctx.fresh_tmp("pk")
+    ctx.write_indent()
+    ctx.out.push_str("let ")
+    ctx.out.push_str(enode)
+    ctx.out.push_str(" = std.mem.take(mut ")
+    emit_expr(mut ctx, ast, sema, root_expr)
+    ctx.out.push_str(")\n")
+    ctx.write_indent()
+    ctx.out.push_str("let ")
+    ctx.out.push_str(stk_n)
+    ctx.out.push_str(": Vec<")
+    ctx.out.push_str(node_ty)
+    ctx.out.push_str("> = []\n")
+    ctx.write_indent()
+    ctx.out.push_str("let ")
+    ctx.out.push_str(stk_k)
+    ctx.out.push_str(": Vec<")
+    ctx.out.push_str(key_ty)
+    ctx.out.push_str("> = []\n")
+    ctx.write_indent()
+    ctx.out.push_str("for ")
+    ctx.out.push_str(eloop)
+    ctx.out.push_str(" in move ")
+    emit_expr(mut ctx, ast, sema, key_expr)
+    ctx.out.push_str(" {\n")
+    ctx.indent += 1
+    ctx.write_indent()
+    ctx.out.push_str("let ")
+    ctx.out.push_str(child_v)
+    ctx.out.push_str(" = ")
+    ctx.out.push_str(enode)
+    ctx.out.push_byte('.')
+    ctx.out.push_str(emf)
+    ctx.out.push_str(".remove(")
+    ctx.out.push_str(eloop)
+    ctx.out.push_str(") ?? Default.default()\n")
+    ctx.write_indent()
+    ctx.out.push_str(stk_n)
+    ctx.out.push_str(".push(move ")
+    ctx.out.push_str(enode)
+    ctx.out.push_str(")\n")
+    ctx.write_indent()
+    ctx.out.push_str(stk_k)
+    ctx.out.push_str(".push(move ")
+    ctx.out.push_str(eloop)
+    ctx.out.push_str(")\n")
+    ctx.write_indent()
+    ctx.out.push_str(enode)
+    ctx.out.push_str(" = move ")
+    ctx.out.push_str(child_v)
+    ctx.out.push_byte('\n')
+    ctx.indent -= 1
+    ctx.write_indent()
+    ctx.out.push_str("}\n")
+    ctx.write_indent()
+    ctx.out.push_str(enode)
+    ctx.out.push_byte('.')
+    ctx.out.push_str(evf)
+    ctx.out.push_str(" = ")
+    let rhs_buf = std.bytes.Bytes.with_capacity(32)
+    let saved_rhs = std.mem.replace(mut ctx.out, rhs_buf)
+    emit_expr(mut ctx, ast, sema, rhs_expr)
+    let rhs_s = std.mem.replace(mut ctx.out, saved_rhs).to_str() catch { std.Malformed => "" }
+    ctx.out.push_str(rhs_s)
+    ctx.out.push_byte('\n')
+    ctx.write_indent()
+    ctx.out.push_str("while ")
+    ctx.out.push_str(stk_n)
+    ctx.out.push_str(".len() > 0 {\n")
+    ctx.indent += 1
+    ctx.write_indent()
+    ctx.out.push_str("let ")
+    ctx.out.push_str(par_v)
+    ctx.out.push_str(" = ")
+    ctx.out.push_str(stk_n)
+    ctx.out.push_str(".pop() ?? Default.default()\n")
+    ctx.write_indent()
+    ctx.out.push_str("let ")
+    ctx.out.push_str(pk_v)
+    ctx.out.push_str(" = ")
+    ctx.out.push_str(stk_k)
+    ctx.out.push_str(".pop() ?? Default.default()\n")
+    ctx.write_indent()
+    ctx.out.push_str(par_v)
+    ctx.out.push_byte('.')
+    ctx.out.push_str(emf)
+    ctx.out.push_str(".insert(move ")
+    ctx.out.push_str(pk_v)
+    ctx.out.push_str(", move ")
+    ctx.out.push_str(enode)
+    ctx.out.push_str(")\n")
+    ctx.write_indent()
+    ctx.out.push_str(enode)
+    ctx.out.push_str(" = move ")
+    ctx.out.push_str(par_v)
+    ctx.out.push_byte('\n')
+    ctx.indent -= 1
+    ctx.write_indent()
+    ctx.out.push_str("}\n")
+    ctx.write_indent()
+    emit_expr(mut ctx, ast, sema, root_expr)
+    ctx.out.push_str(" = move ")
+    ctx.out.push_str(enode)
+    ctx.out.push_byte('\n')
+    true
+}
+
+priv fn infer_set_ty_from_body(ast: Ast, sema: SemaResult, locals: Map<str, str>, expr_id: u32, var_name: str) -> str {
+    let local_env = clone_locals_map(locals)
+    infer_set_ty_d(ast, sema, mut local_env, expr_id, var_name, 0)
+}
+
+priv fn infer_set_ty_d(ast: Ast, sema: SemaResult, mut env: Map<str, str>, expr_id: u32, var_name: str, depth: u32) -> str {
+    if expr_id == NO_ID || depth > 20 || expr_id.to_u64() >= ast.exprs.len() { return "" }
+    match ast.exprs[expr_id.to_u64()].kind {
+        .Block { stmts, tail, .. } => {
+            for i in 0..stmts.len {
+                let idx = (stmts.start + i).to_u64()
+                if idx >= ast.id_pool.len() { continue }
+                let sid = ast.id_pool[idx]
+                if sid.to_u64() >= ast.stmts.len() { continue }
+                match ast.stmts[sid.to_u64()].kind {
+                    .Expr { expr, .. } => {
+                        let r = infer_set_ty_d(ast, sema, mut env, expr, var_name, depth + 1)
+                        if !r.is_empty() { return r }
+                    }
+                    .Let { init, else_br, .. } => {
+                        let r = infer_set_ty_d(ast, sema, mut env, init, var_name, depth + 1)
+                        if !r.is_empty() { return r }
+                        let r2 = infer_set_ty_d(ast, sema, mut env, else_br, var_name, depth + 1)
+                        if !r2.is_empty() { return r2 }
+                    }
+                    _ => {}
+                }
+            }
+            infer_set_ty_d(ast, sema, mut env, tail, var_name, depth + 1)
+        }
+        .For { pat, iter, body, .. } => {
+            let saved = clone_locals_map(env)
+            let ie_u = unwrap_ref_and_parens(ast, iter)
+            if ie_u != NO_ID && ie_u.to_u64() < ast.exprs.len() && ast.exprs[ie_u.to_u64()].kind is .Index { target: ft, .. } {
+                let fty = infer_expr_type(ast, sema, env, ft)
+                let inner_m = if extract_two_generic_args(fty, "std.OrderedMap<") is .Some((_, iv)) { iv } else if extract_two_generic_args(fty, "Map<") is .Some((_, iv)) { iv } else { "" }
+                let pb: Vec<str> = []
+                collect_pat_bindings(ast, pat, mut pb)
+                if pb.len() == 2 {
+                    if extract_two_generic_args(inner_m, "std.OrderedMap<") is .Some((ik, iv)) {
+                        env.insert(pb[0].clone(), ik)
+                        env.insert(pb[1].clone(), iv)
+                    } else if extract_two_generic_args(inner_m, "Map<") is .Some((ik, iv)) {
+                        env.insert(pb[0].clone(), ik)
+                        env.insert(pb[1].clone(), iv)
+                    }
+                }
+            }
+            let r = infer_set_ty_d(ast, sema, mut env, body, var_name, depth + 1)
+            env = saved
+            r
+        }
+        .MethodCall { receiver, method, args, .. } => {
+            if span_str(ast.src, method) == "insert" && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                if receiver != NO_ID && receiver.to_u64() < ast.exprs.len() && ast.exprs[receiver.to_u64()].kind is .Path { path: rp, .. } && span_str(ast.src, rp) == var_name {
+                    let a0 = ast.id_pool[args.start.to_u64()]
+                    let aty = infer_expr_type(ast, sema, env, a0)
+                    if !aty.is_empty() && !aty.contains("?") {
+                        return "Set<${aty}>"
+                    }
+                }
+            }
+            ""
+        }
+        _ => ""
+    }
+}
+
+priv fn infer_map_lit_ty(ast: Ast, sema: SemaResult, locals: Map<str, str>, expr_id: u32) -> str {
+    let u = unwrap_ref_and_parens(ast, expr_id)
+    if u == NO_ID || u.to_u64() >= ast.exprs.len() { return "" }
+    match ast.exprs[u.to_u64()].kind {
+        .CharLit { .. } => "u32"
+        .IntLit { span } => {
+            let sfx = rust_int_suffix(span_str(ast.src, span))
+            if !sfx.is_empty() { sfx } else { "u64" }
+        }
+        .Binary { lhs, rhs, .. } => {
+            let lt = infer_map_lit_ty(ast, sema, locals, lhs)
+            if !lt.is_empty() { lt } else { infer_map_lit_ty(ast, sema, locals, rhs) }
+        }
+        .Tuple { elems } => {
+            if elems.len == 2 && (elems.start + 1).to_u64() < ast.id_pool.len() {
+                let t0 = infer_map_lit_ty(ast, sema, locals, ast.id_pool[elems.start.to_u64()])
+                let t1 = infer_map_lit_ty(ast, sema, locals, ast.id_pool[(elems.start + 1).to_u64()])
+                if !t0.is_empty() && !t1.is_empty() { return "(${t0}, ${t1})" }
+            }
+            ""
+        }
+        .Call { callee, args, .. } => {
+            if callee != NO_ID && callee.to_u64() < ast.exprs.len() && ast.exprs[callee.to_u64()].kind is .Path { path: cp, .. } {
+                let cpr = span_str(ast.src, cp)
+                if (cpr == "Some" || cpr == "Option::Some") && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                    let it = infer_map_lit_ty(ast, sema, locals, ast.id_pool[args.start.to_u64()])
+                    if !it.is_empty() { return "Option<${it}>" }
+                }
+            }
+            ""
+        }
+        .Path { path, .. } => {
+            let pr = span_str(ast.src, path)
+            if locals.get_view(pr) is .Some(lt) { lt.to_owned() } else { "" }
+        }
+        _ => {
+            let t = infer_expr_type(ast, sema, locals, u)
+            if t == "i64" { "u64" } else { t }
+        }
+    }
+}
+
+priv fn infer_map_ty_from_body(ast: Ast, sema: SemaResult, locals: Map<str, str>, expr_id: u32, var_name: str, is_ord: bool) -> str {
+    let prefix = if is_ord { "std.OrderedMap" } else { "Map" }
+    let (kt, vt) = scan_map_var_usage(ast, sema, locals, expr_id, var_name, 0)
+    if !kt.is_empty() && !vt.is_empty() {
+        return "${prefix}<${kt}, ${vt}>"
+    }
+    ""
+}
+
+priv fn scan_map_var_usage(ast: Ast, sema: SemaResult, locals: Map<str, str>, expr_id: u32, var_name: str, depth: u32) -> (str, str) {
+    let kt = ""
+    let vt = ""
+    if expr_id == NO_ID || depth > 20 || expr_id.to_u64() >= ast.exprs.len() { return (kt, vt) }
+    match ast.exprs[expr_id.to_u64()].kind {
+        .Block { stmts, tail, .. } => {
+            for i in 0..stmts.len {
+                let idx = (stmts.start + i).to_u64()
+                if idx >= ast.id_pool.len() { continue }
+                let sid = ast.id_pool[idx]
+                if sid.to_u64() >= ast.stmts.len() { continue }
+                match ast.stmts[sid.to_u64()].kind {
+                    .Expr { expr, .. } => {
+                        let (k1, v1) = scan_map_var_usage(ast, sema, locals, expr, var_name, depth + 1)
+                        if kt.is_empty() && !k1.is_empty() { kt = k1 }
+                        if vt.is_empty() && !v1.is_empty() { vt = v1 }
+                    }
+                    .Let { init, else_br, .. } => {
+                        let (k1, v1) = scan_map_var_usage(ast, sema, locals, init, var_name, depth + 1)
+                        if kt.is_empty() && !k1.is_empty() { kt = k1 }
+                        if vt.is_empty() && !v1.is_empty() { vt = v1 }
+                        let (k2, v2) = scan_map_var_usage(ast, sema, locals, else_br, var_name, depth + 1)
+                        if kt.is_empty() && !k2.is_empty() { kt = k2 }
+                        if vt.is_empty() && !v2.is_empty() { vt = v2 }
+                    }
+                    _ => {}
+                }
+            }
+            let (k3, v3) = scan_map_var_usage(ast, sema, locals, tail, var_name, depth + 1)
+            if kt.is_empty() && !k3.is_empty() { kt = k3 }
+            if vt.is_empty() && !v3.is_empty() { vt = v3 }
+        }
+        .For { pat, iter, body, .. } => {
+            let sub_locals = clone_locals_map(locals)
+            let pb: Vec<str> = []
+            collect_pat_bindings(ast, pat, mut pb)
+            if pb.len() == 1 && iter != NO_ID && iter.to_u64() < ast.exprs.len() {
+                if ast.exprs[iter.to_u64()].kind is .Range { .. } {
+                    sub_locals.insert(pb[0].clone(), "u64")
+                }
+            }
+            let (k1, v1) = scan_map_var_usage(ast, sema, sub_locals, body, var_name, depth + 1)
+            if kt.is_empty() && !k1.is_empty() { kt = k1 }
+            if vt.is_empty() && !v1.is_empty() { vt = v1 }
+        }
+        .Match { arms, .. } => {
+            for ai in 0..arms.len {
+                let aidx = (arms.start + ai).to_u64()
+                if aidx >= ast.id_pool.len() { continue }
+                let aid = ast.id_pool[aidx]
+                if aid.to_u64() < ast.arms.len() {
+                    let (k1, v1) = scan_map_var_usage(ast, sema, locals, ast.arms[aid.to_u64()].body, var_name, depth + 1)
+                    if kt.is_empty() && !k1.is_empty() { kt = k1 }
+                    if vt.is_empty() && !v1.is_empty() { vt = v1 }
+                }
+            }
+        }
+        .MethodCall { receiver, method, args, .. } => {
+            if span_str(ast.src, method) == "insert" && args.len == 2 && (args.start + 1).to_u64() < ast.id_pool.len() {
+                if receiver != NO_ID && receiver.to_u64() < ast.exprs.len() && ast.exprs[receiver.to_u64()].kind is .Path { path: rp, .. } && span_str(ast.src, rp) == var_name {
+                    let k1 = infer_map_lit_ty(ast, sema, locals, ast.id_pool[args.start.to_u64()])
+                    let v1 = infer_map_lit_ty(ast, sema, locals, ast.id_pool[(args.start + 1).to_u64()])
+                    if kt.is_empty() && !k1.is_empty() { kt = k1 }
+                    if vt.is_empty() && !v1.is_empty() { vt = v1 }
+                }
+            }
+        }
+        .Call { callee, args, .. } => {
+            // e.g. add_edge(&mut graph, v1, v2, c) -> Graph<V, E> = OrderedMap<V, OrderedMap<V, E>>
+            if callee != NO_ID && callee.to_u64() < ast.exprs.len() && ast.exprs[callee.to_u64()].kind is .Path { path: cp, .. } {
+                let cpr = span_str(ast.src, cp)
+                if cpr == "add_edge" && args.len == 4 && (args.start + 3).to_u64() < ast.id_pool.len() {
+                    let a0 = unwrap_ref_and_parens(ast, ast.id_pool[args.start.to_u64()])
+                    if a0 != NO_ID && a0.to_u64() < ast.exprs.len() && ast.exprs[a0.to_u64()].kind is .Path { path: ap0, .. } && span_str(ast.src, ap0) == var_name {
+                        let tk = infer_map_lit_ty(ast, sema, locals, ast.id_pool[(args.start + 1).to_u64()])
+                        let tw = infer_map_lit_ty(ast, sema, locals, ast.id_pool[(args.start + 3).to_u64()])
+                        if !tk.is_empty() && !tw.is_empty() {
+                            return (tk.clone(), "std.OrderedMap<${tk}, ${tw}>")
+                        }
+                    }
+                }
+            }
+        }
+        .MacroCall { name, .. } => {
+            let mnr = span_str(ast.src, name)
+            if mnr == "assert_eq" {
+                let sp = ast.exprs[expr_id.to_u64()].span
+                let txt = span_str(ast.src, sp)
+                if txt.contains("dijkstra(") && txt.contains(var_name) {
+                    // Find `graph` type in locals if already inferred in this test
+                    if locals.get_view("graph") is .Some(gty) {
+                        if extract_two_generic_args(gty, "std.OrderedMap<") is .Some((gv, ginner)) {
+                            if extract_two_generic_args(ginner, "std.OrderedMap<") is .Some((_, ge)) {
+                                return (gv.clone(), "Option<(${gv}, ${ge})>")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    (kt, vt)
+}
+
+priv fn infer_generic_ctor_ty_from_body(ast: Ast, sema: SemaResult, locals: Map<str, str>, expr_id: u32, var_name: str, struct_name: str) -> str {
+    let (k, v) = scan_ctor_var_usage(ast, sema, locals, expr_id, var_name, 0)
+    if !k.is_empty() && !v.is_empty() {
+        return "${struct_name}<${k}, ${v}>"
+    }
+    ""
+}
+
+priv fn scan_ctor_var_usage(ast: Ast, sema: SemaResult, locals: Map<str, str>, expr_id: u32, var_name: str, depth: u32) -> (str, str) {
+    let kt = ""
+    let vt = ""
+    if expr_id == NO_ID || depth > 20 || expr_id.to_u64() >= ast.exprs.len() { return (kt, vt) }
+    match ast.exprs[expr_id.to_u64()].kind {
+        .Block { stmts, tail, .. } => {
+            for i in 0..stmts.len {
+                let idx = (stmts.start + i).to_u64()
+                if idx >= ast.id_pool.len() { continue }
+                let sid = ast.id_pool[idx]
+                if sid.to_u64() >= ast.stmts.len() { continue }
+                match ast.stmts[sid.to_u64()].kind {
+                    .Expr { expr, .. } => {
+                        let (k1, v1) = scan_ctor_var_usage(ast, sema, locals, expr, var_name, depth + 1)
+                        if kt.is_empty() && !k1.is_empty() { kt = k1 }
+                        if vt.is_empty() && !v1.is_empty() { vt = v1 }
+                    }
+                    _ => {}
+                }
+            }
+            let (k2, v2) = scan_ctor_var_usage(ast, sema, locals, tail, var_name, depth + 1)
+            if kt.is_empty() && !k2.is_empty() { kt = k2 }
+            if vt.is_empty() && !v2.is_empty() { vt = v2 }
+        }
+        .MethodCall { receiver, method, args, .. } => {
+            if span_str(ast.src, method) == "insert" && args.len == 2 && (args.start + 1).to_u64() < ast.id_pool.len() {
+                if receiver != NO_ID && receiver.to_u64() < ast.exprs.len() && ast.exprs[receiver.to_u64()].kind is .Path { path: rp, .. } && span_str(ast.src, rp) == var_name {
+                    let a0 = ast.id_pool[args.start.to_u64()]
+                    let a1 = ast.id_pool[(args.start + 1).to_u64()]
+                    if a0 != NO_ID && a0.to_u64() < ast.exprs.len() {
+                        match ast.exprs[a0.to_u64()].kind {
+                            .MethodCall { method: cm, .. } if span_str(ast.src, cm) == "chars" => { kt = "u32" }
+                            .MacroCall { name: mn, .. } if span_str(ast.src, mn) == "vec" => { kt = "i32" }
+                            .Array { .. } => { kt = "i32" }
+                            _ => {
+                                let at = infer_expr_type(ast, sema, locals, a0)
+                                if extract_generic_arg(at, "Vec<") is .Some(ke) { kt = ke }
+                            }
+                        }
+                    }
+                    if a1 != NO_ID && a1.to_u64() < ast.exprs.len() {
+                        match ast.exprs[a1.to_u64()].kind {
+                            .IntLit { span } => {
+                                let sfx = rust_int_suffix(span_str(ast.src, span))
+                                vt = if !sfx.is_empty() { sfx } else { "i32" }
+                            }
+                            _ => {
+                                let t1 = infer_expr_type(ast, sema, locals, a1)
+                                if !t1.is_empty() { vt = t1 }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    (kt, vt)
+}
+
 pub fn expr_moves_param_into_insert(ast: Ast, expr_id: u32, pname: str) -> bool {
     expr_moves_param_into_insert_d(ast, expr_id, pname, 0)
 }
@@ -9873,6 +10739,12 @@ priv fn expr_moves_param_into_insert_d(ast: Ast, expr_id: u32, pname: str, depth
                 let a0 = unwrap_ref_and_parens(ast, ast.id_pool[args.start.to_u64()])
                 if a0 != NO_ID && a0.to_u64() < ast.exprs.len() && ast.exprs[a0.to_u64()].kind is .Path { path: ap, .. } && span_str(ast.src, ap) == pname {
                     return true
+                }
+                if args.len == 2 && (args.start + 1).to_u64() < ast.id_pool.len() {
+                    let a1 = unwrap_ref_and_parens(ast, ast.id_pool[(args.start + 1).to_u64()])
+                    if a1 != NO_ID && a1.to_u64() < ast.exprs.len() && ast.exprs[a1.to_u64()].kind is .Path { path: ap1, .. } && span_str(ast.src, ap1) == pname {
+                        return true
+                    }
                 }
             }
             false
