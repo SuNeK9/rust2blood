@@ -942,6 +942,8 @@ priv fn emit_verify_main_body(
                             orig_args.push_str(") as ")
                             orig_args.push_str(target)
                             orig_args.push_byte(')')
+                        } else if osz == "opt_string" {
+                            orig_args.push_str("Some((${iv}).to_string())")
                         } else {
                             orig_args.push_str("Some(")
                             orig_args.push_str(iv.clone())

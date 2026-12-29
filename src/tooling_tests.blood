@@ -3850,3 +3850,60 @@ test "e2e wave 61b bridge verify Option<[T; N]> and Result<[T; N], E>" {
         assert rs_src.contains("-> Result<Result<Vec<u32>, String>, i32>")
     }
 }
+
+test "e2e wave 62b workspace --test --json runs blood test and reports test_ran/test_ok" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave62b_ws_test"
+        let crate_dir = "${base}/crate"
+        let src_dir = "${crate_dir}/src"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(src_dir) catch { _ => {} }
+        std.sys.write_text("${crate_dir}/Cargo.toml", "[package]\nname = \"wst\"\nversion = \"0.1.0\"\nedition = \"2021\"\n") catch { _ => {} }
+        std.sys.write_text("${src_dir}/lib.rs", "pub fn dbl(x: i64) -> i64 { x * 2 }\n#[test]\nfn it_works() { assert_eq!(dbl(21), 42); }\n") catch { _ => {} }
+        let rc = run_cli(["workspace", crate_dir, out_dir.clone(), "--test", "--json"])
+        assert rc == 0
+        let rep = std.sys.Fs.read_text("${out_dir}/translation.json") catch { _ => { assert false; return } }
+        assert rep.contains("\"check_ran\": true")
+        assert rep.contains("\"check_ok\": true")
+        assert rep.contains("\"test_ran\": true")
+        assert rep.contains("\"test_ok\": true")
+    }
+}
+
+test "e2e wave 62b bridge verify Option<&str> and Option<String> params" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave62b_opt_str_param"
+        let src_path = "${base}/os.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        pub fn opt_str_len(s: Option<&str>) -> usize {
+            match s {
+                Some(t) => t.len(),
+                None => 0,
+            }
+        }
+        pub fn opt_string_len(s: Option<String>) -> usize {
+            match s {
+                Some(t) => t.len(),
+                None => 0,
+            }
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir.clone(), "--verify", "--count", "8", "--namespace", "ospm"])
+        assert rc == 0
+
+        let h_src = std.sys.Fs.read_text("${out_dir}/bindings.h") catch { _ => { assert false; return } }
+        assert h_src.contains("uint8_t x0_has, const uint8_t *x0_ptr, size_t x0_len")
+
+        let rs_src = std.sys.Fs.read_text("${out_dir}/bindings.rs") catch { _ => { assert false; return } }
+        assert rs_src.contains("x0: Option<&str>")
+
+        let go_src = std.sys.Fs.read_text("${out_dir}/bindings.go") catch { _ => { assert false; return } }
+        assert go_src.contains("x0 *string")
+
+        let dts_src = std.sys.Fs.read_text("${out_dir}/node/index.d.ts") catch { _ => { assert false; return } }
+        assert dts_src.contains("x0: string | null")
+    }
+}

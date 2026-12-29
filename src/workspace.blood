@@ -9,6 +9,7 @@ namespace rust2blood
 pub struct WorkspaceOptions {
     pub namespace_name: str = "baport"
     pub check: bool = false
+    pub run_tests: bool = false
     pub verify: bool = false
     pub edges: bool = false
     pub count: u64 = 32
@@ -43,6 +44,9 @@ pub struct WorkspaceReport {
     pub check_ok: bool
     pub check_ran: bool = false
     pub check_output: str
+    pub test_ok: bool = false
+    pub test_ran: bool = false
+    pub test_output: str = ""
     pub verify_ok: bool = false
     pub verify_ran: bool = false
     pub verified_fns: u64 = 0
@@ -1184,6 +1188,10 @@ pub fn format_workspace_report_json(report: WorkspaceReport) -> str {
     out.push_str(if report.check_ran { "true" } else { "false" })
     out.push_str(",\n  \"check_ok\": ")
     out.push_str(if report.check_ok { "true" } else { "false" })
+    out.push_str(",\n  \"test_ran\": ")
+    out.push_str(if report.test_ran { "true" } else { "false" })
+    out.push_str(",\n  \"test_ok\": ")
+    out.push_str(if report.test_ok { "true" } else { "false" })
     out.push_str(",\n  \"verify_ran\": ")
     out.push_str(if report.verify_ran { "true" } else { "false" })
     out.push_str(",\n  \"verify_ok\": ")
@@ -3669,6 +3677,27 @@ priv fn ws_run_blood_check(out_dir: str) -> (bool, str) needs { std.sys.Process 
         std.sys.IoError { .. } => {
             ok = false
             "blood check io error"
+        }
+    }
+    (ok, msg)
+}
+
+priv fn ws_run_blood_test(out_dir: str) -> (bool, str) needs { std.sys.Process } {
+    let cmd = std.sys.command("blood")
+    cmd.args = ["--db", ".blood-db", "test", "--all-reaching"]
+    cmd.cwd = out_dir.clone()
+    let ok = true
+    let msg = try {
+        let cres = std.sys.Process.run(cmd)?
+        cres.stdout
+    } catch {
+        std.sys.Nonzero { .. } => {
+            ok = false
+            "blood test failed"
+        }
+        std.sys.IoError { .. } => {
+            ok = false
+            "blood test io error"
         }
     }
     (ok, msg)
@@ -6976,11 +7005,20 @@ pub fn run_workspace(
         let check_ok = false
         let check_ran = false
         let check_output = ""
-        if opts.check || opts.verify {
+        if opts.check || opts.verify || opts.run_tests {
             check_ran = true
             let (ok, msg) = ws_run_blood_check(out_dir)
             check_ok = ok
             check_output = msg
+        }
+        let test_ok = false
+        let test_ran = false
+        let test_output = ""
+        if opts.run_tests && check_ok {
+            test_ran = true
+            let (tok, tmsg) = ws_run_blood_test(out_dir)
+            test_ok = tok
+            test_output = tmsg
         }
         let verify_ok = false
         let verify_ran = false
@@ -7015,6 +7053,9 @@ pub fn run_workspace(
             check_ok: check_ok,
             check_ran: check_ran,
             check_output: check_output,
+            test_ok: test_ok,
+            test_ran: test_ran,
+            test_output: test_output,
             verify_ok: verify_ok,
             verify_ran: verify_ran,
             verified_fns: verified_fns,
@@ -7042,11 +7083,20 @@ pub fn run_workspace(
     let check_ok: bool = false
     let check_ran: bool = false
     let check_output: str = ""
-    if opts.check || opts.verify {
+    if opts.check || opts.verify || opts.run_tests {
         check_ran = true
         let (ok, msg) = ws_run_blood_check(out_dir)
         check_ok = ok
         check_output = msg
+    }
+    let test_ok = false
+    let test_ran = false
+    let test_output = ""
+    if opts.run_tests && check_ok {
+        test_ran = true
+        let (tok, tmsg) = ws_run_blood_test(out_dir)
+        test_ok = tok
+        test_output = tmsg
     }
     let verify_ok = false
     let verify_ran = false
@@ -7069,6 +7119,9 @@ pub fn run_workspace(
         check_ok: check_ok,
         check_ran: check_ran,
         check_output: check_output,
+        test_ok: test_ok,
+        test_ran: test_ran,
+        test_output: test_output,
         verify_ok: verify_ok,
         verify_ran: verify_ran,
         verified_fns: verified_fns,

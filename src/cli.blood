@@ -16,6 +16,7 @@ pub struct CliArgs {
     pub edges: bool = false
     pub do_bench: bool = false
     pub do_check: bool = false
+    pub do_test: bool = false
     pub json: bool = false
     pub strict: bool = false
     pub no_tests: bool = false
@@ -60,6 +61,7 @@ pub fn cli_help_text() -> str {
     out.push_str("  --seed S          PRNG seed for --verify (default: 42)\n")
     out.push_str("  --bench           Benchmark Rust vs Blood native latency\n")
     out.push_str("  --check           Run blood check on generated package\n")
+    out.push_str("  --test            Run blood test --all-reaching on generated workspace\n")
     out.push_str("  --json            Emit machine-readable JSON report\n")
     out.push_str("  --strict          Fail on unsupported constructs instead of stubbing\n")
     out.push_str("  --no-tests        Omit translated #[test] functions\n")
@@ -108,6 +110,8 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs {
             parsed.do_verify = true
         } else if a == "--check" {
             parsed.do_check = true
+        } else if a == "--test" {
+            parsed.do_test = true
         } else if a == "--json" {
             parsed.json = true
         } else if a == "--strict" {
@@ -467,6 +471,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.sys.Threads } {
         let ws_opts = WorkspaceOptions {
             namespace_name: cfg.namespace_name.clone(),
             check: cfg.do_check,
+            run_tests: cfg.do_test,
             verify: cfg.do_verify,
             edges: cfg.edges,
             count: cfg.count,
@@ -500,8 +505,11 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.sys.Threads } {
             if cfg.do_verify && !report.verify_ok && report.verify_output.len() > 0 {
                 std.sys.Stdio.eprintln("error: ${report.verify_output}")
             }
+            if cfg.do_test && !report.test_ok && report.test_output.len() > 0 {
+                std.sys.Stdio.eprintln("error: ${report.test_output}")
+            }
         }
-        return if (cfg.do_check && !report.check_ok) || (cfg.do_verify && (!report.check_ok || !report.verify_ok)) { 1 } else { 0 }
+        return if (cfg.do_check && !report.check_ok) || (cfg.do_test && (!report.check_ok || !report.test_ok)) || (cfg.do_verify && (!report.check_ok || !report.verify_ok)) { 1 } else { 0 }
     }
 
     if cfg.command == "bench" {
