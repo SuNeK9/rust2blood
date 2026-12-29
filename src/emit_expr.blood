@@ -440,6 +440,32 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
                     let is_mut_pat = pat != NO_ID && pat.to_u64() < ast.pats.len() && ast.pats[pat.to_u64()].kind is .Ident { is_mut: true, .. }
                     if is_mut_pat && ctx.borrowed_noncopy_params.contains(ipr_cl) {
                         rendered_init = "${rendered_init}.clone()"
+                    } else if rendered_ty.starts_with("Vec<") {
+                        let ity_sl = infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, init_cl)
+                        if ity_sl.starts_with("[") && ity_sl.ends_with("]") && !ity_sl.contains(";") {
+                            rendered_init = "${rendered_init}.to_vec()"
+                        }
+                    }
+                } else if rendered_ty.starts_with("Vec<") && init_cl != NO_ID && init_cl.to_u64() < ast.exprs.len() {
+                    let chk_sl = init_cl
+                    if ast.exprs[chk_sl.to_u64()].kind is .Block { stmts: sb_sl, tail: tb_sl, is_unsafe: true } && sb_sl.len == 0 && tb_sl != NO_ID {
+                        chk_sl = unwrap_parens_id(ast, tb_sl)
+                        while chk_sl != NO_ID && chk_sl.to_u64() < ast.exprs.len() {
+                            match ast.exprs[chk_sl.to_u64()].kind {
+                                .Unary { op, operand } if op is .Deref || op is .Ref || op is .RefMut => { chk_sl = unwrap_parens_id(ast, operand) }
+                                .Paren { inner } => { chk_sl = unwrap_parens_id(ast, inner) }
+                                _ => break
+                            }
+                        }
+                    }
+                    if chk_sl != NO_ID && chk_sl.to_u64() < ast.exprs.len() && ast.exprs[chk_sl.to_u64()].kind is .Cast { expr: ce_sl, .. } {
+                        let ci_sl = unwrap_parens_id(ast, ce_sl)
+                        if ci_sl != NO_ID && ci_sl.to_u64() < ast.exprs.len() && ast.exprs[ci_sl.to_u64()].kind is .MethodCall { receiver: cr_sl, method: cm_sl, args: ca_sl, .. } && ca_sl.len == 0 && (span_str(ast.src, cm_sl) == "as_ptr" || span_str(ast.src, cm_sl) == "as_mut_ptr") {
+                            let cr_ty = infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, cr_sl)
+                            if cr_ty.starts_with("[") && cr_ty.ends_with("]") && !cr_ty.contains(";") {
+                                rendered_init = "${rendered_init}.to_vec()"
+                            }
+                        }
                     }
                 }
                 ctx.out.push_str(" = ")
@@ -657,6 +683,30 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
                         }
                         return
                     }
+                } else if ik is .Struct(sid) {
+                    let saved_out = std.mem.replace(mut ctx.out, std.bytes.Bytes.with_capacity(128))
+                    let saved_indent = ctx.indent
+                    ctx.indent = 0
+                    emit_struct_decl(mut ctx, ast, sema, sid)
+                    let rendered = ctx.out.to_str() catch { std.Malformed => "" }
+                    ctx.out = saved_out
+                    ctx.indent = saved_indent
+                    if !rendered.is_empty() {
+                        ctx.hoisted_fns.push(rendered)
+                    }
+                    return
+                } else if ik is .Enum(eid) {
+                    let saved_out = std.mem.replace(mut ctx.out, std.bytes.Bytes.with_capacity(128))
+                    let saved_indent = ctx.indent
+                    ctx.indent = 0
+                    emit_enum_decl(mut ctx, ast, sema, eid)
+                    let rendered = ctx.out.to_str() catch { std.Malformed => "" }
+                    ctx.out = saved_out
+                    ctx.indent = saved_indent
+                    if !rendered.is_empty() {
+                        ctx.hoisted_fns.push(rendered)
+                    }
+                    return
                 } else if ik is .Unsupported(_) {
                     if parse_macro_rules_def(ast.src, ast.items[item.to_u64()].span, ctx.opts.namespace_name, false) is .Some(mdef) {
                         ctx.macro_defs.insert(mdef.name.clone(), mdef)
@@ -4330,6 +4380,21 @@ priv fn emit_arg_list(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, args: IdRang
                         }
                     }
                     if !param_concrete {
+                        let need_to_vec = false
+                        if !fn_name.is_empty() {
+                            let pt_v = ""
+                            if sema.fn_sigs.get_view(fn_name) is .Some(sig) && i.to_u64() < sig.param_types.len() {
+                                pt_v = sig.param_types[i.to_u64()].clone()
+                            } else if fn_name.contains("::") {
+                                let mk_v = fn_name.replace("::", ".")
+                                if sema.method_sigs.get_view(mk_v) is .Some(msig) && i.to_u64() < msig.param_types.len() {
+                                    pt_v = msig.param_types[i.to_u64()].clone()
+                                }
+                            }
+                            if pt_v.starts_with("Vec<") {
+                                need_to_vec = true
+                            }
+                        }
                         ctx.out.push_byte('[')
                         for ei in 0..elems.len {
                             if ei > 0 { ctx.out.push_str(", ") }
@@ -4342,6 +4407,9 @@ priv fn emit_arg_list(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, args: IdRang
                             }
                         }
                         ctx.out.push_byte(']')
+                        if need_to_vec {
+                            ctx.out.push_str(".to_vec()")
+                        }
                         continue
                     }
                 }
@@ -4349,6 +4417,7 @@ priv fn emit_arg_list(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, args: IdRang
             // Annotate untyped fill literals in `Vec.filled(n, 0)` / `Vec.filled(n, 0xff)` from callee param element type.
             let pt = ""
             let clone_for_move = false
+            let arr_to_vec = false
             if !fn_name.is_empty() {
                 if sema.fn_sigs.get_view(fn_name) is .Some(sig) && i.to_u64() < sig.param_types.len() {
                     pt = sig.param_types[i.to_u64()].clone()
@@ -4364,14 +4433,24 @@ priv fn emit_arg_list(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, args: IdRang
                             }
                         }
                     }
+                } else if fn_name.contains("::") {
+                    let mk_a = fn_name.replace("::", ".")
+                    if sema.method_sigs.get_view(mk_a) is .Some(msig) && i.to_u64() < msig.param_types.len() {
+                        pt = msig.param_types[i.to_u64()].clone()
+                    }
+                }
+                if (pt.starts_with("Vec<") || fn_name.ends_with("::from_iter")) && ast.exprs[eff_aid.to_u64()].kind is .Array { elems: ae } && ae.len > 0 && ae.start.to_u64() < ast.id_pool.len() && !is_untyped_int_expr(ast, ast.id_pool[ae.start.to_u64()]) {
+                    arr_to_vec = true
                 }
             }
-            if !clone_for_move && emit_vec_filled_annotated(mut ctx, ast, sema, aid, pt) {
+            if !clone_for_move && !arr_to_vec && emit_vec_filled_annotated(mut ctx, ast, sema, aid, pt) {
                 continue
             }
             emit_expr(mut ctx, ast, sema, aid)
             if clone_for_move {
                 ctx.out.push_str(".clone()")
+            } else if arr_to_vec {
+                ctx.out.push_str(".to_vec()")
             }
             continue
         }
@@ -7347,6 +7426,65 @@ priv fn emit_while(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, cond: u32, body
 priv fn emit_while_let(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat: u32, scrutinee: u32, body: u32) {
     if try_emit_while_let_vec_iter(mut ctx, ast, sema, pat, scrutinee, body) {
         return
+    }
+    if pat != NO_ID && pat.to_u64() < ast.pats.len() && ast.pats[pat.to_u64()].kind is .Slice { elems } && elems.len == 2 && (elems.start + 1).to_u64() < ast.id_pool.len() {
+        let ep0 = ast.id_pool[elems.start.to_u64()]
+        let ep1 = ast.id_pool[(elems.start + 1).to_u64()]
+        if ep0 != NO_ID && ep0.to_u64() < ast.pats.len() {
+            let rest_nm = ""
+            let is_rest0 = false
+            match ast.pats[ep0.to_u64()].kind {
+                .Rest => { is_rest0 = true }
+                .Ident { name: rn, subpat, .. } => {
+                    if subpat != NO_ID && subpat.to_u64() < ast.pats.len() && ast.pats[subpat.to_u64()].kind is .Rest {
+                        is_rest0 = true
+                        rest_nm = span_str(ast.src, rn)
+                    }
+                }
+                _ => {}
+            }
+            if is_rest0 {
+                let pbinds_s: Vec<str> = []
+                collect_pat_bindings(ast, pat, mut pbinds_s)
+                ctx.out.push_str("loop {\n")
+                ctx.indent += 1
+                ctx.write_indent()
+                ctx.out.push_str("if ")
+                emit_expr(mut ctx, ast, sema, scrutinee)
+                ctx.out.push_str(".len() < 1 { break }\n")
+                ctx.write_indent()
+                ctx.out.push_str("match ")
+                emit_expr(mut ctx, ast, sema, scrutinee)
+                ctx.out.push_byte('[')
+                emit_expr(mut ctx, ast, sema, scrutinee)
+                ctx.out.push_str(".len() - 1] {\n")
+                ctx.indent += 1
+                ctx.write_indent()
+                emit_pat(mut ctx, ast, sema, ep1)
+                ctx.out.push_str(" => {}\n")
+                ctx.push_line("_ => { break }")
+                ctx.indent -= 1
+                ctx.push_line("}")
+                if !rest_nm.is_empty() && rest_nm != "_" {
+                    ctx.write_indent()
+                    ctx.out.push_str("let ")
+                    ctx.out.push_str(escape_blood_ident(rest_nm))
+                    ctx.out.push_str(" = ")
+                    emit_expr(mut ctx, ast, sema, scrutinee)
+                    ctx.out.push_str("[0..(")
+                    emit_expr(mut ctx, ast, sema, scrutinee)
+                    ctx.out.push_str(".len() - 1)]\n")
+                }
+                let saved_locals_s = if pbinds_s.len() > 0 { clone_locals_map(ctx.locals) } else { Map.new<str, str>() }
+                if pbinds_s.len() > 0 { insert_pat_locals(mut ctx, pbinds_s) }
+                emit_block_contents(mut ctx, ast, sema, body)
+                if pbinds_s.len() > 0 { ctx.locals = saved_locals_s }
+                ctx.indent -= 1
+                ctx.write_indent()
+                ctx.out.push_byte('}')
+                return
+            }
+        }
     }
     let pbinds: Vec<str> = []
     collect_pat_bindings(ast, pat, mut pbinds)
