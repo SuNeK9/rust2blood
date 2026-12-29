@@ -37,9 +37,9 @@ priv enum IterSrcKind {
     RSplit { sep: u32 }
     RSplitN { count: u32, sep: u32 }
     SplitWhitespace
-    Chunks { size: u32, exact: bool }
+    Chunks { size: u32, exact: bool, size_span: Span }
     RChunks { size: u32, exact: bool }
-    Windows { size: u32 }
+    Windows { size: u32, size_span: Span }
     MapKeys { ordered: bool }
     MapValues { ordered: bool }
     MapEntries
@@ -60,6 +60,55 @@ priv struct IterChain {
     pub term_turbofish: IdRange
     pub term_args: IdRange
     pub target_ty: str
+}
+
+priv fn turbofish_const_size_span(ast: Ast, turbofish: IdRange) -> Span {
+    if turbofish.len == 1 && turbofish.start.to_u64() < ast.id_pool.len() {
+        let tid = ast.id_pool[turbofish.start.to_u64()]
+        if tid != NO_ID && tid.to_u64() < ast.tys.len() {
+            if ast.tys[tid.to_u64()].kind is .Path { path, args: _ } {
+                return path
+            }
+        }
+    }
+    Span { start: 0, end: 0 }
+}
+
+priv fn clean_const_usize_str(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == '_' { continue }
+        if b >= '0' && b <= '9' {
+            out.push_byte(b)
+        } else {
+            break
+        }
+    }
+    if out.is_empty() { raw.trim() } else { out.to_str() catch { std.Malformed => raw.trim() } }
+}
+
+priv fn emit_iter_size(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, size: u32, size_span: Span) {
+    if size != NO_ID {
+        emit_expr(mut ctx, ast, sema, size)
+    } else {
+        ctx.out.push_str(clean_const_usize_str(span_str(ast.src, size_span)))
+    }
+}
+
+priv fn unwrap_slice_pat(ast: Ast, pat_id: u32) -> (bool, IdRange) {
+    let cur = pat_id
+    for _ in 0..4 {
+        if cur == NO_ID || cur.to_u64() >= ast.pats.len() {
+            return (false, empty_range())
+        }
+        match ast.pats[cur.to_u64()].kind {
+            .Ref { is_mut: _, inner } => cur = inner
+            .Slice { elems } => return (true, elems)
+            _ => return (false, empty_range())
+        }
+    }
+    (false, empty_range())
 }
 
 priv fn match_std_iter_source(ast: Ast, expr_id: u32) -> (bool, IterSrcKind, u32) {
@@ -122,7 +171,7 @@ priv fn is_iter_chain_expr(ast: Ast, expr_id: u32) -> bool {
                 let m = span_str(ast.src, msp)
                 return match m {
                     "iter" | "into_iter" | "iter_mut" | "bytes" | "chars" | "char_indices"
-                    | "lines" | "split" | "split_inclusive" | "split_terminator" | "splitn" | "rsplit" | "rsplitn" | "split_whitespace" | "split_ascii_whitespace" | "chunks" | "chunks_mut" | "chunks_exact" | "chunks_exact_mut" | "rchunks" | "rchunks_exact" | "windows"
+                    | "lines" | "split" | "split_inclusive" | "split_terminator" | "splitn" | "rsplit" | "rsplitn" | "split_whitespace" | "split_ascii_whitespace" | "chunks" | "chunks_mut" | "chunks_exact" | "chunks_exact_mut" | "array_chunks" | "rchunks" | "rchunks_exact" | "windows" | "array_windows"
                     | "keys" | "into_keys" | "values" | "into_values"
                     | "copied" | "cloned" | "by_ref" | "fuse"
                     | "filter" | "filter_map" | "map_while" | "flat_map" | "flatten" | "scan" | "inspect" | "map" | "enumerate"
@@ -620,7 +669,7 @@ priv fn collect_iter_chain(ast: Ast, start_expr: u32) -> (bool, u32, IterSrcKind
         }
         let ce = ast.exprs[cur.to_u64()]
         match ce.kind {
-            .MethodCall { receiver: next_recv, method: msp, turbofish: _, args: margs } => {
+            .MethodCall { receiver: next_recv, method: msp, turbofish: mtf, args: margs } => {
                 let m = span_str(ast.src, msp)
                 if (m == "copied" || m == "cloned" || m == "by_ref" || m == "fuse") && margs.len == 0 {
                     cur = next_recv
@@ -691,12 +740,17 @@ priv fn collect_iter_chain(ast: Ast, start_expr: u32) -> (bool, u32, IterSrcKind
                     break
                 } else if (m == "chunks" || m == "chunks_mut") && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
                     source_expr = next_recv
-                    src_kind = .Chunks { size: ast.id_pool[margs.start.to_u64()], exact: false }
+                    src_kind = .Chunks { size: ast.id_pool[margs.start.to_u64()], exact: false, size_span: Span { start: 0, end: 0 } }
                     found_source = true
                     break
                 } else if (m == "chunks_exact" || m == "chunks_exact_mut") && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
                     source_expr = next_recv
-                    src_kind = .Chunks { size: ast.id_pool[margs.start.to_u64()], exact: true }
+                    src_kind = .Chunks { size: ast.id_pool[margs.start.to_u64()], exact: true, size_span: Span { start: 0, end: 0 } }
+                    found_source = true
+                    break
+                } else if m == "array_chunks" && margs.len == 0 && mtf.len == 1 {
+                    source_expr = next_recv
+                    src_kind = .Chunks { size: NO_ID, exact: true, size_span: turbofish_const_size_span(ast, mtf) }
                     found_source = true
                     break
                 } else if m == "rchunks" && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
@@ -711,7 +765,12 @@ priv fn collect_iter_chain(ast: Ast, start_expr: u32) -> (bool, u32, IterSrcKind
                     break
                 } else if m == "windows" && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
                     source_expr = next_recv
-                    src_kind = .Windows { size: ast.id_pool[margs.start.to_u64()] }
+                    src_kind = .Windows { size: ast.id_pool[margs.start.to_u64()], size_span: Span { start: 0, end: 0 } }
+                    found_source = true
+                    break
+                } else if m == "array_windows" && margs.len == 0 && mtf.len == 1 {
+                    source_expr = next_recv
+                    src_kind = .Windows { size: NO_ID, size_span: turbofish_const_size_span(ast, mtf) }
                     found_source = true
                     break
                 } else if (m == "keys" || m == "into_keys") && margs.len == 0 {
@@ -1898,6 +1957,7 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
     let for_stages_rev: Vec<IterStageKind> = []
     let is_iter_mut = false
     let is_chunks_mut = false
+    let has_noop = false
     let src_kind: IterSrcKind = .Normal
     let src_expr = NO_ID
     let matched_any = false
@@ -1906,7 +1966,7 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
         if cur == NO_ID || cur.to_u64() >= ast.exprs.len() {
             break
         }
-        if ast.exprs[cur.to_u64()].kind is .MethodCall { receiver, method, turbofish: _, args } {
+        if ast.exprs[cur.to_u64()].kind is .MethodCall { receiver, method, turbofish: mtf, args } {
             let m = span_str(ast.src, method)
             if m == "enumerate" && args.len == 0 {
                 if has_rev {
@@ -1996,6 +2056,7 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                 cur = receiver
                 continue
             } else if (m == "copied" || m == "cloned" || m == "by_ref" || m == "fuse") && args.len == 0 {
+                has_noop = true
                 matched_any = true
                 cur = receiver
                 continue
@@ -2019,14 +2080,19 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                 matched_any = true
                 break
             } else if (m == "chunks" || m == "chunks_mut") && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
-                src_kind = .Chunks { size: ast.id_pool[args.start.to_u64()], exact: false }
+                src_kind = .Chunks { size: ast.id_pool[args.start.to_u64()], exact: false, size_span: Span { start: 0, end: 0 } }
                 is_chunks_mut = m == "chunks_mut"
                 src_expr = receiver
                 matched_any = true
                 break
             } else if (m == "chunks_exact" || m == "chunks_exact_mut") && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
-                src_kind = .Chunks { size: ast.id_pool[args.start.to_u64()], exact: true }
+                src_kind = .Chunks { size: ast.id_pool[args.start.to_u64()], exact: true, size_span: Span { start: 0, end: 0 } }
                 is_chunks_mut = m == "chunks_exact_mut"
+                src_expr = receiver
+                matched_any = true
+                break
+            } else if m == "array_chunks" && args.len == 0 && mtf.len == 1 {
+                src_kind = .Chunks { size: NO_ID, exact: true, size_span: turbofish_const_size_span(ast, mtf) }
                 src_expr = receiver
                 matched_any = true
                 break
@@ -2041,7 +2107,12 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                 matched_any = true
                 break
             } else if m == "windows" && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
-                src_kind = .Windows { size: ast.id_pool[args.start.to_u64()] }
+                src_kind = .Windows { size: ast.id_pool[args.start.to_u64()], size_span: Span { start: 0, end: 0 } }
+                src_expr = receiver
+                matched_any = true
+                break
+            } else if m == "array_windows" && args.len == 0 && mtf.len == 1 {
+                src_kind = .Windows { size: NO_ID, size_span: turbofish_const_size_span(ast, mtf) }
                 src_expr = receiver
                 matched_any = true
                 break
@@ -2142,49 +2213,15 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
         }
         break
     }
-    let pat_is_slice = pat != NO_ID && pat.to_u64() < ast.pats.len() && ast.pats[pat.to_u64()].kind is .Slice { .. }
+    let (pat_is_slice, slice_elems) = unwrap_slice_pat(ast, pat)
     if !matched_any || src_expr == NO_ID {
         if pat_is_slice {
-            if ast.pats[pat.to_u64()].kind is .Slice { elems } {
-                let av = ctx.fresh_tmp("farr")
-                ctx.out.push_str("for ${av} in ")
-                emit_expr(mut ctx, ast, sema, iter)
-                ctx.out.push_str(" {\n")
-                ctx.indent += 1
-                emit_slice_pat_binds(mut ctx, ast, sema, elems, av)
-                let pbinds: Vec<str> = []
-                collect_pat_bindings(ast, pat, mut pbinds)
-                let saved_locals = if pbinds.len() > 0 { clone_locals_map(ctx.locals) } else { Map.new<str, str>() }
-                if pbinds.len() > 0 { insert_pat_locals(mut ctx, pbinds) }
-                emit_block_contents(mut ctx, ast, sema, body)
-                if pbinds.len() > 0 { ctx.locals = saved_locals }
-                ctx.indent -= 1
-                ctx.write_indent()
-                ctx.out.push_byte('}')
-                return true
-            }
-        }
-        return false
-    }
-    if src_kind is .Empty {
-        ctx.out.push_str("{}")
-        return true
-    }
-    // Only intercept when we actually transform the source or add enumerate/rev/take/skip/step/chain/cycle/flat_map/zip/iter_mut
-    let has_pred = !for_stages_rev.is_empty()
-    let needs_special = has_enum || has_rev || has_take || has_skip || has_step || has_chain || has_cycle || has_flat_map || has_zip || has_pred || is_iter_mut || pat_is_slice || !(src_kind is .Normal)
-    if !needs_special || (has_zip && has_rev) || (has_zip && has_chain) || (has_cycle && (!has_take || has_rev || has_chain || has_zip || is_iter_mut || has_flat_map)) || (has_flat_map && (has_rev || has_chain || has_zip || is_iter_mut)) {
-        return false
-    }
-    if pat_is_slice && !has_enum && !has_rev && !has_take && !has_skip && !has_step && !has_chain && !has_zip && !has_pred && !is_iter_mut && (src_kind is .Normal) {
-        if ast.pats[pat.to_u64()].kind is .Slice { elems } {
             let av = ctx.fresh_tmp("farr")
             ctx.out.push_str("for ${av} in ")
-            let target_it = if matched_any && src_expr != NO_ID { src_expr } else { iter }
-            emit_expr(mut ctx, ast, sema, target_it)
+            emit_expr(mut ctx, ast, sema, iter)
             ctx.out.push_str(" {\n")
             ctx.indent += 1
-            emit_slice_pat_binds(mut ctx, ast, sema, elems, av)
+            emit_slice_pat_binds(mut ctx, ast, sema, slice_elems, av)
             let pbinds: Vec<str> = []
             collect_pat_bindings(ast, pat, mut pbinds)
             let saved_locals = if pbinds.len() > 0 { clone_locals_map(ctx.locals) } else { Map.new<str, str>() }
@@ -2196,6 +2233,54 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
             ctx.out.push_byte('}')
             return true
         }
+        return false
+    }
+    if src_kind is .Empty {
+        ctx.out.push_str("{}")
+        return true
+    }
+    // Only intercept when we actually transform the source or add enumerate/rev/take/skip/step/chain/cycle/flat_map/zip/iter_mut
+    let has_pred = !for_stages_rev.is_empty()
+    let needs_special = has_enum || has_rev || has_take || has_skip || has_step || has_chain || has_cycle || has_flat_map || has_zip || has_pred || is_iter_mut || pat_is_slice || has_noop || !(src_kind is .Normal)
+    if !needs_special || (has_zip && has_rev) || (has_zip && has_chain) || (has_cycle && (!has_take || has_rev || has_chain || has_zip || is_iter_mut || has_flat_map)) || (has_flat_map && (has_rev || has_chain || has_zip || is_iter_mut)) {
+        return false
+    }
+    if (pat_is_slice || has_noop) && !has_enum && !has_rev && !has_take && !has_skip && !has_step && !has_chain && !has_zip && !has_pred && !is_iter_mut && (src_kind is .Normal) {
+        if pat_is_slice {
+            let av = ctx.fresh_tmp("farr")
+            ctx.out.push_str("for ${av} in ")
+            let target_it = if matched_any && src_expr != NO_ID { src_expr } else { iter }
+            emit_expr(mut ctx, ast, sema, target_it)
+            ctx.out.push_str(" {\n")
+            ctx.indent += 1
+            emit_slice_pat_binds(mut ctx, ast, sema, slice_elems, av)
+            let pbinds: Vec<str> = []
+            collect_pat_bindings(ast, pat, mut pbinds)
+            let saved_locals = if pbinds.len() > 0 { clone_locals_map(ctx.locals) } else { Map.new<str, str>() }
+            if pbinds.len() > 0 { insert_pat_locals(mut ctx, pbinds) }
+            emit_block_contents(mut ctx, ast, sema, body)
+            if pbinds.len() > 0 { ctx.locals = saved_locals }
+            ctx.indent -= 1
+            ctx.write_indent()
+            ctx.out.push_byte('}')
+            return true
+        }
+        ctx.out.push_str("for ")
+        emit_pat(mut ctx, ast, sema, pat)
+        ctx.out.push_str(" in ")
+        emit_expr(mut ctx, ast, sema, src_expr)
+        ctx.out.push_str(" {\n")
+        ctx.indent += 1
+        let pbinds: Vec<str> = []
+        collect_pat_bindings(ast, pat, mut pbinds)
+        let saved_locals = if pbinds.len() > 0 { clone_locals_map(ctx.locals) } else { Map.new<str, str>() }
+        if pbinds.len() > 0 { insert_pat_locals(mut ctx, pbinds) }
+        emit_block_contents(mut ctx, ast, sema, body)
+        if pbinds.len() > 0 { ctx.locals = saved_locals }
+        ctx.indent -= 1
+        ctx.write_indent()
+        ctx.out.push_byte('}')
+        return true
     }
 
     // Native Blood in-place mutable iteration: `for (i, x) in xs.iter_mut().enumerate()` -> `let _e: u64 = 0; for x in mut xs { let i = _e; _e += 1; ... }`
@@ -2944,7 +3029,7 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
         }
     } else {
     match src_kind {
-        .Chunks { size, exact } => {
+        .Chunks { size, exact, size_span } => {
             let src_ty = infer_expr_type(ast, sema, ctx.locals, src_expr)
             let use_slice_mut = is_chunks_mut && src_ty.starts_with("Vec<")
             let single_enum = has_enum && for_stages_rev.len() == 1 && for_stages_rev[0] is .Enumerate
@@ -2967,7 +3052,7 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
             }
             ctx.write_indent()
             ctx.out.push_str("let ${csz} = ")
-            emit_expr(mut ctx, ast, sema, size)
+            emit_iter_size(mut ctx, ast, sema, size, size_span)
             ctx.out.push_byte('\n')
             ctx.push_line("let ${civ}: u64 = 0")
             if use_slice_mut {
@@ -3075,7 +3160,7 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
             ctx.push_line("let ${elem} = ${csv}[${cst}..${civ}]")
             ctx.push_line("${civ} = ${cst}")
         }
-        .Windows { size } => {
+        .Windows { size, size_span } => {
             let wsv = ctx.fresh_tmp("fwsrc")
             let wsz = ctx.fresh_tmp("fwsz")
             let wiv = ctx.fresh_tmp("fwi")
@@ -3085,7 +3170,7 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
             ctx.out.push_byte('\n')
             ctx.write_indent()
             ctx.out.push_str("let ${wsz} = ")
-            emit_expr(mut ctx, ast, sema, size)
+            emit_iter_size(mut ctx, ast, sema, size, size_span)
             ctx.out.push_byte('\n')
             ctx.push_line("let ${wiv}: u64 = 0")
             ctx.push_line("while ${wiv} + ${wsz} <= ${wsv}.len() {")
@@ -3576,8 +3661,9 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                         emit_pat(mut ctx, ast, sema, p0)
                         ctx.out.push_str(" = ${ev}\n")
                         ctx.push_line("${ev} += 1")
-                        if p1 != NO_ID && p1.to_u64() < ast.pats.len() && ast.pats[p1.to_u64()].kind is .Slice { elems: se } {
-                            emit_slice_pat_binds(mut ctx, ast, sema, se, elem)
+                        let (p1_is_slice, p1_se) = unwrap_slice_pat(ast, p1)
+                        if p1_is_slice {
+                            emit_slice_pat_binds(mut ctx, ast, sema, p1_se, elem)
                         } else {
                             ctx.write_indent()
                             ctx.out.push_str("let ")
@@ -3753,8 +3839,8 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
     }
 
     if !direct_zip_bind && !direct_enum_bind {
-        if pat_is_slice && !has_enum && ast.pats[pat.to_u64()].kind is .Slice { elems } {
-            emit_slice_pat_binds(mut ctx, ast, sema, elems, elem)
+        if pat_is_slice && !has_enum {
+            emit_slice_pat_binds(mut ctx, ast, sema, slice_elems, elem)
         } else {
             ctx.write_indent()
             ctx.out.push_str("let ")
@@ -4049,7 +4135,7 @@ priv fn infer_chain_elem_ty(ast: Ast, sema: SemaResult, locals: Map<str, str>, c
         .CharIndices => "(u64, u32)"
         .Lines | .SplitInclusive { sep: _ } | .SplitTerminator { sep: _ } | .SplitN { count: _, sep: _ } | .RSplitN { count: _, sep: _ } | .SplitWhitespace => "str"
         .Split { sep } | .RSplit { sep } => if is_closure_expr_id(ast, sep) { "" } else { "str" }
-        .Chunks { size: _, exact: _ } | .RChunks { size: _, exact: _ } | .Windows { size: _ } | .Empty => ""
+        .Chunks { size: _, exact: _, size_span: _ } | .RChunks { size: _, exact: _ } | .Windows { size: _, size_span: _ } | .Empty => ""
         .Once { val } | .Repeat { val } => infer_expr_type(ast, sema, locals, val)
         .Successors { init, next_fn: _ } => unwrap_result_or_option_inner(infer_expr_type(ast, sema, locals, init))
         .RepeatWith { gen_fn } => {
@@ -5450,7 +5536,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             ctx.push_line("let ${elem} = (${civ}, _cch)")
             ctx.push_line("${civ} += ${cdv}.len")
         }
-    } else if chain.src_kind is .Chunks { size, exact } {
+    } else if chain.src_kind is .Chunks { size, exact, size_span } {
         let csv = ctx.fresh_tmp("csrc")
         let csz = ctx.fresh_tmp("csz")
         let civ = ctx.fresh_tmp("ci")
@@ -5460,7 +5546,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         ctx.out.push_byte('\n')
         ctx.write_indent()
         ctx.out.push_str("let ${csz} = ")
-        emit_expr(mut ctx, ast, sema, size)
+        emit_iter_size(mut ctx, ast, sema, size, size_span)
         ctx.out.push_byte('\n')
         ctx.push_line("let ${civ}: u64 = 0")
         if exact {
@@ -5500,7 +5586,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         }
         ctx.push_line("let ${elem} = ${csv}[${cst}..${civ}]")
         ctx.push_line("${civ} = ${cst}")
-    } else if chain.src_kind is .Windows { size } {
+    } else if chain.src_kind is .Windows { size, size_span } {
         let wsv = ctx.fresh_tmp("wsrc")
         let wsz = ctx.fresh_tmp("wsz")
         let wiv = ctx.fresh_tmp("wi")
@@ -5510,7 +5596,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         ctx.out.push_byte('\n')
         ctx.write_indent()
         ctx.out.push_str("let ${wsz} = ")
-        emit_expr(mut ctx, ast, sema, size)
+        emit_iter_size(mut ctx, ast, sema, size, size_span)
         ctx.out.push_byte('\n')
         ctx.push_line("let ${wiv}: u64 = 0")
         ctx.push_line("while ${wiv} + ${wsz} <= ${wsv}.len() {")
@@ -10127,5 +10213,102 @@ test "iter wave60d fallible map set collect intersperse arr into_iter sign0 fmt 
     assert(!out.code.contains(".intersperse("))
     provide { std.sys.Host } {
         check_iter_e2e("wave60d_fms_isp_sign0_slice_m", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave61d slice pat windows chunks array_windows fuse struct matches escaped braces e2e" {
+    let src = """
+    pub struct Point {
+        pub x: i64,
+        pub y: i64,
+    }
+
+    pub enum Shape {
+        Rect { w: i64, h: i64 },
+        Dot,
+    }
+
+    pub fn slice_pats_win_chunks(xs: &[i64]) -> (i64, i64, i64, i64) {
+        let mut ws: i64 = 0;
+        for [a, b, c] in xs.windows(3) {
+            ws += a + b + c;
+        }
+        let mut cs: i64 = 0;
+        for [a, b] in xs.chunks_exact(2) {
+            cs += a * b;
+        }
+        let mut ecs: i64 = 0;
+        for (i, [a, b]) in xs.chunks_exact(2).enumerate() {
+            ecs += (i as i64) * (a + b);
+        }
+        let mut rcs: i64 = 0;
+        for &[a, b] in xs.chunks_exact(2) {
+            rcs += b - a;
+        }
+        (ws, cs, ecs, rcs)
+    }
+
+    pub fn array_win_and_chunks(xs: &[i64]) -> (i64, i64, usize, usize) {
+        let mut aws: i64 = 0;
+        for [a, b, c] in xs.array_windows::<3>() {
+            aws += a * 100 + b * 10 + c;
+        }
+        let mut acs: i64 = 0;
+        for [a, b] in xs.array_chunks::<2>() {
+            acs += a + b;
+        }
+        let awc = xs.array_windows::<3>().filter(|w| w[0] < w[2]).count();
+        let acc = xs.array_chunks::<2>().count();
+        (aws, acs, awc, acc)
+    }
+
+    pub fn fuse_passthrough(xs: &[i64]) -> (i64, i64, i64) {
+        let mut fs: i64 = 0;
+        for x in xs.iter().fuse() {
+            fs += *x;
+        }
+        let mut ffs: i64 = 0;
+        for x in xs.iter().fuse().filter(|v| **v > 2) {
+            ffs += *x;
+        }
+        let cs: i64 = xs.iter().fuse().map(|v| *v * 2).sum();
+        (fs, ffs, cs)
+    }
+
+    pub fn struct_matches_and_braces(pt: &Point, sh: &Shape, x: i64) -> (bool, bool, bool, bool, String, String, String) {
+        let m1 = matches!(pt, Point { x: 1..=5, y: 0 });
+        let m2 = matches!(pt, Point { x: 1..=5, .. });
+        let m3 = matches!(pt, Point { x: v @ 1..=5, y: 0 } if v >= 3);
+        let m4 = matches!(sh, Shape::Rect { w: 1..=10, h: 2..=4 });
+        let f1 = format!("{{x={x}}}");
+        let f2 = format!("{{{}}}", 42i64);
+        let f3 = format!("{{}}");
+        (m1, m2, m3, m4, f1, f2, f3)
+    }
+
+    #[test]
+    fn test_wave61d_runtime() {
+        let xs = [1i64, 2, 3, 4, 5];
+        assert_eq!(slice_pats_win_chunks(&xs), (27, 14, 7, 2));
+        assert_eq!(array_win_and_chunks(&xs), (123 + 234 + 345, 10, 3, 2));
+        assert_eq!(fuse_passthrough(&xs), (15, 12, 30));
+        let p_ok = Point { x: 3, y: 0 };
+        let p_hi = Point { x: 2, y: 9 };
+        let r_ok = Shape::Rect { w: 5, h: 3 };
+        let (m1, m2, m3, m4, f1, f2, f3) = struct_matches_and_braces(&p_ok, &r_ok, 7);
+        assert!(m1 && m2 && m3 && m4);
+        assert_eq!(f1, "{x=7}");
+        assert_eq!(f2, "{42}");
+        assert_eq!(f3, "{}");
+        let (n1, n2, n3, n4, _, _, _) = struct_matches_and_braces(&p_hi, &Shape::Dot, 0);
+        assert!(!n1 && n2 && !n3 && !n4);
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(!out.code.contains(".array_windows"))
+    assert(!out.code.contains(".array_chunks"))
+    assert(!out.code.contains(".fuse("))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave61d_sw_aw_fuse_sm_braces", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }

@@ -1094,6 +1094,18 @@ priv fn pat_has_nested_range(ast: Ast, pat_id: u32) -> bool {
             }
             false
         }
+        .Struct { path: _, fields, has_rest: _ } => {
+            for i in 0..fields.len {
+                let idx = (fields.start + i).to_u64()
+                if idx < ast.id_pool.len() {
+                    let fid = ast.id_pool[idx]
+                    if fid != NO_ID && fid.to_u64() < ast.field_inits.len() && pat_has_nested_range(ast, ast.field_inits[fid.to_u64()].value) {
+                        return true
+                    }
+                }
+            }
+            false
+        }
         .Or { alts } => {
             for i in 0..alts.len {
                 let idx = (alts.start + i).to_u64()
@@ -1234,6 +1246,71 @@ priv fn emit_matches_nested_range_expr(mut ctx: EmitCtx, ast: Ast, sema: SemaRes
                 }
             }
             ctx.out.push_str(", _ => false }")
+        }
+        .Struct { path, fields, has_rest } => {
+            let ctor = matches_ctor_name(span_str(ast.src, path))
+            let is_struct_pat = sema.structs.contains_str(ctor)
+            let bind_vars: Vec<str> = []
+            let check_ids: Vec<u32> = []
+            if is_struct_pat {
+                ctx.out.push_str("{ let ${ctor} { ")
+            } else {
+                ctx.out.push_str("match ${val} { ${ctor} { ")
+            }
+            let emitted_f: u64 = 0
+            for i in 0..fields.len {
+                let idx = (fields.start + i).to_u64()
+                if idx >= ast.id_pool.len() { continue }
+                let fid = ast.id_pool[idx]
+                if fid == NO_ID || fid.to_u64() >= ast.field_inits.len() { continue }
+                let fi = ast.field_inits[fid.to_u64()]
+                let fname = escape_blood_ident(span_str(ast.src, fi.name))
+                let fpat = fi.value
+                if emitted_f > 0 { ctx.out.push_str(", ") }
+                emitted_f += 1
+                if fpat == NO_ID || fpat.to_u64() >= ast.pats.len() || ast.pats[fpat.to_u64()].kind is .Wild {
+                    ctx.out.push_str("${fname}: _")
+                } else if ast.pats[fpat.to_u64()].kind is .Ident { name, subpat, is_mut: _, is_ref: _ } && subpat == NO_ID && !pat_has_const(ctx, ast, sema, fpat) {
+                    let vn = escape_blood_ident(span_str(ast.src, name))
+                    ctx.out.push_str("${fname}: ${vn}")
+                } else if ast.pats[fpat.to_u64()].kind is .Ident { name, subpat, is_mut: _, is_ref: _ } && subpat != NO_ID {
+                    let vn = escape_blood_ident(span_str(ast.src, name))
+                    ctx.out.push_str("${fname}: ${vn}")
+                    bind_vars.push(vn)
+                    check_ids.push(subpat)
+                } else {
+                    let tv = ctx.fresh_tmp("msf")
+                    ctx.out.push_str("${fname}: ${tv}")
+                    bind_vars.push(tv)
+                    check_ids.push(fpat)
+                }
+            }
+            if has_rest {
+                if emitted_f > 0 { ctx.out.push_str(", ") }
+                ctx.out.push_str("..")
+            }
+            if is_struct_pat {
+                ctx.out.push_str(" } = ${val}; ")
+            } else {
+                ctx.out.push_str(" } => ")
+            }
+            if check_ids.is_empty() && guard_str.is_empty() {
+                ctx.out.push_str("true")
+            } else {
+                for ci in 0..check_ids.len() {
+                    if ci > 0 { ctx.out.push_str(" && ") }
+                    emit_matches_nested_range_expr(mut ctx, ast, sema, bind_vars[ci], check_ids[ci], "")
+                }
+                if !guard_str.is_empty() {
+                    if !check_ids.is_empty() { ctx.out.push_str(" && ") }
+                    ctx.out.push_str("(${guard_str})")
+                }
+            }
+            if is_struct_pat {
+                ctx.out.push_str(" }")
+            } else {
+                ctx.out.push_str(", _ => false }")
+            }
         }
         .Tuple { elems } => {
             if elems.len == 0 {
