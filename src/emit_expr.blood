@@ -413,8 +413,16 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
                     let is_empty_vec_lit = (ast.exprs[init_u.to_u64()].kind is .Array { elems: ev } && ev.len == 0)
                         || (ast.exprs[init_u.to_u64()].kind is .MacroCall { name: mnp, .. } && span_str(ast.src, mnp).ends_with("vec"))
                         || (ast.exprs[init_u.to_u64()].kind is .Call { callee: vnc, args: vna, .. } && vna.len == 0 && vnc != NO_ID && vnc.to_u64() < ast.exprs.len() && ast.exprs[vnc.to_u64()].kind is .Path { path: vnp, .. } && span_str(ast.src, vnp).ends_with("Vec::new"))
+                    let is_arr_or_rep = ast.exprs[init_u.to_u64()].kind is .Array { .. } || ast.exprs[init_u.to_u64()].kind is .ArrayRepeat { .. }
                     if !vnm_pre.is_empty() && is_empty_vec_lit && ctx.current_fn_body != NO_ID && expr_uses_var_as_bytes(ast, sema, ctx.current_fn_body, vnm_pre, 0) {
                         ctx.out.push_str(": Vec<u8>")
+                    } else if !vnm_pre.is_empty() && is_arr_or_rep && ctx.current_fn_body != NO_ID {
+                        let inf_vec = infer_vec_ty_from_body(ast, sema, ctx.locals, ctx.current_fn_body, vnm_pre, ctx.current_fn_ret, 0)
+                        if !inf_vec.is_empty() {
+                            ctx.out.push_str(": ")
+                            ctx.out.push_str(inf_vec)
+                            ctx.locals.insert(vnm_pre, inf_vec)
+                        }
                     }
                 }
                 ctx.out.push_str(" = ")
@@ -666,7 +674,12 @@ priv fn record_pat_local(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u
                     infer_expr_type(ast, sema, ctx.locals, init_id)
                 }
             } else if init_id != NO_ID {
-                infer_expr_type(ast, sema, ctx.locals, init_id)
+                let inf_t = infer_expr_type(ast, sema, ctx.locals, init_id)
+                if inf_t.is_empty() {
+                    numeric_expr_known_type(ast, sema, ctx.locals, ctx.current_self_ty, init_id, 0)
+                } else {
+                    inf_t
+                }
             } else {
                 ""
             }
@@ -1725,7 +1738,18 @@ priv fn emit_int_lit(mut ctx: EmitCtx, raw: str) {
     }
     let sfx = rust_int_suffix(raw)
     let body: view str = raw[0..end]
-    ctx.out.push_str(body)
+    if body.len() > 2 && body.byte(0) == '0' && (body.byte(1) == 'b' || body.byte(1) == 'B' || body.byte(1) == 'x' || body.byte(1) == 'X' || body.byte(1) == 'o' || body.byte(1) == 'O') && body.byte(2) == '_' {
+        ctx.out.push_byte(body.byte(0))
+        ctx.out.push_byte(body.byte(1))
+        let rest_v: view str = body[3..body.len()]
+        let rest_s = rest_v.trim_start()
+        for ri in 0..rest_s.len() {
+            if ri == 0 && rest_s.byte(ri) == '_' { continue }
+            ctx.out.push_byte(rest_s.byte(ri))
+        }
+    } else {
+        ctx.out.push_str(body)
+    }
     if !sfx.is_empty() {
         ctx.out.push_str(sfx)
     }
@@ -2086,7 +2110,7 @@ priv fn emit_path(mut ctx: EmitCtx, sema: SemaResult, raw: str) {
         "f16::NEG_INFINITY" => { ctx.out.push_str("(-1.0f32 / 0.0f32)"); return }
         "f16::NAN" => { ctx.out.push_str("(0.0f32 / 0.0f32)"); return }
         "char::UNICODE_VERSION" => { ctx.out.push_str("(16, 0, 0)"); return }
-        "PhantomData" => { ctx.out.push_str("()"); return }
+        "PhantomData" | "marker::PhantomData" | "core::marker::PhantomData" | "std::marker::PhantomData" => { ctx.out.push_str("()"); return }
         "None" => { ctx.out.push_str(".None"); return }
         "Option::None" => { ctx.out.push_str(".None"); return }
         "_::default" | "<_>::default" => { ctx.out.push_str("Default.default"); return }
@@ -2678,6 +2702,12 @@ priv fn emit_binary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: BinOp, lhs
         }
     }
     emit_expr(mut ctx, ast, sema, rhs)
+    if op is .Assign && lhs != NO_ID && lhs.to_u64() < ast.exprs.len() && ast.exprs[lhs.to_u64()].kind is .Index { .. } && rhs != NO_ID && rhs.to_u64() < ast.exprs.len() && ast.exprs[rhs.to_u64()].kind is .Path { path: rp_cl, .. } {
+        let rr_cl = span_str(ast.src, rp_cl)
+        if ctx.borrowed_noncopy_params.contains(rr_cl) {
+            ctx.out.push_str(".clone()")
+        }
+    }
     if !cursor_upd_co.is_empty() {
         ctx.out.push_str("; ")
         ctx.out.push_str(cursor_upd_co)
@@ -9140,6 +9170,148 @@ pub fn infer_fn_local_numeric_types(mut ctx: EmitCtx, ast: Ast, sema: SemaResult
         } else if untyped_muts.contains(v) {
             ctx.inferred_local_types.insert(v.clone(), "f64")
         }
+    }
+}
+
+priv fn infer_vec_ty_from_body(ast: Ast, sema: SemaResult, locals: Map<str, str>, expr_id: u32, var_name: str, fn_ret: str, depth: u32) -> str {
+    if expr_id == NO_ID || depth > 16 || expr_id.to_u64() >= ast.exprs.len() {
+        return ""
+    }
+    match ast.exprs[expr_id.to_u64()].kind {
+        .Block { stmts, tail, is_unsafe: _ } => {
+            for i in 0..stmts.len {
+                let idx = (stmts.start + i).to_u64()
+                if idx >= ast.id_pool.len() { continue }
+                let sid = ast.id_pool[idx]
+                if sid.to_u64() >= ast.stmts.len() { continue }
+                match ast.stmts[sid.to_u64()].kind {
+                    .Expr { expr, .. } => {
+                        let r = infer_vec_ty_from_body(ast, sema, locals, expr, var_name, fn_ret, depth + 1)
+                        if !r.is_empty() { return r }
+                    }
+                    .Let { init, else_br, .. } => {
+                        let r = infer_vec_ty_from_body(ast, sema, locals, init, var_name, fn_ret, depth + 1)
+                        if !r.is_empty() { return r }
+                        let r2 = infer_vec_ty_from_body(ast, sema, locals, else_br, var_name, fn_ret, depth + 1)
+                        if !r2.is_empty() { return r2 }
+                    }
+                    _ => {}
+                }
+            }
+            if tail != NO_ID && tail.to_u64() < ast.exprs.len() && fn_ret.starts_with("Vec<") {
+                if ast.exprs[tail.to_u64()].kind is .Path { path: tp, .. } && span_str(ast.src, tp) == var_name {
+                    return fn_ret.clone()
+                }
+            }
+            infer_vec_ty_from_body(ast, sema, locals, tail, var_name, fn_ret, depth + 1)
+        }
+        .Call { callee, args } => {
+            let cname = ""
+            if callee != NO_ID && callee.to_u64() < ast.exprs.len() && ast.exprs[callee.to_u64()].kind is .Path { path: cp, .. } {
+                cname = span_str(ast.src, cp)
+            }
+            if !cname.is_empty() && !cname.contains("::") {
+                if sema.fn_sigs.get_view(cname) is .Some(sig) {
+                    for ai in 0..args.len {
+                        let aidx = (args.start + ai).to_u64()
+                        if aidx < ast.id_pool.len() && ai.to_u64() < sig.param_types.len() {
+                            let aid = unwrap_ref_and_parens(ast, ast.id_pool[aidx])
+                            if aid != NO_ID && aid.to_u64() < ast.exprs.len() && ast.exprs[aid.to_u64()].kind is .Path { path: ap, .. } && span_str(ast.src, ap) == var_name {
+                                let pt = sig.param_types[ai.to_u64()].trim()
+                                if pt.starts_with("Vec<") { return pt }
+                                if pt.starts_with("[") && pt.ends_with("]") && !pt.contains(";") {
+                                    let ev: view str = pt[1..(pt.len() - 1)]
+                                    return "Vec<${ev.trim()}>"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for ai in 0..args.len {
+                let aidx = (args.start + ai).to_u64()
+                if aidx < ast.id_pool.len() {
+                    let r = infer_vec_ty_from_body(ast, sema, locals, ast.id_pool[aidx], var_name, fn_ret, depth + 1)
+                    if !r.is_empty() { return r }
+                }
+            }
+            ""
+        }
+        .MethodCall { receiver, method, args, .. } => {
+            let mn = span_str(ast.src, method)
+            for (mk, msig) in sema.method_sigs.entries() {
+                if mk.ends_with(".${mn}") {
+                    for ai in 0..args.len {
+                        let aidx = (args.start + ai).to_u64()
+                        if aidx < ast.id_pool.len() && (ai + 1).to_u64() < msig.param_types.len() {
+                            let aid = unwrap_ref_and_parens(ast, ast.id_pool[aidx])
+                            if aid != NO_ID && aid.to_u64() < ast.exprs.len() && ast.exprs[aid.to_u64()].kind is .Path { path: ap, .. } && span_str(ast.src, ap) == var_name {
+                                let pt = msig.param_types[(ai + 1).to_u64()].trim()
+                                if pt.starts_with("Vec<") { return pt }
+                                if pt.starts_with("[") && pt.ends_with("]") && !pt.contains(";") {
+                                    let ev: view str = pt[1..(pt.len() - 1)]
+                                    return "Vec<${ev.trim()}>"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let r = infer_vec_ty_from_body(ast, sema, locals, receiver, var_name, fn_ret, depth + 1)
+            if !r.is_empty() { return r }
+            for ai in 0..args.len {
+                let aidx = (args.start + ai).to_u64()
+                if aidx < ast.id_pool.len() {
+                    let ra = infer_vec_ty_from_body(ast, sema, locals, ast.id_pool[aidx], var_name, fn_ret, depth + 1)
+                    if !ra.is_empty() { return ra }
+                }
+            }
+            ""
+        }
+        .If { cond, then_br, else_br } => {
+            let r = infer_vec_ty_from_body(ast, sema, locals, cond, var_name, fn_ret, depth + 1)
+            if !r.is_empty() { return r }
+            let r2 = infer_vec_ty_from_body(ast, sema, locals, then_br, var_name, fn_ret, depth + 1)
+            if !r2.is_empty() { return r2 }
+            infer_vec_ty_from_body(ast, sema, locals, else_br, var_name, fn_ret, depth + 1)
+        }
+        .While { cond, body, .. } => {
+            let r = infer_vec_ty_from_body(ast, sema, locals, cond, var_name, fn_ret, depth + 1)
+            if !r.is_empty() { return r }
+            infer_vec_ty_from_body(ast, sema, locals, body, var_name, fn_ret, depth + 1)
+        }
+        .For { iter, body, .. } => {
+            let r = infer_vec_ty_from_body(ast, sema, locals, iter, var_name, fn_ret, depth + 1)
+            if !r.is_empty() { return r }
+            infer_vec_ty_from_body(ast, sema, locals, body, var_name, fn_ret, depth + 1)
+        }
+        .Loop { body, .. } => infer_vec_ty_from_body(ast, sema, locals, body, var_name, fn_ret, depth + 1)
+        .Binary { op, lhs, rhs } => {
+            if op is .Assign && rhs != NO_ID && rhs.to_u64() < ast.exprs.len() && ast.exprs[rhs.to_u64()].kind is .Path { path: rp, .. } && span_str(ast.src, rp) == var_name {
+                let l_un = unwrap_parens_id(ast, lhs)
+                while l_un != NO_ID && l_un.to_u64() < ast.exprs.len() && ast.exprs[l_un.to_u64()].kind is .Unary { op: .Deref, operand } {
+                    l_un = unwrap_parens_id(ast, operand)
+                }
+                if l_un != NO_ID && l_un.to_u64() < ast.exprs.len() && ast.exprs[l_un.to_u64()].kind is .Path { path: lp, .. } {
+                    if locals.get_view(span_str(ast.src, lp)) is .Some(lty) && lty.starts_with("Vec<") {
+                        return lty.to_owned()
+                    }
+                }
+            }
+            let r = infer_vec_ty_from_body(ast, sema, locals, lhs, var_name, fn_ret, depth + 1)
+            if !r.is_empty() { return r }
+            infer_vec_ty_from_body(ast, sema, locals, rhs, var_name, fn_ret, depth + 1)
+        }
+        .Return { val } => {
+            if val != NO_ID && val.to_u64() < ast.exprs.len() && fn_ret.starts_with("Vec<") {
+                if ast.exprs[val.to_u64()].kind is .Path { path: rp, .. } && span_str(ast.src, rp) == var_name {
+                    return fn_ret.clone()
+                }
+            }
+            infer_vec_ty_from_body(ast, sema, locals, val, var_name, fn_ret, depth + 1)
+        }
+        .Paren { inner } => infer_vec_ty_from_body(ast, sema, locals, inner, var_name, fn_ret, depth + 1)
+        _ => ""
     }
 }
 

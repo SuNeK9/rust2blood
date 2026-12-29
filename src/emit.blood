@@ -1788,7 +1788,8 @@ pub fn emit_struct_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, s_id: u32)
                 let fid = ast.id_pool[fidx]
                 if fid.to_u64() < ast.fields.len() {
                     let fty = map_rust_type(ast, sema, ast.fields[fid.to_u64()].ty)
-                    if fty == "str" || fty.contains("Vec<") || fty.contains("Map<") || fty.contains("Set<") || fty.contains("std.OrderedMap<") || fty.contains("std.VecDeque<") {
+                    let fty_t = fty.trim()
+                    if fty == "str" || fty.contains("Vec<") || fty.contains("Map<") || fty.contains("Set<") || fty.contains("std.OrderedMap<") || fty.contains("std.VecDeque<") || (fty_t.starts_with("[") && fty_t.ends_with("]") && !fty_t.contains(";")) {
                         derive_copy = false
                         break
                     }

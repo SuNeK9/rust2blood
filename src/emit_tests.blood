@@ -5865,3 +5865,55 @@ test "emit wave 41a struct tuple_struct pat locals ext bin_method and map from" 
     assert out.code.contains("x.add(y)")
     assert !out.code.contains("From.from")
 }
+
+test "emit and e2e blood check wave 42a vec infer radix underscore phantomdata slice noncopy u64 cast" {
+    let src = """
+    pub struct HasSlice {
+        pub bytes: &'static [u8],
+    }
+
+    pub struct Marker {
+        pub ph: core::marker::PhantomData<u8>,
+        pub bits: u8,
+    }
+
+    fn take_words(words: &mut [u32]) {
+        words[0] = 1;
+    }
+
+    pub fn fill_words() -> [u32; 4] {
+        let mut w = [0; 4];
+        take_words(&mut w);
+        w
+    }
+
+    pub fn radix_lit() -> u8 {
+        0b_01_10_11_00
+    }
+
+    pub fn make_marker() -> Marker {
+        Marker { ph: core::marker::PhantomData, bits: radix_lit() }
+    }
+
+    pub fn rot_cast(h: u64) -> u64 {
+        let v = h.rotate_left(26);
+        v as u64
+    }
+
+    pub fn mul_cast(x: u64, y: u64) -> u64 {
+        let full = x.wrapping_mul(y);
+        full as u64
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("let w: Vec<u32> = Vec.filled(4, 0)")
+    assert out.code.contains("0b01_10_11_00")
+    assert !out.code.contains("PhantomData")
+    assert !out.code.contains("(v).to_u64()")
+    assert !out.code.contains("(full).to_u64()")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave42a_blake3_bitvec_httparse_rh", src)?
+    }
+}
