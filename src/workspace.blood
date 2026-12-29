@@ -1365,6 +1365,235 @@ priv fn ws_collect_fn_ret_types(sema: SemaResult, mut seen: Set<str>, mut out: V
     }
 }
 
+priv fn ws_norm_mod_path(raw: str, unit_set: Set<str>) -> str {
+    let p = raw.trim()
+    if p.starts_with("crate::") {
+        let v: view str = p[7..p.len()]
+        p = v.trim()
+    } else if p.starts_with("self::") {
+        let v: view str = p[6..p.len()]
+        p = v.trim()
+    } else if p.starts_with("super::") {
+        let v: view str = p[7..p.len()]
+        p = v.trim()
+    } else {
+        return ""
+    }
+    let norm = p.replace("::", "_")
+    if unit_set.contains(norm) {
+        return norm
+    }
+    ""
+}
+
+pub fn ws_rewrite_mod_alias_refs(
+    src: str,
+    unit_set: Set<str>,
+    renames: Map<str, str>,
+    local_defs: Set<str>,
+) -> str {
+    if renames.is_empty() {
+        return src.clone()
+    }
+    let alias_map = Map.new<str, str>()
+    let glob_units: Vec<str> = []
+    let explicit_map = Map.new<str, str>()
+    let lines = src.lines()
+    for li in 0..lines.len() {
+        let t = lines[li].trim()
+        let rest = if t.starts_with("use ") {
+            let v: view str = t[4..t.len()]
+            v.trim()
+        } else if t.starts_with("pub use ") {
+            let v: view str = t[8..t.len()]
+            v.trim()
+        } else if t.starts_with("pub(crate) use ") {
+            let v: view str = t[15..t.len()]
+            v.trim()
+        } else {
+            continue
+        }
+        let semi = rest.find(";") catch { NotFound { .. } => rest.len() }
+        let body_v: view str = rest[0..semi]
+        let body = body_v.trim()
+        if body.is_empty() || body.contains("{") {
+            continue
+        }
+        let as_pos = body.find(" as ") catch { NotFound { .. } => body.len() }
+        if as_pos < body.len() {
+            let lhs_v: view str = body[0..as_pos]
+            let rhs_v: view str = body[(as_pos + 4)..body.len()]
+            let alias = rhs_v.trim()
+            let tu = ws_norm_mod_path(lhs_v.trim(), unit_set)
+            if !tu.is_empty() && !alias.is_empty() && !alias.contains("::") {
+                alias_map.insert(alias, tu)
+            }
+            continue
+        }
+        if body.ends_with("::*") && body.len() > 3 {
+            let pv: view str = body[0..(body.len() - 3)]
+            let tu = ws_norm_mod_path(pv.trim(), unit_set)
+            if !tu.is_empty() && !ws_contains(glob_units, tu) {
+                glob_units.push(tu)
+            }
+            continue
+        }
+        let last_sep: u64 = 0
+        let found_sep = false
+        let bi: u64 = 0
+        while bi + 1 < body.len() {
+            if body.byte(bi) == ':' && body.byte(bi + 1) == ':' {
+                last_sep = bi
+                found_sep = true
+                bi += 2
+                continue
+            }
+            bi += 1
+        }
+        if found_sep && last_sep + 2 < body.len() {
+            let pv: view str = body[0..last_sep]
+            let sv: view str = body[(last_sep + 2)..body.len()]
+            let sym = sv.trim()
+            let tu = ws_norm_mod_path(pv.trim(), unit_set)
+            if !tu.is_empty() && !sym.is_empty() && renames.contains("${tu}.${sym}") {
+                explicit_map.insert(sym, tu)
+            }
+        }
+    }
+    if alias_map.is_empty() && glob_units.is_empty() && explicit_map.is_empty() && !src.contains("::") {
+        return src.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(src.len() + 64)
+    let changed = false
+    for li in 0..lines.len() {
+        let line = lines[li]
+        let t = line.trim()
+        if t.starts_with("use ") || t.starts_with("pub use ") || t.starts_with("pub(crate) use ") {
+            out.push_str(line)
+            out.push_byte('\n')
+            continue
+        }
+        let n = line.len()
+        let i: u64 = 0
+        let in_str = false
+        let in_char = false
+        while i < n {
+            let ch = line.byte(i)
+            if in_str {
+                out.push_byte(ch)
+                if ch == '\\' && i + 1 < n {
+                    out.push_byte(line.byte(i + 1))
+                    i += 2
+                    continue
+                }
+                if ch == '"' { in_str = false }
+                i += 1
+                continue
+            }
+            if in_char {
+                out.push_byte(ch)
+                if ch == '\\' && i + 1 < n {
+                    out.push_byte(line.byte(i + 1))
+                    i += 2
+                    continue
+                }
+                if ch == '\'' { in_char = false }
+                i += 1
+                continue
+            }
+            if ch == '/' && i + 1 < n && line.byte(i + 1) == '/' {
+                let rv: view str = line[i..n]
+                out.push_str(rv)
+                break
+            }
+            if ch == '"' {
+                in_str = true
+                out.push_byte(ch)
+                i += 1
+                continue
+            }
+            if ch == '\'' {
+                if i + 2 < n && (line.byte(i + 2) == '\'' || (line.byte(i + 1) == '\\' && i + 3 < n && line.byte(i + 3) == '\'')) {
+                    in_char = true
+                }
+                out.push_byte(ch)
+                i += 1
+                continue
+            }
+            if ws_is_ident_char(ch) {
+                let prev_ok = if i == 0 {
+                    true
+                } else {
+                    let pc = line.byte(i - 1)
+                    pc != '.' && pc != ':' && !ws_is_ident_char(pc)
+                }
+                let start = i
+                while i < n && ws_is_ident_char(line.byte(i)) {
+                    i += 1
+                }
+                let tok_v: view str = line[start..i]
+                let tok = tok_v.to_owned()
+                if prev_ok && i + 2 < n && line.byte(i) == ':' && line.byte(i + 1) == ':' {
+                    let target_u = if alias_map.get_view(tok) is .Some(tu) {
+                        tu.to_owned()
+                    } else if unit_set.contains(tok) {
+                        tok.clone()
+                    } else {
+                        ""
+                    }
+                    if !target_u.is_empty() {
+                        let s_start = i + 2
+                        if s_start < n && ws_is_ident_char(line.byte(s_start)) {
+                            let s_end = s_start
+                            while s_end < n && ws_is_ident_char(line.byte(s_end)) {
+                                s_end += 1
+                            }
+                            let sym_v: view str = line[s_start..s_end]
+                            let sym = sym_v.to_owned()
+                            if renames.get_view("${target_u}.${sym}") is .Some(rnm) {
+                                out.push_str(rnm)
+                                i = s_end
+                                changed = true
+                                continue
+                            }
+                        }
+                    }
+                }
+                if prev_ok && !local_defs.contains(tok) {
+                    let after_is_ns = i + 1 < n && line.byte(i) == ':' && line.byte(i + 1) == ':'
+                    if !after_is_ns {
+                        if explicit_map.get_view(tok) is .Some(etu) {
+                            if renames.get_view("${etu}.${tok}") is .Some(rnm) {
+                                out.push_str(rnm)
+                                changed = true
+                                continue
+                            }
+                        }
+                        let matched_glob = false
+                        for gi in 0..glob_units.len() {
+                            if renames.get_view("${glob_units[gi]}.${tok}") is .Some(rnm) {
+                                out.push_str(rnm)
+                                changed = true
+                                matched_glob = true
+                                break
+                            }
+                        }
+                        if matched_glob {
+                            continue
+                        }
+                    }
+                }
+                out.push_str(tok)
+                continue
+            }
+            out.push_byte(ch)
+            i += 1
+        }
+        out.push_byte('\n')
+    }
+    if changed { ws_bytes_str(move out) } else { src.clone() }
+}
+
 pub fn ws_collect_tuple_structs(code: str, mut tuple_map: Map<str, u64>) {
     let lines = code.lines()
     let i: u64 = 0
@@ -3506,6 +3735,7 @@ priv fn run_single_crate_into(
     let parsed_semas: Vec<SemaResult> = []
     let kept_rels: Vec<str> = []
     let kept_units: Vec<str> = []
+    let kept_srcs: Vec<str> = []
     let local_mods: Vec<str> = []
     let lm_seen = Set.new<str>()
     let empty_ms = Set.new<str>()
@@ -3549,6 +3779,7 @@ priv fn run_single_crate_into(
         for df in disabled_feats.items_view() { let _ = file_disabled.insert(df.clone()) }
         ws_collect_toggled_off_features(raw_src, default_feats, mut file_disabled)
         let src = ws_strip_unavailable_dev_dep_blocks(ws_strip_no_std_cfg_std_io(ws_strip_disabled_features(ws_unwrap_cfg_if_fallback(raw_src), file_disabled), is_no_std_crate), missing_dev_deps)
+        let kept_src = src.clone()
         let ast = parse_rust(move src)
         let sema = analyze_ast(ast)
         ws_collect_fn_ret_types(sema, mut sc_fn_ret_seen, mut sc_fn_ret_types)
@@ -3653,6 +3884,7 @@ priv fn run_single_crate_into(
         }
         kept_rels.push(rel.clone())
         kept_units.push(unit)
+        kept_srcs.push(kept_src)
         parsed_asts.push(move ast)
         parsed_semas.push(move sema)
     }
@@ -3696,6 +3928,68 @@ priv fn run_single_crate_into(
                 abuf.push_str(acc[ai])
             }
             sc_trait_assocs.push("${root_key}=${ws_bytes_str(move abuf)}")
+        }
+    }
+    // Pre-compute cross-file colliding const/fn renames matching `dedup_workspace_code`
+    // and rewrite `use crate::mod_a as alias; alias::sym` / `use crate::mod_a::*; sym`.
+    let pre_seen_consts = Set.new<str>()
+    let pre_seen_fns = Set.new<str>()
+    let mod_sym_renames = Map.new<str, str>()
+    let file_local_defs: Vec<Set<str>> = []
+    let unit_set = Set.new<str>()
+    for ki in 0..kept_units.len() {
+        let ku = kept_units[ki]
+        let _ = unit_set.insert(ku.clone())
+        let ldefs = Set.new<str>()
+        let ast_k = parsed_asts[ki]
+        for ii in 0..ast_k.root_items.len() {
+            let id = ast_k.root_items[ii]
+            if id.to_u64() >= ast_k.items.len() { continue }
+            let ik = ast_k.items[id.to_u64()].kind
+            if ik is .Const(cid) && cid.to_u64() < ast_k.consts.len() {
+                let raw_c = span_str(ast_k.src, ast_k.consts[cid.to_u64()].name)
+                let cnm = escape_blood_ident(raw_c)
+                if !cnm.is_empty() && cnm != "_" {
+                    let _ = ldefs.insert(raw_c.clone())
+                    let _ = ldefs.insert(cnm.clone())
+                    if pre_seen_consts.contains(cnm) {
+                        let rnm = "${strip_r_hash(cnm)}_${ku}"
+                        mod_sym_renames.insert("${ku}.${raw_c}", rnm.clone())
+                        let _ = pre_seen_consts.insert(rnm)
+                    } else {
+                        let _ = pre_seen_consts.insert(cnm)
+                    }
+                }
+            } else if ik is .Fn(fid) && fid.to_u64() < ast_k.fns.len() {
+                let fd = ast_k.fns[fid.to_u64()]
+                if fd.derives.is_test { continue }
+                let raw_f = span_str(ast_k.src, fd.name)
+                let fnm = escape_blood_ident(raw_f)
+                if !fnm.is_empty() {
+                    let _ = ldefs.insert(raw_f.clone())
+                    let _ = ldefs.insert(fnm.clone())
+                    if pre_seen_fns.contains(fnm) {
+                        let rnm = "${ku}_${strip_r_hash(fnm)}"
+                        mod_sym_renames.insert("${ku}.${raw_f}", rnm.clone())
+                        let _ = pre_seen_fns.insert(rnm)
+                    } else {
+                        let _ = pre_seen_fns.insert(fnm)
+                    }
+                }
+            }
+        }
+        file_local_defs.push(ldefs)
+    }
+    if !mod_sym_renames.is_empty() {
+        for ki in 0..kept_srcs.len() {
+            let rw = ws_rewrite_mod_alias_refs(kept_srcs[ki], unit_set, mod_sym_renames, file_local_defs[ki])
+            if rw != kept_srcs[ki] {
+                let new_ast = parse_rust(move rw)
+                let new_sema = analyze_ast(new_ast)
+                ws_collect_fn_ret_types(new_sema, mut sc_fn_ret_seen, mut sc_fn_ret_types)
+                parsed_asts[ki] = move new_ast
+                parsed_semas[ki] = move new_sema
+            }
         }
     }
     let crate_t_opts = TranspileOptions {
