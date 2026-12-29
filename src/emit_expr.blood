@@ -4399,9 +4399,17 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
             if receiver != NO_ID && receiver.to_u64() < ast.exprs.len() {
                 if ast.exprs[receiver.to_u64()].kind is .MethodCall { receiver: r2, method: m2, turbofish: _, args: _ } {
                     if span_str(ast.src, m2) == "try_into" {
+                        let r2_un = unwrap_parens_id(ast, r2)
+                        while r2_un != NO_ID && r2_un.to_u64() < ast.exprs.len() {
+                            match ast.exprs[r2_un.to_u64()].kind {
+                                .Unary { op, operand } if op is .Ref || op is .RefMut => { r2_un = unwrap_parens_id(ast, operand) }
+                                _ => break
+                            }
+                        }
+                        let is_range_slice = r2_un != NO_ID && r2_un.to_u64() < ast.exprs.len() && ast.exprs[r2_un.to_u64()].kind is .Index { index: r2i, .. } && r2i != NO_ID && r2i.to_u64() < ast.exprs.len() && ast.exprs[r2i.to_u64()].kind is .Range { .. }
                         let r2_ty = infer_expr_type(ast, sema, ctx.locals, r2)
                         emit_expr(mut ctx, ast, sema, r2)
-                        if !is_untyped_int_expr(ast, r2) && !is_numeric_blood_type(r2_ty) {
+                        if is_range_slice || (!is_untyped_int_expr(ast, r2) && !is_numeric_blood_type(r2_ty)) {
                             ctx.out.push_str(".to_vec()")
                         }
                         return
