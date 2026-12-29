@@ -2825,6 +2825,49 @@ priv fn emit_arg_list(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, args: IdRang
                     }
                 }
             }
+            // Annotate untyped fill literals in `Vec.filled(n, 0)` / `Vec.filled(n, 0xff)` from callee param element type.
+            let abuf = std.bytes.Bytes.with_capacity(48)
+            let saved_a = std.mem.replace(mut ctx.out, abuf)
+            emit_expr(mut ctx, ast, sema, aid)
+            let rendered_a = std.mem.replace(mut ctx.out, saved_a).to_str() catch { std.Malformed => "" }
+            if rendered_a.starts_with("Vec.filled(") && rendered_a.ends_with(")") && !fn_name.is_empty() {
+                let elem_ty = ""
+                if sema.fn_sigs.get_view(fn_name) is .Some(sig) && i.to_u64() < sig.param_types.len() {
+                    let pt = sig.param_types[i.to_u64()]
+                    if pt.starts_with("[") && pt.ends_with("]") && !pt.contains(";") {
+                        let iv: view str = pt[1..(pt.len() - 1)]
+                        elem_ty = iv.trim()
+                    } else if extract_generic_arg(pt, "Vec<") is .Some(vt) {
+                        elem_ty = vt
+                    }
+                }
+                if is_int_blood_type(elem_ty) {
+                    let comma = rendered_a.len()
+                    let cpos = rendered_a.len()
+                    while cpos > 0 {
+                        cpos -= 1
+                        if rendered_a.byte(cpos) == ',' {
+                            comma = cpos
+                            break
+                        }
+                    }
+                    if comma < rendered_a.len() {
+                        let head_v: view str = rendered_a[0..(comma + 1)]
+                        let val_v: view str = rendered_a[(comma + 1)..(rendered_a.len() - 1)]
+                        let vt_s = val_v.trim()
+                        if !vt_s.is_empty() && vt_s.byte(0) >= '0' && vt_s.byte(0) <= '9' && rust_int_suffix(vt_s).is_empty() {
+                            ctx.out.push_str(head_v)
+                            ctx.out.push_byte(' ')
+                            ctx.out.push_str(vt_s)
+                            ctx.out.push_str(elem_ty)
+                            ctx.out.push_byte(')')
+                            continue
+                        }
+                    }
+                }
+            }
+            ctx.out.push_str(rendered_a)
+            continue
         }
         emit_expr(mut ctx, ast, sema, aid)
     }
