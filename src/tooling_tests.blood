@@ -3952,3 +3952,48 @@ test "e2e wave 63b bridge verify Option<UnitEnum> and Option<Struct> params" {
         assert dts_src.contains("{ x: bigint; y: bigint } | null")
     }
 }
+
+test "e2e wave 64b bridge verify Result<T, UnitEnum> typed error enums" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave64b_res_err_enum"
+        let src_path = "${base}/re.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        pub enum ParseErr { Empty, Negative, Overflow }
+        pub struct Point {
+            pub x: i64,
+            pub y: i64,
+        }
+        pub fn parse_pos(x: i64) -> Result<i64, ParseErr> {
+            if x == 0 {
+                Err(ParseErr::Empty)
+            } else if x < 0 {
+                Err(ParseErr::Negative)
+            } else if x > 1000 {
+                Err(ParseErr::Overflow)
+            } else {
+                Ok(x)
+            }
+        }
+        pub fn checked_label(x: i64) -> Result<&'static str, ParseErr> {
+            if x < 0 { Err(ParseErr::Negative) } else if x == 0 { Err(ParseErr::Empty) } else { Ok("ok") }
+        }
+        pub fn checked_point(x: i64, y: i64) -> Result<Point, ParseErr> {
+            if x < 0 || y < 0 { Err(ParseErr::Negative) } else { Ok(Point { x, y }) }
+        }
+        pub fn checked_pair_bytes(x: i32) -> Result<[u8; 2], ParseErr> {
+            if x < 0 { Err(ParseErr::Negative) } else { Ok([(x & 0xFF) as u8, ((x >> 8) & 0xFF) as u8]) }
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir.clone(), "--verify", "--count", "8", "--namespace", "remod"])
+        assert rc == 0
+
+        let rs_src = std.sys.Fs.read_text("${out_dir}/bindings.rs") catch { _ => { assert false; return } }
+        assert rs_src.contains("-> Result<Result<i64, u32>, i32>")
+        assert rs_src.contains("-> Result<Result<String, u32>, i32>")
+        assert rs_src.contains("-> Result<Result<(i64, i64), u32>, i32>")
+        assert rs_src.contains("-> Result<Result<Vec<u8>, u32>, i32>")
+    }
+}

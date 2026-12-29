@@ -73,6 +73,7 @@ pub struct BridgeFn {
     pub has_needs: bool
     pub orig_ret: str = ""
     pub ret_enum_variants: Vec<str> = []
+    pub ret_err_enum_variants: Vec<str> = []
     pub ret_struct_fields: Vec<BridgeStructField> = []
 }
 
@@ -1532,6 +1533,30 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str, enums: Map<str
     BridgeArg { name: field, ty: ty, is_mut: is_mut, orig_size: orig_size, enum_variants: move enum_vs, struct_fields: move struct_fs }
 }
 
+pub fn bridge_strip_err_enum(orig_ret: str) -> (str, str) {
+    let p = orig_ret.find("|err_enum:") catch { NotFound { .. } => return (orig_ret.clone(), "") }
+    let base_v: view str = orig_ret[0..p]
+    let ev: view str = orig_ret[(p + 10)..orig_ret.len()]
+    (base_v.to_owned(), ev.to_owned())
+}
+
+priv fn parse_res_err_ty(err_raw_in: str, enums: Map<str, Vec<str>>) -> (str, str, Vec<str>) {
+    let err_raw = normalize_spaces(err_raw_in)
+    if err_raw == "str" || err_raw == "&'static str" || err_raw == "&str" || err_raw == "String" {
+        return ("str", "", [])
+    }
+    let sc = normalize_abi_scalar_or_size(err_raw)
+    if sc.len() > 0 {
+        return (sc, "", [])
+    }
+    if enums.get_view(err_raw) is .Some(evs) {
+        let out: Vec<str> = []
+        for ei in 0..evs.len() { out.push(evs[ei].clone()) }
+        return ("u32", "|err_enum:${err_raw}", move out)
+    }
+    ("", "", [])
+}
+
 priv fn parse_pub_fn_line(line: str, is_rust: bool, enums: Map<str, Vec<str>>, structs: Map<str, Vec<BridgeStructField>>) -> Option<BridgeFn> fails { BridgeError } {
     let trimmed = line.trim()
     let after_kw_s: str = ""
@@ -1589,6 +1614,7 @@ priv fn parse_pub_fn_line(line: str, is_rust: bool, enums: Map<str, Vec<str>>, s
     }
     let ret_norm = normalize_spaces(ret_raw)
     let ret_enum_vs: Vec<str> = []
+    let ret_err_enum_vs: Vec<str> = []
     let ret_struct_fs: Vec<BridgeStructField> = []
     let orig_ret = ""
     let ret_ty = ""
@@ -1603,15 +1629,11 @@ priv fn parse_pub_fn_line(line: str, is_rust: bool, enums: Map<str, Vec<str>>, s
         ret_ty = "Option<u32>"
     } else if is_abi_result(ret_norm) && enums.get_view(abi_result_ok(ret_norm)) is .Some(evs) {
         let ename = abi_result_ok(ret_norm)
-        let err_raw = normalize_spaces(abi_result_err(ret_norm))
-        let err_ty = if err_raw == "str" || err_raw == "&'static str" || err_raw == "&str" || err_raw == "String" {
-            "str"
-        } else {
-            normalize_abi_scalar_or_size(err_raw)
-        }
+        let (err_ty, err_sfx, eevs) = parse_res_err_ty(abi_result_err(ret_norm), enums)
         if err_ty.len() > 0 {
             for ei in 0..evs.len() { ret_enum_vs.push(evs[ei].clone()) }
-            orig_ret = "res_enum:${ename}"
+            ret_err_enum_vs = move eevs
+            orig_ret = "res_enum:${ename}${err_sfx}"
             ret_ty = "Result<u32, ${err_ty}>"
         }
     } else if structs.get_view(ret_norm) is .Some(sfs) {
@@ -1625,15 +1647,11 @@ priv fn parse_pub_fn_line(line: str, is_rust: bool, enums: Map<str, Vec<str>>, s
         ret_ty = "Option<struct:${sname}>"
     } else if is_abi_result(ret_norm) && structs.get_view(abi_result_ok(ret_norm)) is .Some(sfs) {
         let sname = abi_result_ok(ret_norm)
-        let err_raw = normalize_spaces(abi_result_err(ret_norm))
-        let err_ty = if err_raw == "str" || err_raw == "&'static str" || err_raw == "&str" || err_raw == "String" {
-            "str"
-        } else {
-            normalize_abi_scalar_or_size(err_raw)
-        }
+        let (err_ty, err_sfx, eevs) = parse_res_err_ty(abi_result_err(ret_norm), enums)
         if err_ty.len() > 0 {
             for si in 0..sfs.len() { ret_struct_fs.push(sfs[si].clone()) }
-            orig_ret = "res_struct:${sname}"
+            ret_err_enum_vs = move eevs
+            orig_ret = "res_struct:${sname}${err_sfx}"
             ret_ty = "Result<struct:${sname}, ${err_ty}>"
         }
     } else if is_abi_option(ret_norm) && parse_fixed_array_ty(abi_option_inner(ret_norm)).1 == "val" {
@@ -1643,16 +1661,21 @@ priv fn parse_pub_fn_line(line: str, is_rust: bool, enums: Map<str, Vec<str>>, s
         ret_ty = "Option<Vec<${rae}>>"
     } else if is_abi_result(ret_norm) && parse_fixed_array_ty(abi_result_ok(ret_norm)).1 == "val" {
         let (rae, _, raorig, ralen) = parse_fixed_array_ty(abi_result_ok(ret_norm))
-        let err_raw = normalize_spaces(abi_result_err(ret_norm))
-        let err_ty = if err_raw == "str" || err_raw == "&'static str" || err_raw == "&str" || err_raw == "String" {
-            "str"
-        } else {
-            normalize_abi_scalar_or_size(err_raw)
-        }
+        let (err_ty, err_sfx, eevs) = parse_res_err_ty(abi_result_err(ret_norm), enums)
         if err_ty.len() > 0 {
             let sfx = if raorig == "usize" { "_usize" } else if raorig == "isize" { "_isize" } else { "" }
-            orig_ret = "res_arr${sfx}:${ralen}"
+            ret_err_enum_vs = move eevs
+            orig_ret = "res_arr${sfx}:${ralen}${err_sfx}"
             ret_ty = "Result<Vec<${rae}>, ${err_ty}>"
+        }
+    } else if is_abi_result(ret_norm) && parse_res_err_ty(abi_result_err(ret_norm), enums).1.len() > 0 {
+        let ok_raw = abi_result_ok(ret_norm)
+        let (err_ty, err_sfx, eevs) = parse_res_err_ty(abi_result_err(ret_norm), enums)
+        let mapped = parse_abi_return_type("Result<${ok_raw}, ${err_ty}>")
+        if mapped.len() > 0 {
+            ret_err_enum_vs = move eevs
+            orig_ret = err_sfx
+            ret_ty = mapped
         }
     } else {
         let (rae, ram, raorig, ralen) = parse_fixed_array_ty(ret_norm)
@@ -1695,7 +1718,7 @@ priv fn parse_pub_fn_line(line: str, is_rust: bool, enums: Map<str, Vec<str>>, s
             }
         }
     }
-    .Some(BridgeFn { name: fn_name, args: move args, result: ret_ty, has_needs: has_needs, orig_ret: orig_ret, ret_enum_variants: move ret_enum_vs, ret_struct_fields: move ret_struct_fs })
+    .Some(BridgeFn { name: fn_name, args: move args, result: ret_ty, has_needs: has_needs, orig_ret: orig_ret, ret_enum_variants: move ret_enum_vs, ret_err_enum_variants: move ret_err_enum_vs, ret_struct_fields: move ret_struct_fs })
 }
 
 pub fn parse_bridge_signatures(src: str, is_rust: bool) -> Vec<BridgeFn> fails { BridgeError } {
@@ -2082,6 +2105,10 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
                 out.push_str("            1\n        }\n")
                 if err_t == "str" {
                     out.push_str("        .Err(e) => {\n            let n = if e.len() < out_err.len() { e.len() } else { out_err.len() }\n            for i in 0..n { out_err[i] = e.byte(i) }\n            if out_err_len.len() > 0 { out_err_len[0] = n }\n            0\n        }\n    }")
+                } else if f.ret_err_enum_variants.len() > 0 {
+                    out.push_str("        .Err(e) => {\n            if out_err.len() > 0 { out_err[0] = ")
+                    push_enum_tag_match(mut out, "e", f.ret_err_enum_variants)
+                    out.push_str(" }\n            0\n        }\n    }")
                 } else {
                     out.push_str("        .Err(e) => {\n            if out_err.len() > 0 { out_err[0] = e }\n            0\n        }\n    }")
                 }
@@ -2147,6 +2174,10 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
             }
             if err_t == "str" {
                 out.push_str("        .Err(e) => {\n            let n = if e.len() < out_err.len() { e.len() } else { out_err.len() }\n            for i in 0..n { out_err[i] = e.byte(i) }\n            if out_err_len.len() > 0 { out_err_len[0] = n }\n            0\n        }\n    }")
+            } else if f.ret_err_enum_variants.len() > 0 {
+                out.push_str("        .Err(e) => {\n            if out_err.len() > 0 { out_err[0] = ")
+                push_enum_tag_match(mut out, "e", f.ret_err_enum_variants)
+                out.push_str(" }\n            0\n        }\n    }")
             } else {
                 out.push_str("        .Err(e) => {\n            if out_err.len() > 0 { out_err[0] = e }\n            0\n        }\n    }")
             }
