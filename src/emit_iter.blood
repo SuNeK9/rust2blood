@@ -2247,6 +2247,11 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                 src_expr = receiver
                 matched_any = true
                 break
+            } else if m == "lines" && args.len == 0 {
+                src_kind = .Lines
+                src_expr = receiver
+                matched_any = true
+                break
             } else if m == "split" && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
                 src_kind = .Split { sep: ast.id_pool[args.start.to_u64()] }
                 src_expr = receiver
@@ -3449,9 +3454,44 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
             ctx.push_line("let ${elem} = (${civ}, _fcch)")
             ctx.push_line("${civ} += ${cdv}.len")
         }
+        .Lines => {
+            if has_rev {
+                let lsv = ctx.fresh_tmp("flrv")
+                let lri = ctx.fresh_tmp("flri")
+                ctx.write_indent()
+                ctx.out.push_str("let ${lsv} = ")
+                emit_expr(mut ctx, ast, sema, src_expr)
+                ctx.out.push_str(".lines()\n")
+                ctx.push_line("let ${lri}: u64 = ${lsv}.len()")
+                ctx.push_line("while ${lri} > 0 {")
+                ctx.indent += 1
+                ctx.push_line("${lri} -= 1")
+                ctx.push_line("let ${elem} = ${lsv}[${lri}].clone()")
+            } else {
+                if wrap_block { ctx.write_indent() }
+                ctx.out.push_str("for ${elem} in ")
+                emit_expr(mut ctx, ast, sema, src_expr)
+                ctx.out.push_str(".lines() {\n")
+                ctx.indent += 1
+            }
+        }
         .Split { sep } => {
             if is_closure_expr_id(ast, sep) {
-                emit_slice_split_loop(mut ctx, ast, sema, src_expr, sep, elem, false)
+                emit_slice_split_loop(mut ctx, ast, sema, src_expr, sep, elem, has_rev)
+            } else if has_rev {
+                let rsv = ctx.fresh_tmp("fsrv")
+                let rri = ctx.fresh_tmp("fsri")
+                ctx.write_indent()
+                ctx.out.push_str("let ${rsv} = ")
+                emit_expr(mut ctx, ast, sema, src_expr)
+                ctx.out.push_str(".split(")
+                emit_split_sep_expr(mut ctx, ast, sema, sep)
+                ctx.out.push_str(")\n")
+                ctx.push_line("let ${rri}: u64 = ${rsv}.len()")
+                ctx.push_line("while ${rri} > 0 {")
+                ctx.indent += 1
+                ctx.push_line("${rri} -= 1")
+                ctx.push_line("let ${elem} = ${rsv}[${rri}].clone()")
             } else {
                 if wrap_block { ctx.write_indent() }
                 ctx.out.push_str("for ${elem} in ")
@@ -3497,11 +3537,29 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
             emit_split_sep_expr(mut ctx, ast, sema, sep)
             ctx.out.push_byte('\n')
             ctx.push_line("let ${stpos}: u64 = 0")
-            ctx.push_line("while ${stpos} < ${sts}.len() {")
-            ctx.indent += 1
-            ctx.push_line("let ${sthit} = ${sts}.find_from(${stsep}, ${stpos}) catch { NotFound => ${sts}.len() }")
-            ctx.push_line("let ${elem} = ${sts}[${stpos}..${sthit}]")
-            ctx.push_line("${stpos} = if ${sthit} < ${sts}.len() && !${stsep}.is_empty() { ${sthit} + ${stsep}.len() } else { ${sts}.len() }")
+            if has_rev {
+                let stvec = ctx.fresh_tmp("fstvec")
+                let stidx = ctx.fresh_tmp("fstidx")
+                ctx.push_line("let ${stvec}: Vec<str> = []")
+                ctx.push_line("while ${stpos} < ${sts}.len() {")
+                ctx.indent += 1
+                ctx.push_line("let ${sthit} = ${sts}.find_from(${stsep}, ${stpos}) catch { NotFound => ${sts}.len() }")
+                ctx.push_line("${stvec}.push(${sts}[${stpos}..${sthit}].clone())")
+                ctx.push_line("${stpos} = if ${sthit} < ${sts}.len() && !${stsep}.is_empty() { ${sthit} + ${stsep}.len() } else { ${sts}.len() }")
+                ctx.indent -= 1
+                ctx.push_line("}")
+                ctx.push_line("let ${stidx}: u64 = ${stvec}.len()")
+                ctx.push_line("while ${stidx} > 0 {")
+                ctx.indent += 1
+                ctx.push_line("${stidx} -= 1")
+                ctx.push_line("let ${elem} = ${stvec}[${stidx}].clone()")
+            } else {
+                ctx.push_line("while ${stpos} < ${sts}.len() {")
+                ctx.indent += 1
+                ctx.push_line("let ${sthit} = ${sts}.find_from(${stsep}, ${stpos}) catch { NotFound => ${sts}.len() }")
+                ctx.push_line("let ${elem} = ${sts}[${stpos}..${sthit}]")
+                ctx.push_line("${stpos} = if ${sthit} < ${sts}.len() && !${stsep}.is_empty() { ${sthit} + ${stsep}.len() } else { ${sts}.len() }")
+            }
         }
         .SplitN { count, sep } => {
             let sns = ctx.fresh_tmp("fsns")
@@ -3534,7 +3592,7 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
         }
         .RSplit { sep } => {
             if is_closure_expr_id(ast, sep) {
-                emit_slice_split_loop(mut ctx, ast, sema, src_expr, sep, elem, true)
+                emit_slice_split_loop(mut ctx, ast, sema, src_expr, sep, elem, !has_rev)
             } else {
                 let rsv = ctx.fresh_tmp("frsv")
                 let rri = ctx.fresh_tmp("rri")
@@ -3548,7 +3606,7 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                 ctx.push_line("while ${rri} > 0 {")
                 ctx.indent += 1
                 ctx.push_line("${rri} -= 1")
-                ctx.push_line("let ${elem} = ${rsv}[${rri}]")
+                ctx.push_line("let ${elem} = ${rsv}[${rri}].clone()")
             }
         }
         .RSplitN { count, sep } => {
@@ -3593,14 +3651,25 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
             ctx.out.push_str("let ${wsv} = ")
             emit_expr(mut ctx, ast, sema, src_expr)
             ctx.out.push_byte('\n')
-            ctx.push_line("let ${wiv}: u64 = 0")
-            ctx.push_line("while ${wiv} < ${wsv}.len() {")
-            ctx.indent += 1
-            ctx.push_line("while ${wiv} < ${wsv}.len() && (${wsv}.byte(${wiv}) == ' ' || ${wsv}.byte(${wiv}) == '\\t' || ${wsv}.byte(${wiv}) == '\\n' || ${wsv}.byte(${wiv}) == '\\r' || ${wsv}.byte(${wiv}) == 12) { ${wiv} += 1 }")
-            ctx.push_line("if ${wiv} >= ${wsv}.len() { break }")
-            ctx.push_line("let ${wst} = ${wiv}")
-            ctx.push_line("while ${wiv} < ${wsv}.len() && ${wsv}.byte(${wiv}) != ' ' && ${wsv}.byte(${wiv}) != '\\t' && ${wsv}.byte(${wiv}) != '\\n' && ${wsv}.byte(${wiv}) != '\\r' && ${wsv}.byte(${wiv}) != 12 { ${wiv} += 1 }")
-            ctx.push_line("let ${elem} = ${wsv}[${wst}..${wiv}]")
+            if has_rev {
+                ctx.push_line("let ${wiv}: u64 = ${wsv}.len()")
+                ctx.push_line("while ${wiv} > 0 {")
+                ctx.indent += 1
+                ctx.push_line("while ${wiv} > 0 && (${wsv}.byte(${wiv} - 1) == ' ' || ${wsv}.byte(${wiv} - 1) == '\\t' || ${wsv}.byte(${wiv} - 1) == '\\n' || ${wsv}.byte(${wiv} - 1) == '\\r' || ${wsv}.byte(${wiv} - 1) == 12) { ${wiv} -= 1 }")
+                ctx.push_line("if ${wiv} == 0 { break }")
+                ctx.push_line("let ${wst} = ${wiv}")
+                ctx.push_line("while ${wiv} > 0 && ${wsv}.byte(${wiv} - 1) != ' ' && ${wsv}.byte(${wiv} - 1) != '\\t' && ${wsv}.byte(${wiv} - 1) != '\\n' && ${wsv}.byte(${wiv} - 1) != '\\r' && ${wsv}.byte(${wiv} - 1) != 12 { ${wiv} -= 1 }")
+                ctx.push_line("let ${elem} = ${wsv}[${wiv}..${wst}].clone()")
+            } else {
+                ctx.push_line("let ${wiv}: u64 = 0")
+                ctx.push_line("while ${wiv} < ${wsv}.len() {")
+                ctx.indent += 1
+                ctx.push_line("while ${wiv} < ${wsv}.len() && (${wsv}.byte(${wiv}) == ' ' || ${wsv}.byte(${wiv}) == '\\t' || ${wsv}.byte(${wiv}) == '\\n' || ${wsv}.byte(${wiv}) == '\\r' || ${wsv}.byte(${wiv}) == 12) { ${wiv} += 1 }")
+                ctx.push_line("if ${wiv} >= ${wsv}.len() { break }")
+                ctx.push_line("let ${wst} = ${wiv}")
+                ctx.push_line("while ${wiv} < ${wsv}.len() && ${wsv}.byte(${wiv}) != ' ' && ${wsv}.byte(${wiv}) != '\\t' && ${wsv}.byte(${wiv}) != '\\n' && ${wsv}.byte(${wiv}) != '\\r' && ${wsv}.byte(${wiv}) != 12 { ${wiv} += 1 }")
+                ctx.push_line("let ${elem} = ${wsv}[${wst}..${wiv}]")
+            }
         }
         .Chars => {
             let ch_raw = ctx.fresh_tmp("fchraw")
@@ -6094,14 +6163,42 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             ctx.push_line("${wiv} += 1")
         }
     } else if chain.src_kind is .Lines {
-        ctx.write_indent()
-        ctx.out.push_str("for ${elem} in ")
-        emit_expr(mut ctx, ast, sema, chain.source)
-        ctx.out.push_str(".lines() {\n")
-        ctx.indent += 1
+        if has_rev {
+            let lsv = ctx.fresh_tmp("lrv")
+            let lri = ctx.fresh_tmp("lri")
+            ctx.write_indent()
+            ctx.out.push_str("let ${lsv} = ")
+            emit_expr(mut ctx, ast, sema, chain.source)
+            ctx.out.push_str(".lines()\n")
+            ctx.push_line("let ${lri}: u64 = ${lsv}.len()")
+            ctx.push_line("while ${lri} > 0 {")
+            ctx.indent += 1
+            ctx.push_line("${lri} -= 1")
+            ctx.push_line("let ${elem} = ${lsv}[${lri}].clone()")
+        } else {
+            ctx.write_indent()
+            ctx.out.push_str("for ${elem} in ")
+            emit_expr(mut ctx, ast, sema, chain.source)
+            ctx.out.push_str(".lines() {\n")
+            ctx.indent += 1
+        }
     } else if chain.src_kind is .Split { sep } {
         if is_closure_expr_id(ast, sep) {
-            emit_slice_split_loop(mut ctx, ast, sema, chain.source, sep, elem, false)
+            emit_slice_split_loop(mut ctx, ast, sema, chain.source, sep, elem, has_rev)
+        } else if has_rev {
+            let rsv = ctx.fresh_tmp("srv")
+            let rri = ctx.fresh_tmp("sri")
+            ctx.write_indent()
+            ctx.out.push_str("let ${rsv} = ")
+            emit_expr(mut ctx, ast, sema, chain.source)
+            ctx.out.push_str(".split(")
+            emit_split_sep_expr(mut ctx, ast, sema, sep)
+            ctx.out.push_str(")\n")
+            ctx.push_line("let ${rri}: u64 = ${rsv}.len()")
+            ctx.push_line("while ${rri} > 0 {")
+            ctx.indent += 1
+            ctx.push_line("${rri} -= 1")
+            ctx.push_line("let ${elem} = ${rsv}[${rri}].clone()")
         } else {
             ctx.write_indent()
             ctx.out.push_str("for ${elem} in ")
@@ -6145,11 +6242,29 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         emit_split_sep_expr(mut ctx, ast, sema, sep)
         ctx.out.push_byte('\n')
         ctx.push_line("let ${stpos}: u64 = 0")
-        ctx.push_line("while ${stpos} < ${sts}.len() {")
-        ctx.indent += 1
-        ctx.push_line("let ${sthit} = ${sts}.find_from(${stsep}, ${stpos}) catch { NotFound => ${sts}.len() }")
-        ctx.push_line("let ${elem} = ${sts}[${stpos}..${sthit}]")
-        ctx.push_line("${stpos} = if ${sthit} < ${sts}.len() && !${stsep}.is_empty() { ${sthit} + ${stsep}.len() } else { ${sts}.len() }")
+        if has_rev {
+            let stvec = ctx.fresh_tmp("stvec")
+            let stidx = ctx.fresh_tmp("stidx")
+            ctx.push_line("let ${stvec}: Vec<str> = []")
+            ctx.push_line("while ${stpos} < ${sts}.len() {")
+            ctx.indent += 1
+            ctx.push_line("let ${sthit} = ${sts}.find_from(${stsep}, ${stpos}) catch { NotFound => ${sts}.len() }")
+            ctx.push_line("${stvec}.push(${sts}[${stpos}..${sthit}].clone())")
+            ctx.push_line("${stpos} = if ${sthit} < ${sts}.len() && !${stsep}.is_empty() { ${sthit} + ${stsep}.len() } else { ${sts}.len() }")
+            ctx.indent -= 1
+            ctx.push_line("}")
+            ctx.push_line("let ${stidx}: u64 = ${stvec}.len()")
+            ctx.push_line("while ${stidx} > 0 {")
+            ctx.indent += 1
+            ctx.push_line("${stidx} -= 1")
+            ctx.push_line("let ${elem} = ${stvec}[${stidx}].clone()")
+        } else {
+            ctx.push_line("while ${stpos} < ${sts}.len() {")
+            ctx.indent += 1
+            ctx.push_line("let ${sthit} = ${sts}.find_from(${stsep}, ${stpos}) catch { NotFound => ${sts}.len() }")
+            ctx.push_line("let ${elem} = ${sts}[${stpos}..${sthit}]")
+            ctx.push_line("${stpos} = if ${sthit} < ${sts}.len() && !${stsep}.is_empty() { ${sthit} + ${stsep}.len() } else { ${sts}.len() }")
+        }
     } else if chain.src_kind is .SplitN { count, sep } {
         let sns = ctx.fresh_tmp("sns")
         let snsep = ctx.fresh_tmp("snsep")
@@ -6180,7 +6295,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         ctx.push_line("if ${snlast} || ${snhit} >= ${sns}.len() || ${snsep}.is_empty() { ${sndone} = true } else { ${snpos} = ${snhit} + ${snsep}.len(); ${snrem} -= 1 }")
     } else if chain.src_kind is .RSplit { sep } {
         if is_closure_expr_id(ast, sep) {
-            emit_slice_split_loop(mut ctx, ast, sema, chain.source, sep, elem, true)
+            emit_slice_split_loop(mut ctx, ast, sema, chain.source, sep, elem, !has_rev)
         } else {
             let rsv = ctx.fresh_tmp("rsv")
             let rri = ctx.fresh_tmp("rri")
@@ -6194,7 +6309,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             ctx.push_line("while ${rri} > 0 {")
             ctx.indent += 1
             ctx.push_line("${rri} -= 1")
-            ctx.push_line("let ${elem} = ${rsv}[${rri}]")
+            ctx.push_line("let ${elem} = ${rsv}[${rri}].clone()")
         }
     } else if chain.src_kind is .RSplitN { count, sep } {
         let rsns = ctx.fresh_tmp("rsns")
@@ -6237,14 +6352,25 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         ctx.out.push_str("let ${wsv} = ")
         emit_expr(mut ctx, ast, sema, chain.source)
         ctx.out.push_byte('\n')
-        ctx.push_line("let ${wiv}: u64 = 0")
-        ctx.push_line("while ${wiv} < ${wsv}.len() {")
-        ctx.indent += 1
-        ctx.push_line("while ${wiv} < ${wsv}.len() && (${wsv}.byte(${wiv}) == ' ' || ${wsv}.byte(${wiv}) == '\\t' || ${wsv}.byte(${wiv}) == '\\n' || ${wsv}.byte(${wiv}) == '\\r' || ${wsv}.byte(${wiv}) == 12) { ${wiv} += 1 }")
-        ctx.push_line("if ${wiv} >= ${wsv}.len() { break }")
-        ctx.push_line("let ${wst} = ${wiv}")
-        ctx.push_line("while ${wiv} < ${wsv}.len() && ${wsv}.byte(${wiv}) != ' ' && ${wsv}.byte(${wiv}) != '\\t' && ${wsv}.byte(${wiv}) != '\\n' && ${wsv}.byte(${wiv}) != '\\r' && ${wsv}.byte(${wiv}) != 12 { ${wiv} += 1 }")
-        ctx.push_line("let ${elem} = ${wsv}[${wst}..${wiv}]")
+        if has_rev {
+            ctx.push_line("let ${wiv}: u64 = ${wsv}.len()")
+            ctx.push_line("while ${wiv} > 0 {")
+            ctx.indent += 1
+            ctx.push_line("while ${wiv} > 0 && (${wsv}.byte(${wiv} - 1) == ' ' || ${wsv}.byte(${wiv} - 1) == '\\t' || ${wsv}.byte(${wiv} - 1) == '\\n' || ${wsv}.byte(${wiv} - 1) == '\\r' || ${wsv}.byte(${wiv} - 1) == 12) { ${wiv} -= 1 }")
+            ctx.push_line("if ${wiv} == 0 { break }")
+            ctx.push_line("let ${wst} = ${wiv}")
+            ctx.push_line("while ${wiv} > 0 && ${wsv}.byte(${wiv} - 1) != ' ' && ${wsv}.byte(${wiv} - 1) != '\\t' && ${wsv}.byte(${wiv} - 1) != '\\n' && ${wsv}.byte(${wiv} - 1) != '\\r' && ${wsv}.byte(${wiv} - 1) != 12 { ${wiv} -= 1 }")
+            ctx.push_line("let ${elem} = ${wsv}[${wiv}..${wst}].clone()")
+        } else {
+            ctx.push_line("let ${wiv}: u64 = 0")
+            ctx.push_line("while ${wiv} < ${wsv}.len() {")
+            ctx.indent += 1
+            ctx.push_line("while ${wiv} < ${wsv}.len() && (${wsv}.byte(${wiv}) == ' ' || ${wsv}.byte(${wiv}) == '\\t' || ${wsv}.byte(${wiv}) == '\\n' || ${wsv}.byte(${wiv}) == '\\r' || ${wsv}.byte(${wiv}) == 12) { ${wiv} += 1 }")
+            ctx.push_line("if ${wiv} >= ${wsv}.len() { break }")
+            ctx.push_line("let ${wst} = ${wiv}")
+            ctx.push_line("while ${wiv} < ${wsv}.len() && ${wsv}.byte(${wiv}) != ' ' && ${wsv}.byte(${wiv}) != '\\t' && ${wsv}.byte(${wiv}) != '\\n' && ${wsv}.byte(${wiv}) != '\\r' && ${wsv}.byte(${wiv}) != 12 { ${wiv} += 1 }")
+            ctx.push_line("let ${elem} = ${wsv}[${wst}..${wiv}]")
+        }
     } else if chain.src_kind is .MapKeys { ordered: _ } {
         let mk = expr_map_kind(ast, sema, ctx.locals, chain.source)
         if has_rev {
@@ -11460,5 +11586,52 @@ test "iter wave67d result iter flatten opt res enum debug e2e" {
     assert(!out.code.contains(".flatten("))
     provide { std.sys.Host } {
         check_iter_e2e("wave67d_res_iter_flat_edbg", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave68d reverse str iters slice split rev map set debug e2e" {
+    let src = """
+    use std::collections::{BTreeMap, HashSet};
+
+    pub fn rev_str_iters(s: &str, csv: &str, term: &str, ws: &str, xs: &[i64]) -> (Vec<&str>, Vec<&str>, Vec<&str>, Vec<&str>, Vec<Vec<i64>>) {
+        let mut l1: Vec<&str> = Vec::new();
+        for line in s.lines().rev() {
+            l1.push(line);
+        }
+        let sp: Vec<&str> = csv.split(',').rev().collect();
+        let st: Vec<&str> = term.split_terminator(',').rev().collect();
+        let sw: Vec<&str> = ws.split_whitespace().rev().collect();
+        let sl: Vec<Vec<i64>> = xs.split(|b| *b == 0).rev().map(|p| p.to_vec()).collect();
+        (l1, sp, st, sw, sl)
+    }
+
+    pub fn map_set_debug(m: &BTreeMap<i64, &str>, st: &HashSet<i64>) -> (String, String) {
+        (format!("{:?}", m), format!("{:?}", st))
+    }
+
+    #[test]
+    fn test_wave68d_runtime() {
+        let xs = [1i64, 2, 0, 3, 0, 4];
+        let (l1, sp, st, sw, sl) = rev_str_iters("a\nb\nc", "x,y,z", "p,q,", "  one  two\tthree\n", &xs);
+        assert_eq!(l1, vec!["c", "b", "a"]);
+        assert_eq!(sp, vec!["z", "y", "x"]);
+        assert_eq!(st, vec!["q", "p"]);
+        assert_eq!(sw, vec!["three", "two", "one"]);
+        assert_eq!(sl, vec![vec![4], vec![3], vec![1, 2]]);
+        let mut m: BTreeMap<i64, &str> = BTreeMap::new();
+        m.insert(1i64, "a");
+        m.insert(2i64, "b");
+        let mut hs: HashSet<i64> = HashSet::new();
+        hs.insert(7i64);
+        let (dm, ds) = map_set_debug(&m, &hs);
+        assert!(dm.starts_with("{1: ") && dm.contains("2: ") && dm.ends_with("}"));
+        assert_eq!(ds, "{7}");
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(!out.code.contains(".split_terminator("))
+    assert(!out.code.contains(".split_whitespace("))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave68d_rev_str_split_ms_dbg", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }

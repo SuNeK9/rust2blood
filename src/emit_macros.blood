@@ -1924,6 +1924,41 @@ priv fn format_debug_push(ast: Ast, sema: SemaResult, builder: str, arg_expr: st
             let body = format_debug_push(ast, sema, builder, ev, inner_s, depth + 1)
             return "${builder}.push_byte('['); let ${ivar}: u64 = 0; for ${ev} in ${arg_expr} { if ${ivar} > 0 { ${builder}.push_str(\", \") }; ${body}; ${ivar} += 1 }; ${builder}.push_byte(']')"
         }
+        if (t.starts_with("Set<") || t.starts_with("std.Set<")) && t.ends_with(">") {
+            let lt = t.find("<") catch { NotFound => t.len() }
+            let iv: view str = t[(lt + 1)..(t.len() - 1)]
+            let inner_s = iv.to_owned().trim()
+            let ev = "_de${depth}"
+            let ivar = "_di${depth}"
+            let body = format_debug_push(ast, sema, builder, ev, inner_s, depth + 1)
+            return "${builder}.push_byte('{'); let ${ivar}: u64 = 0; for ${ev} in ${arg_expr}.items_view() { if ${ivar} > 0 { ${builder}.push_str(\", \") }; ${body}; ${ivar} += 1 }; ${builder}.push_byte('}')"
+        }
+        if (t.starts_with("Map<") || t.starts_with("std.Map<") || t.starts_with("OrderedMap<") || t.starts_with("std.OrderedMap<")) && t.ends_with(">") {
+            let lt = t.find("<") catch { NotFound => t.len() }
+            let d: u64 = 0
+            let k_ty = ""
+            let v_ty = ""
+            for ci in (lt + 1)..t.len() {
+                let b = t.byte(ci)
+                if b == '<' || b == '(' || b == '[' { d += 1 }
+                else if (b == '>' || b == ')' || b == ']') && d > 0 { d -= 1 }
+                else if b == ',' && d == 0 {
+                    let kv: view str = t[(lt + 1)..ci]
+                    let vv: view str = t[(ci + 1)..(t.len() - 1)]
+                    k_ty = kv.to_owned().trim()
+                    v_ty = vv.to_owned().trim()
+                    break
+                }
+            }
+            if !k_ty.is_empty() && !v_ty.is_empty() {
+                let dk = "_dk${depth}"
+                let dv = "_dv${depth}"
+                let ivar = "_di${depth}"
+                let kb = format_debug_push(ast, sema, builder, dk, k_ty, depth + 1)
+                let vb = format_debug_push(ast, sema, builder, dv, v_ty, depth + 1)
+                return "${builder}.push_byte('{'); let ${ivar}: u64 = 0; for (${dk}, ${dv}) in ${arg_expr}.entries() { if ${ivar} > 0 { ${builder}.push_str(\", \") }; ${kb}; ${builder}.push_str(\": \"); ${vb}; ${ivar} += 1 }; ${builder}.push_byte('}')"
+            }
+        }
         if t.starts_with("(") && t.ends_with(")") && t != "()" {
             let iv: view str = t[1..(t.len() - 1)]
             let parts = split_top_level_commas(iv.to_owned())
@@ -2060,6 +2095,8 @@ priv fn format_debug_expr(ast: Ast, sema: SemaResult, arg_str: str, arg_ty: str)
         || (t.starts_with("Result<") && t.ends_with(">"))
         || (t.starts_with("Vec<") && t.ends_with(">"))
         || (t.starts_with("[") && t.ends_with("]"))
+        || ((t.starts_with("Set<") || t.starts_with("std.Set<")) && t.ends_with(">"))
+        || ((t.starts_with("Map<") || t.starts_with("std.Map<") || t.starts_with("OrderedMap<") || t.starts_with("std.OrderedMap<")) && t.ends_with(">"))
         || (t.starts_with("(") && t.ends_with(")") && t != "()")
         || sema.structs.contains_str(sbase)
         || sema.enums.contains_str(sbase) {
