@@ -263,6 +263,32 @@ pub fn sample_literal_for(ty: str, index: u64, edges: bool, mut rng: Rng) -> str
     "${n}${ty}"
 }
 
+priv fn verify_str_slice_exprs(arg: BridgeArg, s: u64) -> (str, str) {
+    let osz = arg.orig_size
+    let is_owned = osz == "slice_string" || osz == "vec_string"
+    let is_vec = osz == "vec_str" || osz == "vec_string"
+    let n = s % 5
+    let words = ["a", "hi", "", "rust", "blood", "ok", "x"]
+    let ob = std.bytes.Bytes.with_capacity(64)
+    let bb = std.bytes.Bytes.with_capacity(64)
+    ob.push_str(if is_vec { "vec![" } else { "&[" })
+    bb.push_str("&[")
+    for k in 0..n {
+        if k > 0 { ob.push_str(", "); bb.push_str(", ") }
+        let w = words[(s + k) % words.len()]
+        if is_owned {
+            ob.push_str("\"${w}\".to_string()")
+            bb.push_str("\"${w}\".to_string()")
+        } else {
+            ob.push_str("\"${w}\"")
+            bb.push_str("\"${w}\"")
+        }
+    }
+    ob.push_byte(']')
+    bb.push_byte(']')
+    (verify_bytes_str(move ob), verify_bytes_str(move bb))
+}
+
 priv fn verify_enum_slice_exprs(arg: BridgeArg, s: u64) -> (str, str) {
     let osz = arg.orig_size
     let is_ve = osz.starts_with("vec_enum:")
@@ -916,6 +942,10 @@ priv fn emit_verify_main_body(
                             bind_args.push_str("&mut __bind_a${j}_f${fi}")
                         }
                         orig_args.push_str("&mut __orig_a${j}")
+                    } else if f.args[j].orig_size == "slice_str" || f.args[j].orig_size == "slice_string" || f.args[j].orig_size == "vec_str" || f.args[j].orig_size == "vec_string" {
+                        let (oe, be) = verify_str_slice_exprs(f.args[j], s)
+                        orig_args.push_str(oe)
+                        bind_args.push_str(be)
                     } else if (f.args[j].orig_size.starts_with("slice_struct:") || f.args[j].orig_size.starts_with("vec_struct:") || f.args[j].orig_size.starts_with("arr_struct:") || f.args[j].orig_size.starts_with("ref_arr_struct:")) && f.args[j].struct_fields.len() > 0 {
                         let (oe, be) = verify_struct_slice_exprs(f.args[j], s, opts.edges, mut rng)
                         orig_args.push_str(oe)
@@ -1393,6 +1423,12 @@ priv fn emit_verify_main_body(
                     let o1 = if sfs[1].orig_ty == "usize" || sfs[1].orig_ty == "isize" { "(${l1}) as ${sfs[1].orig_ty}" } else { l1.clone() }
                     orig_args.push_str("(${o0}, ${o1})")
                     bind_args.push_str("${l0}, ${l1}")
+                    continue
+                }
+                if osz == "slice_str" || osz == "slice_string" || osz == "vec_str" || osz == "vec_string" {
+                    let (oe, be) = verify_str_slice_exprs(f.args[j], s)
+                    orig_args.push_str(oe)
+                    bind_args.push_str(be)
                     continue
                 }
                 if (osz.starts_with("opt_slice_struct:") || osz.starts_with("opt_vec_struct:")) && f.args[j].struct_fields.len() > 0 {

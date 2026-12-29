@@ -4727,3 +4727,49 @@ test "e2e wave 77b bridge verify [Struct;N] and Option<&[Struct]/Vec<Struct>>" {
         assert dts_src.contains("x0: Array<{ x: bigint; y: bigint }> | null")
     }
 }
+
+test "e2e wave 78b bridge verify packed UTF-8 &[&str]/&[String]/Vec<String>" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave78b_str_slices"
+        let src_path = "${base}/ws.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        pub fn total_chars(words: &[&str]) -> u64 {
+            let mut n = 0u64;
+            for w in words {
+                n = n.wrapping_add(w.len() as u64);
+            }
+            n
+        }
+        pub fn count_strs(words: &[String]) -> u64 {
+            words.len() as u64
+        }
+        pub fn join_dash(words: Vec<String>) -> String {
+            let mut out = String::new();
+            for (i, w) in words.iter().enumerate() {
+                if i > 0 { out.push('-'); }
+                out.push_str(w.as_str());
+            }
+            out
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir.clone(), "--verify", "--count", "8", "--namespace", "wsmod"])
+        assert rc == 0
+
+        let rs_src = std.sys.Fs.read_text("${out_dir}/bindings.rs") catch { _ => { assert false; return } }
+        assert rs_src.contains("pub fn total_chars(x0: &[&str])")
+        assert rs_src.contains("pub fn count_strs(x0: &[String])")
+        assert rs_src.contains("pub fn join_dash(x0: &[String]) -> Result<String, i32>")
+
+        let h_src = std.sys.Fs.read_text("${out_dir}/bindings.h") catch { _ => { assert false; return } }
+        assert h_src.contains("const uint8_t *x0_data_ptr, size_t x0_data_len, const uint64_t *x0_lens_ptr, size_t x0_lens_len")
+
+        let go_src = std.sys.Fs.read_text("${out_dir}/bindings.go") catch { _ => { assert false; return } }
+        assert go_src.contains("x0 []string")
+
+        let dts_src = std.sys.Fs.read_text("${out_dir}/node/index.d.ts") catch { _ => { assert false; return } }
+        assert dts_src.contains("x0: string[]")
+    }
+}
