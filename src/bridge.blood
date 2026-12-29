@@ -16,6 +16,7 @@ pub struct BridgeStructField {
     pub parent_name: str = ""
     pub parent_ty: str = ""
     pub leaf_name: str = ""
+    pub is_tuple: bool = false
 }
 
 pub fn bridge_sf_access(sf: BridgeStructField) -> str {
@@ -1051,6 +1052,7 @@ pub fn parse_flat_structs_with_enums(src: str, enums: Map<str, Vec<str>>) -> Map
     let raw_names: Vec<str> = []
     let raw_fnames: Vec<Vec<str>> = []
     let raw_ftys: Vec<Vec<str>> = []
+    let raw_is_tuple: Vec<bool> = []
     let cleaned = strip_comments(src)
     let lines = cleaned.lines()
     let i: u64 = 0
@@ -1061,7 +1063,59 @@ pub fn parse_flat_structs_with_enums(src: str, enums: Map<str, Vec<str>>) -> Map
             let after_v: view str = t[11..t.len()]
             let after = after_v.trim()
             let bp = after.find("{") catch { NotFound { .. } => after.len() }
-            if bp > 0 {
+            let pp = after.find("(") catch { NotFound { .. } => after.len() }
+            if pp < bp && pp > 0 {
+                let nm_v: view str = after[0..pp]
+                let nm = nm_v.trim()
+                if bridge_is_valid_type_id(nm) {
+                    let acc = std.bytes.Bytes.with_capacity(64)
+                    acc.push_str(after)
+                    let cur = after.clone()
+                    while !cur.contains(")") && i + 1 < lines.len() {
+                        i += 1
+                        cur = lines[i].trim()
+                        acc.push_byte(',')
+                        acc.push_str(cur)
+                    }
+                    let full = bridge_bytes_str(move acc)
+                    let op = full.find("(") catch { NotFound { .. } => full.len() }
+                    let cp = full.find(")") catch { NotFound { .. } => full.len() }
+                    if op < cp && cp < full.len() {
+                        let body_v: view str = full[(op + 1)..cp]
+                        let body = body_v.to_owned()
+                        let parts = body.split(",")
+                        let fns_v: Vec<str> = []
+                        let ftys_v: Vec<str> = []
+                        let ok = true
+                        for pi in 0..parts.len() {
+                            let fp = parts[pi].trim()
+                            if fp.is_empty() { continue }
+                            if fp.starts_with("#[") || fp.starts_with("@") { ok = false; break }
+                            if fp.starts_with("pub(crate) ") {
+                                let v: view str = fp[11..fp.len()]; fp = v.trim()
+                            } else if fp.starts_with("pub ") {
+                                let v: view str = fp[4..fp.len()]; fp = v.trim()
+                            }
+                            let fraw = normalize_spaces(fp)
+                            if fraw.is_empty() || fraw.contains(":") {
+                                ok = false
+                                break
+                            }
+                            fns_v.push("f${fns_v.len()}")
+                            ftys_v.push(fraw)
+                        }
+                        if ok && fns_v.len() >= 1 && fns_v.len() <= 8 {
+                            raw_names.push(nm)
+                            raw_fnames.push(move fns_v)
+                            raw_ftys.push(move ftys_v)
+                            raw_is_tuple.push(true)
+                        }
+                    }
+                    i += 1
+                    continue
+                }
+            }
+            if bp > 0 && bp < after.len() {
                 let nm_v: view str = after[0..bp]
                 let nm = nm_v.trim()
                 if bridge_is_valid_type_id(nm) {
@@ -1109,6 +1163,7 @@ pub fn parse_flat_structs_with_enums(src: str, enums: Map<str, Vec<str>>) -> Map
                             raw_names.push(nm)
                             raw_fnames.push(move fns_v)
                             raw_ftys.push(move ftys_v)
+                            raw_is_tuple.push(false)
                         }
                     }
                     i += 1
@@ -1140,7 +1195,7 @@ pub fn parse_flat_structs_with_enums(src: str, enums: Map<str, Vec<str>>) -> Map
                 ok = false
                 break
             }
-            fs.push(BridgeStructField { name: fname.clone(), ty: fty, orig_ty: orig, enum_variants: move fevs })
+            fs.push(BridgeStructField { name: fname.clone(), ty: fty, orig_ty: orig, enum_variants: move fevs, is_tuple: raw_is_tuple[ri] })
         }
         if ok && fs.len() >= 1 && fs.len() <= 8 {
             structs.insert(raw_names[ri].clone(), move fs)
@@ -1160,11 +1215,11 @@ pub fn parse_flat_structs_with_enums(src: str, enums: Map<str, Vec<str>>) -> Map
             let fty = normalize_abi_scalar_or_size(fraw)
             if !fty.is_empty() {
                 let orig = if fraw == "usize" || fraw == "isize" { fraw.clone() } else { "" }
-                fs.push(BridgeStructField { name: fname.clone(), ty: fty, orig_ty: orig, enum_variants: [] })
+                fs.push(BridgeStructField { name: fname.clone(), ty: fty, orig_ty: orig, enum_variants: [], is_tuple: raw_is_tuple[ri] })
             } else if enums.get_view(fraw) is .Some(evs) {
                 let fevs: Vec<str> = []
                 for ei in 0..evs.len() { fevs.push(evs[ei].clone()) }
-                fs.push(BridgeStructField { name: fname.clone(), ty: "u32", orig_ty: "enum:${fraw}", enum_variants: move fevs })
+                fs.push(BridgeStructField { name: fname.clone(), ty: "u32", orig_ty: "enum:${fraw}", enum_variants: move fevs, is_tuple: raw_is_tuple[ri] })
             } else if structs.get_view(fraw) is .Some(sub_fs) {
                 let all_direct = true
                 for si in 0..sub_fs.len() {

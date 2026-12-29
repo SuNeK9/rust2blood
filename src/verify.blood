@@ -405,9 +405,27 @@ priv fn verify_result_suffixes(result_ty: str) -> (str, str) {
     ("", "")
 }
 
+priv fn verify_sf_rust_access(sf: BridgeStructField) -> str {
+    if sf.is_tuple && sf.parent_name.is_empty() && sf.name.starts_with("f") && sf.name.len() > 1 {
+        let iv: view str = sf.name[1..sf.name.len()]
+        iv.to_owned()
+    } else {
+        bridge_sf_access(sf)
+    }
+}
+
 priv fn verify_rust_struct_ctor(sname: str, sfs: Vec<BridgeStructField>, leaf_exprs: Vec<str>, is_ref: bool, is_mut_ref: bool) -> str {
     let out = std.bytes.Bytes.with_capacity(96)
     if is_mut_ref { out.push_str("&mut ") } else if is_ref { out.push_str("&") }
+    if sfs.len() > 0 && sfs[0].is_tuple && sfs[0].parent_name.is_empty() {
+        out.push_str("original::${sname}(")
+        for fi in 0..sfs.len() {
+            if fi > 0 { out.push_str(", ") }
+            out.push_str(leaf_exprs[fi])
+        }
+        out.push_str(")")
+        return verify_bytes_str(move out)
+    }
     out.push_str("original::${sname} { ")
     let fi: u64 = 0
     while fi < sfs.len() {
@@ -567,7 +585,7 @@ priv fn emit_verify_main_body(
                         out.push_str("        let mut __orig_s${j} = ${verify_rust_struct_ctor(sname, sfs, leaf_exprs, false, false)};\n")
                         for fi in 0..sfs.len() {
                             let cast_s = if sfs[fi].orig_ty == "usize" || sfs[fi].orig_ty == "isize" { " as ${sfs[fi].ty}" } else { "" }
-                            let rhs_init = verify_struct_field_to_tag(sfs[fi], "__orig_s${j}.${bridge_sf_access(sfs[fi])}${cast_s}")
+                            let rhs_init = verify_struct_field_to_tag(sfs[fi], "__orig_s${j}.${verify_sf_rust_access(sfs[fi])}${cast_s}")
                             out.push_str("        let mut __bind_s${j}_f${fi} = ${rhs_init};\n")
                         }
                         orig_args.push_str("&mut __orig_s${j}")
@@ -661,7 +679,7 @@ priv fn emit_verify_main_body(
                     if fi > 0 { ob.push_str(", "); bb.push_str(", ") }
                     let ft = sfs[fi].ty
                     let acc = if sfs.len() == 1 { "__t" } else { "__t.${fi}" }
-                    let acc_o = bridge_sf_access(sfs[fi])
+                    let acc_o = verify_sf_rust_access(sfs[fi])
                     if ft.starts_with("f") {
                         ob.push_str("__s.${acc_o}.to_bits()")
                         bb.push_str("${acc}.to_bits()")
@@ -704,7 +722,7 @@ priv fn emit_verify_main_body(
                         let sfs = f.args[j].struct_fields
                         for fi in 0..sfs.len() {
                             let ft = sfs[fi].ty
-                            let acc_o = bridge_sf_access(sfs[fi])
+                            let acc_o = verify_sf_rust_access(sfs[fi])
                             if ft.starts_with("f") {
                                 out.push_str("                assert_eq!(__orig_s${j}.${acc_o}.to_bits(), __bind_s${j}_f${fi}.to_bits(), \"${f.name} mut struct arg ${j} field ${sfs[fi].name} sample ${s}\");\n")
                             } else if sfs[fi].orig_ty.starts_with("enum:") && sfs[fi].enum_variants.len() > 0 {
@@ -891,7 +909,7 @@ priv fn emit_verify_main_body(
                     if fi > 0 { ob.push_str(", "); bb.push_str(", ") }
                     let ft = sfs[fi].ty
                     let acc = if sfs.len() == 1 { "__t" } else { "__t.${fi}" }
-                    let acc_o = bridge_sf_access(sfs[fi])
+                    let acc_o = verify_sf_rust_access(sfs[fi])
                     if ft.starts_with("f") {
                         ob.push_str("__s.${acc_o}.to_bits()")
                         bb.push_str("${acc}.to_bits()")

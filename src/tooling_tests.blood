@@ -3677,3 +3677,52 @@ test "e2e wave 58b bridge verify 1-level nested flat structs" {
         assert dts_src.contains("{ origin_x: bigint; origin_y: bigint; size_x: bigint; size_y: bigint }")
     }
 }
+
+test "e2e wave 59b bridge verify tuple-struct and newtype C-ABI" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave59b_tuple_struct"
+        let src_path = "${base}/ts.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        pub struct Meters(pub f64);
+        pub struct Rgb(pub u8, pub u8, pub u8);
+        pub fn add_meters(a: Meters, b: Meters) -> Meters {
+            Meters(a.0 + b.0)
+        }
+        pub fn scale_meters(m: &mut Meters, k: f64) -> f64 {
+            m.0 = m.0 * k;
+            m.0
+        }
+        pub fn darken_rgb(c: &Rgb) -> Option<Rgb> {
+            if c.0 == 0 && c.1 == 0 && c.2 == 0 {
+                None
+            } else {
+                Some(Rgb(c.0 / 2, c.1 / 2, c.2 / 2))
+            }
+        }
+        pub fn make_rgb(r: i32, g: i32, b: i32) -> Result<Rgb, &'static str> {
+            if r < 0 || g < 0 || b < 0 || r > 255 || g > 255 || b > 255 {
+                Err("range")
+            } else {
+                Ok(Rgb(r as u8, g as u8, b as u8))
+            }
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir.clone(), "--verify", "--count", "8", "--namespace", "tsmod"])
+        assert rc == 0
+
+        let h_src = std.sys.Fs.read_text("${out_dir}/bindings.h") catch { _ => { assert false; return } }
+        assert h_src.contains("double x0_f0, double x1_f0")
+        assert h_src.contains("uint8_t x0_f0, uint8_t x0_f1, uint8_t x0_f2")
+
+        let rs_src = std.sys.Fs.read_text("${out_dir}/bindings.rs") catch { _ => { assert false; return } }
+        assert rs_src.contains("-> Result<Option<(u8, u8, u8)>, i32>")
+        assert rs_src.contains("-> Result<Result<(u8, u8, u8), String>, i32>")
+        assert rs_src.contains("x0_f0: &mut f64")
+
+        let dts_src = std.sys.Fs.read_text("${out_dir}/node/index.d.ts") catch { _ => { assert false; return } }
+        assert dts_src.contains("{ f0: number; f1: number; f2: number } | null;")
+    }
+}
