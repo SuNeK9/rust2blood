@@ -5031,3 +5031,47 @@ test "emit wave 22a bitwise int not fn_ret_types map_err shl_assign fnmut" {
     assert !out.code.contains("mut f: (u64) -> ()")
     assert !out.code.contains("mut { i =>")
 }
+
+test "emit wave 23a assoc const tuple match pat untyped if let copy struct hoist rfold tuple idx" {
+    let src = """
+    pub fn check_info(info: WidthInfo, c: char) -> bool {
+        (match info {
+            WidthInfo::COMBINING_LONG_SOLIDUS_OVERLAY | WidthInfo::SOLIDUS_OVERLAY_ALEF => true,
+            _ => false,
+        }) || match (info, c) {
+            (WidthInfo::COMBINING_LONG_SOLIDUS_OVERLAY, _) => true,
+            _ => false,
+        }
+    }
+
+    pub fn pick_width(flag: bool) -> (i8, u8) {
+        if flag {
+            let width = if flag { 0 } else { 2 };
+            return (width, 1);
+        }
+        (0, 0)
+    }
+
+    pub fn pass_copy_mut(info: WidthInfo) -> u8 {
+        mut_take(info)
+    }
+
+    pub fn mut_take(mut info: WidthInfo) -> u8 {
+        info = info;
+        0
+    }
+
+    pub fn rfold_tup(s: &str) -> u64 {
+        s.chars().rfold((0u64, 0u8), |(acc, _), _| (acc + 1, 0)).0
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("WidthInfo_COMBINING_LONG_SOLIDUS_OVERLAY")
+    assert out.code.contains("WidthInfo_SOLIDUS_OVERLAY_ALEF")
+    assert out.code.contains("_m_")
+    assert out.code.contains("let width: i8 =")
+    assert out.code.contains("mut _ma_")
+    assert !out.code.contains("}).f0")
+}

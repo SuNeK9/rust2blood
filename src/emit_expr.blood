@@ -292,6 +292,17 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
                         }
                     }
                 }
+            } else if init != NO_ID && is_untyped_int_if_expr(ast, init) && ctx.current_fn_ret.starts_with("(") {
+                if pat != NO_ID && pat.to_u64() < ast.pats.len() {
+                    if ast.pats[pat.to_u64()].kind is .Ident { is_mut: _, is_ref: _, name, subpat: NO_ID } {
+                        let lraw = span_str(ast.src, name)
+                        let tty = find_tuple_return_elem_ty(ast, ctx.current_fn_body, lraw, ctx.current_fn_ret, 0)
+                        if !tty.is_empty() && is_int_blood_type(tty) {
+                            ctx.out.push_str(": ")
+                            ctx.out.push_str(tty)
+                        }
+                    }
+                }
             }
             if init != NO_ID {
                 let ibuf = std.bytes.Bytes.with_capacity(64)
@@ -1013,13 +1024,32 @@ pub fn emit_expr(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32) {
             if is_all_digits(fraw) {
                 let tty = infer_expr_type(ast, sema, ctx.locals, target)
                 if tty.is_empty() && target != NO_ID && target.to_u64() < ast.exprs.len() {
-                    if ast.exprs[target.to_u64()].kind is .Call { callee: fcal, .. } {
-                        if fcal != NO_ID && fcal.to_u64() < ast.exprs.len() && ast.exprs[fcal.to_u64()].kind is .Path { path: fp, .. } {
-                            let fpn = strip_raw_ident(last_path_segment(span_str(ast.src, fp)))
-                            if ctx.ext_fn_ret_types.get_view(fpn) is .Some(frt) {
-                                tty = frt.to_owned()
+                    match ast.exprs[target.to_u64()].kind {
+                        .Call { callee: fcal, .. } => {
+                            if fcal != NO_ID && fcal.to_u64() < ast.exprs.len() && ast.exprs[fcal.to_u64()].kind is .Path { path: fp, .. } {
+                                let fpn = strip_raw_ident(last_path_segment(span_str(ast.src, fp)))
+                                if ctx.ext_fn_ret_types.get_view(fpn) is .Some(frt) {
+                                    tty = frt.to_owned()
+                                }
                             }
                         }
+                        .MethodCall { receiver: _, method: fmm, turbofish: _, args: fma } => {
+                            let fmn = span_str(ast.src, fmm)
+                            if (fmn == "fold" || fmn == "rfold" || fmn == "try_fold" || fmn == "try_rfold") && fma.len >= 1 && fma.start.to_u64() < ast.id_pool.len() {
+                                let init_id = ast.id_pool[fma.start.to_u64()]
+                                if init_id != NO_ID && init_id.to_u64() < ast.exprs.len() {
+                                    if ast.exprs[init_id.to_u64()].kind is .Tuple { .. } {
+                                        tty = "("
+                                    } else {
+                                        let ity = infer_expr_type(ast, sema, ctx.locals, init_id)
+                                        if ity.starts_with("(") {
+                                            tty = ity
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 if !tty.starts_with("(") {
@@ -3257,7 +3287,18 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
         if mi < args.len && mi.to_u64() < sig_param_types.len() {
             let pt = sig_param_types[mi.to_u64()]
             let is_slice_pt = pt.starts_with("[") && !pt.contains(";")
-            let is_val_copy = is_numeric_blood_type(pt) || pt == "bool" || is_slice_pt
+            let is_copy_struct_pt = !is_slice_pt
+                && !is_numeric_blood_type(pt)
+                && pt != "bool"
+                && !pt.starts_with("Vec<")
+                && !pt.starts_with("Map<")
+                && !pt.starts_with("Set<")
+                && !pt.starts_with("(")
+                && pt != "str"
+                && pt != "String"
+                && pt != "std.bytes.Bytes"
+                && (!sema.structs.contains_str(pt) || !struct_has_noncopy_field(sema, pt))
+            let is_val_copy = is_numeric_blood_type(pt) || pt == "bool" || is_slice_pt || is_copy_struct_pt
             if is_val_copy {
                 let aidx = (args.start + mi).to_u64()
                 if aidx < ast.id_pool.len() {
@@ -6134,7 +6175,7 @@ priv fn pat_has_range(ast: Ast, pat_id: u32) -> bool {
     }
 }
 
-priv fn emit_pat_guard_cond(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, tmp: str, pat_id: u32, in_or: bool) {
+pub fn emit_pat_guard_cond(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, tmp: str, pat_id: u32, in_or: bool) {
     if pat_id == NO_ID || pat_id.to_u64() >= ast.pats.len() {
         ctx.out.push_str("true")
         return
@@ -6251,6 +6292,35 @@ priv fn emit_pat_guard_cond(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, tmp: s
             ctx.out.push_str(tmp)
             ctx.out.push_str(" is ")
             emit_pat(mut ctx, ast, sema, pat_id)
+        }
+        .Tuple { elems } => {
+            let emitted = 0u32
+            if in_or && elems.len > 0 {
+                ctx.out.push_byte('(')
+            }
+            for i in 0..elems.len {
+                let eidx = (elems.start + i).to_u64()
+                if eidx < ast.id_pool.len() {
+                    let epid = ast.id_pool[eidx]
+                    if epid != NO_ID && epid.to_u64() < ast.pats.len() {
+                        if ast.pats[epid.to_u64()].kind is .Wild {
+                            continue
+                        }
+                        if emitted > 0 {
+                            ctx.out.push_str(" && ")
+                        }
+                        let elem_tmp = "${tmp}.${i}"
+                        emit_pat_guard_cond(mut ctx, ast, sema, elem_tmp, epid, true)
+                        emitted += 1
+                    }
+                }
+            }
+            if emitted == 0 {
+                ctx.out.push_str("true")
+            }
+            if in_or && elems.len > 0 {
+                ctx.out.push_byte(')')
+            }
         }
         .Wild => {
             ctx.out.push_str("true")
@@ -6728,6 +6798,9 @@ priv fn resolve_const_pat(ctx: EmitCtx, sema: SemaResult, raw: str) -> str {
             if ctx.assoc_consts.contains(assoc_key) {
                 return "${owner}_${parts[1]}"
             }
+            if !sema.enums.contains_str(owner) && is_screaming_snake_const(parts[1]) {
+                return "${owner}_${parts[1]}"
+            }
         }
         let stripped = strip_rel_mod_prefix(raw)
         if stripped.starts_with("crate::") {
@@ -6758,7 +6831,7 @@ priv fn resolve_const_pat(ctx: EmitCtx, sema: SemaResult, raw: str) -> str {
     ""
 }
 
-priv fn pat_has_const(ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) -> bool {
+pub fn pat_has_const(ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) -> bool {
     if pat_id == NO_ID || pat_id.to_u64() >= ast.pats.len() {
         return false
     }
@@ -6779,8 +6852,110 @@ priv fn pat_has_const(ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) -> 
             }
             false
         }
+        .Tuple { elems } => {
+            for i in 0..elems.len {
+                let idx = (elems.start + i).to_u64()
+                if idx < ast.id_pool.len() && pat_has_const(ctx, ast, sema, ast.id_pool[idx]) {
+                    return true
+                }
+            }
+            false
+        }
         .Ref { is_mut: _, inner } => pat_has_const(ctx, ast, sema, inner)
         _ => false
+    }
+}
+
+priv fn is_screaming_snake_const(s: str) -> bool {
+    if s.len() < 2 {
+        return false
+    }
+    let has_upper = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            has_upper = true
+        } else if !((b >= '0' && b <= '9') || b == '_') {
+            return false
+        }
+    }
+    has_upper
+}
+
+priv fn is_untyped_int_if_expr(ast: Ast, expr_id: u32) -> bool {
+    if expr_id == NO_ID || expr_id.to_u64() >= ast.exprs.len() {
+        return false
+    }
+    match ast.exprs[expr_id.to_u64()].kind {
+        .If { cond: _, then_br, else_br } => {
+            if then_br == NO_ID || else_br == NO_ID {
+                return false
+            }
+            is_untyped_int_branch(ast, then_br) && is_untyped_int_branch(ast, else_br)
+        }
+        _ => false
+    }
+}
+
+priv fn is_untyped_int_branch(ast: Ast, expr_id: u32) -> bool {
+    if expr_id == NO_ID || expr_id.to_u64() >= ast.exprs.len() {
+        return false
+    }
+    match ast.exprs[expr_id.to_u64()].kind {
+        .Block { stmts, tail } => stmts.len == 0 && is_untyped_int_expr(ast, tail)
+        _ => is_untyped_int_expr(ast, expr_id)
+    }
+}
+
+priv fn find_tuple_return_elem_ty(ast: Ast, expr_id: u32, var_name: str, fn_ret: str, depth: u32) -> str {
+    if expr_id == NO_ID || depth > 20 || expr_id.to_u64() >= ast.exprs.len() {
+        return ""
+    }
+    match ast.exprs[expr_id.to_u64()].kind {
+        .Return { val } => {
+            if val != NO_ID && val.to_u64() < ast.exprs.len() {
+                if ast.exprs[val.to_u64()].kind is .Tuple { elems } {
+                    let inner_v: view str = fn_ret[1..fn_ret.len() - 1]
+                    let parts = split_top_level_commas(inner_v.to_owned())
+                    for i in 0..elems.len {
+                        let eidx = (elems.start + i).to_u64()
+                        if eidx < ast.id_pool.len() && i.to_u64() < parts.len() {
+                            let eid = ast.id_pool[eidx]
+                            if eid != NO_ID && eid.to_u64() < ast.exprs.len() && ast.exprs[eid.to_u64()].kind is .Path { path, .. } {
+                                if span_str(ast.src, path) == var_name {
+                                    return parts[i.to_u64()].trim()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ""
+        }
+        .Block { stmts, tail } => {
+            for si in 0..stmts.len {
+                let sidx = (stmts.start + si).to_u64()
+                if sidx < ast.id_pool.len() {
+                    let sid = ast.id_pool[sidx]
+                    if sid != NO_ID && sid.to_u64() < ast.stmts.len() {
+                        match ast.stmts[sid.to_u64()].kind {
+                            .Expr { expr, .. } => {
+                                let r = find_tuple_return_elem_ty(ast, expr, var_name, fn_ret, depth + 1)
+                                if !r.is_empty() { return r }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            find_tuple_return_elem_ty(ast, tail, var_name, fn_ret, depth + 1)
+        }
+        .If { cond: _, then_br, else_br } => {
+            let r = find_tuple_return_elem_ty(ast, then_br, var_name, fn_ret, depth + 1)
+            if !r.is_empty() { return r }
+            find_tuple_return_elem_ty(ast, else_br, var_name, fn_ret, depth + 1)
+        }
+        _ => ""
     }
 }
 
