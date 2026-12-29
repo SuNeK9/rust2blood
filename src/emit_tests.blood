@@ -6627,3 +6627,54 @@ test "emit and e2e blood check wave 53a where fn bounds doc comment where asref 
         check_emitted_pkg("wave53a_where_fn_manual_ord_hash", src)?
     }
 }
+
+test "emit and e2e blood test wave 54a from_str_radix try map_err write mut field wb and multi-bound T call" {
+    let src = """
+    use std::fmt;
+
+    #[derive(Copy, Clone, Debug)]
+    pub struct ParseErr(());
+
+    pub fn parse_hex8(s: &str) -> Result<u32, ParseErr> {
+        let v = r#try!(u32::from_str_radix(s, 16).map_err(|_| ParseErr(())));
+        Ok(v)
+    }
+
+    pub fn write_hex(f: &mut fmt::Formatter, x: u32) -> fmt::Result {
+        r#try!(write!(f, "{:08x}", x));
+        Ok(())
+    }
+
+    pub struct Acc {
+        pub count: u64,
+    }
+    impl Acc {
+        pub fn run_add<F>(&mut self, x: u64, mut f: F)
+        where F: FnMut(u64) {
+            f(x);
+        }
+        pub fn bump(&mut self) {
+            let count = &mut self.count;
+            self.run_add(1, |n| { *count += n; });
+        }
+    }
+
+    pub trait Sel {
+        fn pick(a: &Self, b: &Self) -> Self;
+    }
+    pub fn pick_or_def<T>(x: T) -> T
+    where T: Default + Sel {
+        T::pick(&T::default(), &x)
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("Result.Ok<u32, str>(")
+    assert out.code.contains("Result.Ok<(), str>(())")
+    assert out.code.contains("val.count = count")
+    assert out.code.contains("Default.default<T>()")
+    assert out.code.contains("Sel.pick<T>(")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave54a_radix_try_wb_multibound", src)?
+    }
+}

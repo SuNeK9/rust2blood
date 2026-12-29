@@ -1056,6 +1056,12 @@ priv fn EmitCtx.emit_type_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty
                 ctx.out.push_str("Hasher")
                 return
             }
+            if raw_path == "Utf8Error" || raw_path == "str::Utf8Error" || raw_path == "core::str::Utf8Error" || raw_path == "std::str::Utf8Error" {
+                if !ctx.local_def_set.contains("Utf8Error") && !sema.structs.contains_str("Utf8Error") && !sema.enums.contains_str("Utf8Error") {
+                    ctx.out.push_str("str")
+                    return
+                }
+            }
             if args.len == 0 && !ctx.fn_param_assoc_substs.is_empty() {
                 if ctx.fn_param_assoc_substs.get_view(raw_path) is .Some(mapped_assoc) {
                     ctx.out.push_str(mapped_assoc)

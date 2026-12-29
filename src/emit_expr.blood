@@ -15,6 +15,7 @@ pub fn emit_block_contents(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id
                 }
             }
             let skip_to: u64 = 0
+            let mut_field_wb: Vec<(str, str)> = []
             for i in 0..stmts.len {
                 if i.to_u64() < skip_to {
                     continue
@@ -27,7 +28,39 @@ pub fn emit_block_contents(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id
                 if idx.to_u64() >= ast.id_pool.len() {
                     continue
                 }
-                emit_stmt(mut ctx, ast, sema, ast.id_pool[idx.to_u64()])
+                let sid_wb = ast.id_pool[idx.to_u64()]
+                if expr_id == ctx.current_fn_body && (ctx.current_fn_ret.is_empty() || ctx.current_fn_ret == "()") && sid_wb.to_u64() < ast.stmts.len() {
+                    if ast.stmts[sid_wb.to_u64()].kind is .Let { pat: wbp, init: wbi, else_br: NO_ID, .. } && wbp != NO_ID && wbi != NO_ID && wbp.to_u64() < ast.pats.len() && wbi.to_u64() < ast.exprs.len() {
+                        if ast.pats[wbp.to_u64()].kind is .Ident { name: wbn, subpat: NO_ID, .. } {
+                            let wbi_u = unwrap_parens_id(ast, wbi)
+                            if wbi_u != NO_ID && wbi_u.to_u64() < ast.exprs.len() && ast.exprs[wbi_u.to_u64()].kind is .Unary { op: .RefMut, operand: wbo } {
+                                let wbo_u = unwrap_parens_id(ast, wbo)
+                                if wbo_u != NO_ID && wbo_u.to_u64() < ast.exprs.len() && ast.exprs[wbo_u.to_u64()].kind is .Field { target: wbt, field: wbf } {
+                                    if wbt != NO_ID && wbt.to_u64() < ast.exprs.len() && ast.exprs[wbt.to_u64()].kind is .Path { path: wbtp, .. } && span_str(ast.src, wbtp) == "self" {
+                                        let wbnr = escape_blood_ident(span_str(ast.src, wbn))
+                                        let wbfr = escape_blood_ident(span_str(ast.src, wbf))
+                                        if !wbnr.is_empty() && wbnr != "_" && !wbfr.is_empty() {
+                                            mut_field_wb.push((wbfr, wbnr))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                emit_stmt(mut ctx, ast, sema, sid_wb)
+            }
+            if tail == NO_ID && !mut_field_wb.is_empty() && (ctx.current_fn_ret.is_empty() || ctx.current_fn_ret == "()") {
+                for wbi_j in 0..mut_field_wb.len() {
+                    let (wbf_j, wbn_j) = mut_field_wb[wbi_j]
+                    ctx.write_indent()
+                    ctx.out.push_str(ctx.self_ident)
+                    ctx.out.push_byte('.')
+                    ctx.out.push_str(wbf_j)
+                    ctx.out.push_str(" = ")
+                    ctx.out.push_str(wbn_j)
+                    ctx.out.push_byte('\n')
+                }
             }
             if tail != NO_ID {
                 ctx.write_indent()
@@ -57,6 +90,18 @@ pub fn emit_block_contents(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id
                     }
                 }
                 ctx.out.push_byte('\n')
+                if expr_id == ctx.current_fn_body && !mut_field_wb.is_empty() && (ctx.current_fn_ret.is_empty() || ctx.current_fn_ret == "()") {
+                    for wbi_j in 0..mut_field_wb.len() {
+                        let (wbf_j, wbn_j) = mut_field_wb[wbi_j]
+                        ctx.write_indent()
+                        ctx.out.push_str(ctx.self_ident)
+                        ctx.out.push_byte('.')
+                        ctx.out.push_str(wbf_j)
+                        ctx.out.push_str(" = ")
+                        ctx.out.push_str(wbn_j)
+                        ctx.out.push_byte('\n')
+                    }
+                }
             }
             if had_aliases || !ctx.mut_slice_aliases.is_empty() {
                 ctx.mut_slice_aliases = saved_aliases
@@ -1444,6 +1489,20 @@ pub fn emit_expr(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32) {
                 ctx.out.push_str(", .None => { return .None } })")
             } else if !ctx.in_test_fn && ctx.current_fn_ret.starts_with("Result<") {
                 if expr != NO_ID && expr.to_u64() < ast.exprs.len() {
+                    if ast.exprs[expr.to_u64()].kind is .MacroCall { .. } {
+                        let mbuf_t = std.bytes.Bytes.with_capacity(64)
+                        let saved_mt = std.mem.replace(mut ctx.out, mbuf_t)
+                        emit_expr(mut ctx, ast, sema, expr)
+                        let ms_t = std.mem.replace(mut ctx.out, saved_mt).to_str() catch { std.Malformed => "" }
+                        if ms_t.contains("; .Ok(()) }") {
+                            ctx.out.push_str(ms_t.replace("; .Ok(()) }", "; Result.Ok<(), str>(()) }"))
+                        } else {
+                            ctx.out.push_byte('(')
+                            ctx.out.push_str(ms_t)
+                            ctx.out.push_str(")?")
+                        }
+                        return
+                    }
                     if ast.exprs[expr.to_u64()].kind is .MethodCall { receiver: opt_r, method: okm, args: oka, .. } && oka.len == 1 && oka.start.to_u64() < ast.id_pool.len() {
                         let okmr = span_str(ast.src, okm)
                         if okmr == "write_str" {
@@ -1660,7 +1719,48 @@ pub fn emit_expr(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32) {
             emit_method_call(mut ctx, ast, sema, expr_id, receiver, method, args)
         }
         .MacroCall { name, body_start, body_end, args } => {
-            emit_macro_call(mut ctx, ast, sema, span_str(ast.src, name), body_start, body_end, args)
+            let mnm_tr = span_str(ast.src, name)
+            if (mnm_tr == "r#try" || mnm_tr == "try") && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                let ta0 = unwrap_parens_id(ast, ast.id_pool[args.start.to_u64()])
+                if ta0 != NO_ID && ta0.to_u64() < ast.exprs.len() {
+                    if ast.exprs[ta0.to_u64()].kind is .MethodCall { receiver: me_r, method: me_m, args: me_a, .. } && span_str(ast.src, me_m) == "map_err" && me_a.len == 1 && me_a.start.to_u64() < ast.id_pool.len() {
+                        let me_a0 = ast.id_pool[me_a.start.to_u64()]
+                        let (me_p, me_b) = unpack_closure1(ast, me_a0)
+                        let me_bind = if me_b == NO_ID { ctx.fresh_tmp("err") } else if me_p.is_empty() || me_p == "_" { "_" } else { escape_blood_ident(me_p) }
+                        let me_v = ctx.fresh_tmp("mv")
+                        ctx.out.push_str("(match ")
+                        emit_expr(mut ctx, ast, sema, me_r)
+                        ctx.out.push_str(" { .Ok(")
+                        ctx.out.push_str(me_v)
+                        ctx.out.push_str(") => ")
+                        ctx.out.push_str(me_v)
+                        ctx.out.push_str(", .Err(")
+                        ctx.out.push_str(me_bind)
+                        ctx.out.push_str(") => { return Result.Err(")
+                        if me_b != NO_ID {
+                            emit_expr(mut ctx, ast, sema, me_b)
+                        } else {
+                            emit_expr(mut ctx, ast, sema, me_a0)
+                            ctx.out.push_byte('(')
+                            ctx.out.push_str(me_bind)
+                            ctx.out.push_byte(')')
+                        }
+                        ctx.out.push_str(") } })")
+                        return
+                    }
+                    if ast.exprs[ta0.to_u64()].kind is .MacroCall { .. } {
+                        let mb_tr = std.bytes.Bytes.with_capacity(64)
+                        let saved_tr = std.mem.replace(mut ctx.out, mb_tr)
+                        emit_expr(mut ctx, ast, sema, ta0)
+                        let ms_tr = std.mem.replace(mut ctx.out, saved_tr).to_str() catch { std.Malformed => "" }
+                        if ms_tr.contains("; .Ok(()) }") {
+                            ctx.out.push_str(ms_tr.replace("; .Ok(()) }", "; Result.Ok<(), str>(()) }"))
+                            return
+                        }
+                    }
+                }
+            }
+            emit_macro_call(mut ctx, ast, sema, mnm_tr, body_start, body_end, args)
         }
         .StructLit { path, fields, rest } => emit_struct_lit(mut ctx, ast, sema, path, fields, rest)
         .Block { stmts, tail, is_unsafe: _ } => {
@@ -3361,6 +3461,53 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
             }
         }
     }
+    // Lower `T::default()` and `T::trait_method(...)` when `T` is a generic param to qualified `Trait.method<T>(...)`.
+    if raw_callee.contains("::") && !raw_callee.starts_with("Default::") && !raw_callee.starts_with("core::") && !raw_callee.starts_with("std::") && !raw_callee.starts_with("<") {
+        let sep_t = raw_callee.find("::") catch { NotFound => raw_callee.len() }
+        if sep_t > 0 && sep_t + 2 < raw_callee.len() {
+            let tn_v: view str = raw_callee[0..sep_t]
+            let tm_v: view str = raw_callee[(sep_t + 2)..raw_callee.len()]
+            let tn_d = tn_v.trim()
+            let tm_d = tm_v.trim()
+            if !tn_d.is_empty() && !tm_d.is_empty() && !tm_d.contains("::") && ctx.fn_generic_bounds.contains_str(tn_d) {
+                if tm_d == "default" && args.len == 0 {
+                    ctx.out.push_str("Default.default<")
+                    ctx.out.push_str(escape_blood_ident(tn_d))
+                    ctx.out.push_str(">()")
+                    return
+                }
+                let found_tr = ""
+                for ti_q in 0..ast.traits.len() {
+                    let tr_q = ast.traits[ti_q]
+                    for mi_q in 0..tr_q.items.len {
+                        let midx_q = (tr_q.items.start + mi_q).to_u64()
+                        if midx_q >= ast.id_pool.len() { continue }
+                        let iid_q = ast.id_pool[midx_q]
+                        if iid_q.to_u64() < ast.items.len() {
+                            if ast.items[iid_q.to_u64()].kind is .Fn(fid_q) && fid_q.to_u64() < ast.fns.len() {
+                                if span_str(ast.src, ast.fns[fid_q.to_u64()].name) == tm_d {
+                                    found_tr = escape_blood_ident(span_str(ast.src, tr_q.name))
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    if !found_tr.is_empty() { break }
+                }
+                if !found_tr.is_empty() {
+                    ctx.out.push_str(found_tr)
+                    ctx.out.push_byte('.')
+                    ctx.out.push_str(escape_blood_ident(tm_d))
+                    ctx.out.push_byte('<')
+                    ctx.out.push_str(escape_blood_ident(tn_d))
+                    ctx.out.push_str(">(")
+                    emit_arg_list(mut ctx, ast, sema, args, "")
+                    ctx.out.push_byte(')')
+                    return
+                }
+            }
+        }
+    }
     // Lower parameterized-bound `Ty::method(args...)` to `BoundTrait.method<Ty>(args...)`.
     if raw_callee.contains("::") && !ctx.fn_param_bounds.is_empty() {
         let bp = raw_callee.split("::")
@@ -3433,6 +3580,112 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
             emit_arg_list(mut ctx, ast, sema, args, "")
             ctx.out.push_byte(')')
             return
+        }
+        "u8::from_str_radix" | "u16::from_str_radix" | "u32::from_str_radix" | "u64::from_str_radix" | "usize::from_str_radix" => {
+            if args.len == 2 && (args.start + 1).to_u64() < ast.id_pool.len() {
+                let it_fsr = match raw_callee {
+                    "u8::from_str_radix" => "u8"
+                    "u16::from_str_radix" => "u16"
+                    "u32::from_str_radix" => "u32"
+                    _ => "u64"
+                }
+                let fs = ctx.fresh_tmp("fs")
+                let fr = ctx.fresh_tmp("fr")
+                let fa = ctx.fresh_tmp("fa")
+                let fi = ctx.fresh_tmp("fi")
+                let fb = ctx.fresh_tmp("fb")
+                let fd = ctx.fresh_tmp("fd")
+                let fok = ctx.fresh_tmp("fok")
+                ctx.out.push_str("({ let ")
+                ctx.out.push_str(fs)
+                ctx.out.push_str(" = ")
+                emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
+                ctx.out.push_str("; let ")
+                ctx.out.push_str(fr)
+                ctx.out.push_str(": u64 = ")
+                let rad_id = ast.id_pool[(args.start + 1).to_u64()]
+                if is_untyped_int_expr(ast, rad_id) {
+                    emit_expr(mut ctx, ast, sema, rad_id)
+                    ctx.out.push_str("u64")
+                } else {
+                    ctx.out.push_byte('(')
+                    emit_expr(mut ctx, ast, sema, rad_id)
+                    ctx.out.push_str(").to_u64()")
+                }
+                ctx.out.push_str("; let ")
+                ctx.out.push_str(fa)
+                ctx.out.push_str(": u64 = 0; let ")
+                ctx.out.push_str(fok)
+                ctx.out.push_str(" = !")
+                ctx.out.push_str(fs)
+                ctx.out.push_str(".is_empty(); let ")
+                ctx.out.push_str(fi)
+                ctx.out.push_str(": u64 = 0; while ")
+                ctx.out.push_str(fok)
+                ctx.out.push_str(" && ")
+                ctx.out.push_str(fi)
+                ctx.out.push_str(" < ")
+                ctx.out.push_str(fs)
+                ctx.out.push_str(".len() { let ")
+                ctx.out.push_str(fb)
+                ctx.out.push_str(" = ")
+                ctx.out.push_str(fs)
+                ctx.out.push_str(".byte(")
+                ctx.out.push_str(fi)
+                ctx.out.push_str("); let ")
+                ctx.out.push_str(fd)
+                ctx.out.push_str(": u64 = if ")
+                ctx.out.push_str(fb)
+                ctx.out.push_str(" >= '0' && ")
+                ctx.out.push_str(fb)
+                ctx.out.push_str(" <= '9' { (")
+                ctx.out.push_str(fb)
+                ctx.out.push_str(" - '0').to_u64() } else if ")
+                ctx.out.push_str(fb)
+                ctx.out.push_str(" >= 'a' && ")
+                ctx.out.push_str(fb)
+                ctx.out.push_str(" <= 'z' { (")
+                ctx.out.push_str(fb)
+                ctx.out.push_str(" - 'a').to_u64() + 10 } else if ")
+                ctx.out.push_str(fb)
+                ctx.out.push_str(" >= 'A' && ")
+                ctx.out.push_str(fb)
+                ctx.out.push_str(" <= 'Z' { (")
+                ctx.out.push_str(fb)
+                ctx.out.push_str(" - 'A').to_u64() + 10 } else { ")
+                ctx.out.push_str(fr)
+                ctx.out.push_str(" }; if ")
+                ctx.out.push_str(fd)
+                ctx.out.push_str(" >= ")
+                ctx.out.push_str(fr)
+                ctx.out.push_str(" { ")
+                ctx.out.push_str(fok)
+                ctx.out.push_str(" = false } else { ")
+                ctx.out.push_str(fa)
+                ctx.out.push_str(" = ")
+                ctx.out.push_str(fa)
+                ctx.out.push_str(" * ")
+                ctx.out.push_str(fr)
+                ctx.out.push_str(" + ")
+                ctx.out.push_str(fd)
+                ctx.out.push_str(" }; ")
+                ctx.out.push_str(fi)
+                ctx.out.push_str(" += 1 }; if ")
+                ctx.out.push_str(fok)
+                ctx.out.push_str(" { Result.Ok<")
+                ctx.out.push_str(it_fsr)
+                ctx.out.push_str(", str>(")
+                ctx.out.push_str(fa)
+                if it_fsr != "u64" {
+                    ctx.out.push_str(".to_")
+                    ctx.out.push_str(it_fsr)
+                    ctx.out.push_str("()")
+                }
+                ctx.out.push_str(") } else { Result.Err<")
+                ctx.out.push_str(it_fsr)
+                ctx.out.push_str(", str>(\"invalid digit\") } })")
+                return
+            }
         }
         "String::from" => {
             if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
