@@ -4115,3 +4115,47 @@ test "emit and e2e blood check wave 2 std types derives methods tuple destruct a
         check_emitted_pkg("wave2_std_methods_derives_hooks", src)?
     }
 }
+
+test "emit and e2e blood check wave 3b option try combinators and slice vec map ergonomics" {
+    let src = """
+    use std::collections::HashMap;
+
+    fn positive(x: i32) -> Option<i32> {
+        if x < 1 { return None; }
+        Some(x)
+    }
+
+    pub fn prior(x: i32) -> Option<i32> {
+        let n = positive(x)?;
+        Some(n - 1)
+    }
+
+    pub fn opt_combinators(x: Option<i32>) -> i32 {
+        let _r: Result<i32, &str> = x.ok_or_else(|| "missing");
+        let y = x.or_else(|| Some(5)).copied().as_ref();
+        y.unwrap_or_default()
+    }
+
+    pub fn slice_and_vec_ops(mut a: Vec<u32>, b: Vec<u32>, m: HashMap<u32, u32>) -> bool {
+        let (_l, _r) = a.split_at(1);
+        a.fill(0u32);
+        a.copy_from_slice(&b);
+        a.resize(4, 9u32);
+        let _v = m[1u32];
+        let _mn = min(1u32, 2u32);
+        let _mx = max(1u32, 2u32);
+        a.starts_with(&b) || a.ends_with(&b)
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("let .Some(n) = positive(x) else { return .None }")
+    assert !out.code.contains("pub fn prior(x: i32) -> Option<i32> fails { NotFound }")
+    assert out.code.contains("std.num.min(")
+    assert out.code.contains("std.num.max(")
+    assert out.code.contains("m.get_cloned(1u32)")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave3b_option_try_and_collections", src)?
+    }
+}

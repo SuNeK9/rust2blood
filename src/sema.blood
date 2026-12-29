@@ -905,6 +905,7 @@ priv struct BodyFacts {
     pub needs_stdio: bool
     pub needs_env: bool
     pub has_try: bool
+    pub has_non_let_try: bool
     pub called_fns: Vec<str>
     pub called_methods: Vec<str>
     pub mutated_vars: Vec<str>
@@ -917,6 +918,7 @@ priv fn BodyFacts.new() -> BodyFacts {
         needs_stdio: false
         needs_env: false
         has_try: false
+        has_non_let_try: false
         called_fns: []
         called_methods: []
         mutated_vars: []
@@ -965,11 +967,26 @@ priv fn scan_stmt(ast: Ast, stmt_id: u32, mut facts: BodyFacts) {
     }
     let st = ast.stmts[stmt_id.to_u64()]
     match st.kind {
-        .Let { pat: _, ty, init, else_br } => {
+        .Let { pat, ty, init, else_br } => {
             if ty != NO_ID {
                 scan_ty_into_facts(ast, ty, mut facts)
             }
-            scan_expr(ast, init, mut facts)
+            let is_simple_let_try = else_br == NO_ID
+                && pat != NO_ID && pat.to_u64() < ast.pats.len()
+                && ast.pats[pat.to_u64()].kind is .Ident { is_mut: _, is_ref: _, name: _, subpat: NO_ID }
+                && init != NO_ID && init.to_u64() < ast.exprs.len()
+                && match ast.exprs[init.to_u64()].kind {
+                    .TryOp { expr: inner } => inner != NO_ID && inner.to_u64() < ast.exprs.len() && !(ast.exprs[inner.to_u64()].kind is .TryOp { expr: _ })
+                    _ => false
+                }
+            if is_simple_let_try {
+                facts.has_try = true
+                if ast.exprs[init.to_u64()].kind is .TryOp { expr: inner } {
+                    scan_expr(ast, inner, mut facts)
+                }
+            } else {
+                scan_expr(ast, init, mut facts)
+            }
             scan_expr(ast, else_br, mut facts)
         }
         .Expr { expr, has_semi: _ } => scan_expr(ast, expr, mut facts)
@@ -1055,6 +1072,7 @@ priv fn scan_expr(ast: Ast, expr_id: u32, mut facts: BodyFacts) {
         }
         .TryOp { expr } => {
             facts.has_try = true
+            facts.has_non_let_try = true
             scan_expr(ast, expr, mut facts)
         }
         .Paren { inner } => scan_expr(ast, inner, mut facts)
@@ -1274,7 +1292,7 @@ priv fn build_fn_sig(ast: Ast, sema: SemaResult, fn_id: u32, owner_type: str, is
     if facts.has_try {
         if extract_two_generic_args(ret_type, "Result<") is .Some((_, err_t)) {
             fails_types.push(err_t)
-        } else if ret_type.starts_with("Option<") {
+        } else if ret_type.starts_with("Option<") && facts.has_non_let_try {
             fails_types.push("NotFound")
         }
     }
@@ -2107,7 +2125,7 @@ priv fn infer_std_method_ret(recv_t: str, method: str) -> str {
             }
             ""
         }
-        "unwrap_or" => {
+        "unwrap_or" | "unwrap_or_default" => {
             if extract_generic_arg(recv_t, "Option<") is .Some(v) {
                 return v
             }
@@ -2116,6 +2134,7 @@ priv fn infer_std_method_ret(recv_t: str, method: str) -> str {
             }
             ""
         }
+        "or_else" | "copied" | "cloned" | "as_ref" | "as_deref" => recv_t.clone()
         "ok" => {
             if extract_two_generic_args(recv_t, "Result<") is .Some((ok_t, _)) {
                 return format_generic_1("Option", ok_t)
