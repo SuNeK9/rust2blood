@@ -30,6 +30,8 @@ pub fn emit_block_contents(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id
                         if !tpr.contains("::") && ctx.mut_noncopy_params.contains(tpr) {
                             ctx.out.push_str(".clone()")
                         }
+                    } else if ast.exprs[tail.to_u64()].kind is .Index { .. } && ctx.current_fn_ret.starts_with("Vec<") {
+                        ctx.out.push_str(".clone()")
                     }
                 }
                 ctx.out.push_byte('\n')
@@ -423,6 +425,13 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
                             ctx.out.push_str(inf_vec)
                             ctx.locals.insert(vnm_pre, inf_vec)
                         }
+                    }
+                }
+                if init_u != NO_ID && init_u.to_u64() < ast.exprs.len() && ast.exprs[init_u.to_u64()].kind is .Path { path: ip_cl, .. } {
+                    let ipr_cl = span_str(ast.src, ip_cl)
+                    let is_mut_pat = pat != NO_ID && pat.to_u64() < ast.pats.len() && ast.pats[pat.to_u64()].kind is .Ident { is_mut: true, .. }
+                    if is_mut_pat && ctx.borrowed_noncopy_params.contains(ipr_cl) {
+                        rendered_init = "${rendered_init}.clone()"
                     }
                 }
                 ctx.out.push_str(" = ")
@@ -2723,6 +2732,9 @@ priv fn emit_binary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: BinOp, lhs
 priv fn emit_cast(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32, ty_id: u32) {
     let target_ty = map_rust_type(ast, sema, ty_id)
     let src_ty = infer_expr_type(ast, sema, ctx.locals, expr_id)
+    if src_ty.is_empty() {
+        src_ty = numeric_expr_known_type(ast, sema, ctx.locals, ctx.current_self_ty, expr_id, 0)
+    }
     if expr_id.to_u64() < ast.exprs.len() {
         let ek = ast.exprs[expr_id.to_u64()].kind
         if (target_ty == "u32" && ek is .CharLit { .. }) || (target_ty == "u8" && ek is .ByteLit { .. }) {
@@ -6944,17 +6956,35 @@ priv fn emit_struct_lit(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, path: Span
             }
             if !handled_wild_arr {
                 emit_expr(mut ctx, ast, sema, fi.value)
-                if fi.value != NO_ID && fi.value.to_u64() < ast.exprs.len() && ast.exprs[fi.value.to_u64()].kind is .Path { path: vp_cl, .. } {
-                    let vpr_cl = span_str(ast.src, vp_cl)
-                    if ctx.borrowed_noncopy_params.contains(vpr_cl) {
-                        ctx.out.push_str(".clone()")
-                    } else if vpr_cl == "self" && !ctx.current_self_ty.is_empty() {
-                        let sb_cl = strip_generic_args(ctx.current_self_ty)
-                        let pref_cl = "${sb_cl}."
-                        for osf in ctx.owned_slice_fields.items() {
-                            if osf.starts_with(pref_cl) {
-                                ctx.out.push_str(".clone()")
-                                break
+                if fi.value != NO_ID && fi.value.to_u64() < ast.exprs.len() {
+                    if ast.exprs[fi.value.to_u64()].kind is .Path { path: vp_cl, .. } {
+                        let vpr_cl = span_str(ast.src, vp_cl)
+                        if ctx.borrowed_noncopy_params.contains(vpr_cl) {
+                            ctx.out.push_str(".clone()")
+                        } else if vpr_cl == "self" && !ctx.current_self_ty.is_empty() {
+                            let sb_cl = strip_generic_args(ctx.current_self_ty)
+                            let pref_cl = "${sb_cl}."
+                            for osf in ctx.owned_slice_fields.items() {
+                                if osf.starts_with(pref_cl) {
+                                    ctx.out.push_str(".clone()")
+                                    break
+                                }
+                            }
+                        }
+                    } else if ast.exprs[fi.value.to_u64()].kind is .Field { target: ft_cl, field: ff_cl } && !ctx.mut_vars.contains("self") {
+                        if ft_cl != NO_ID && ft_cl.to_u64() < ast.exprs.len() && ast.exprs[ft_cl.to_u64()].kind is .Path { path: fp_cl, .. } && span_str(ast.src, fp_cl) == "self" {
+                            let sfn_cl = escape_blood_ident(span_str(ast.src, ff_cl))
+                            let sb_cl2 = strip_generic_args(ctx.current_self_ty)
+                            if !sb_cl2.is_empty() && sema.structs.get_view(sb_cl2) is .Some(si_cl) {
+                                for sfi_cl in 0..si_cl.fields.len() {
+                                    if si_cl.fields[sfi_cl] == sfn_cl && sfi_cl < si_cl.field_types.len() {
+                                        let ft_s = si_cl.field_types[sfi_cl]
+                                        if ft_s.starts_with("Vec<") || ft_s.starts_with("Map<") || ft_s.starts_with("Set<") || ft_s == "str" {
+                                            ctx.out.push_str(".clone()")
+                                        }
+                                        break
+                                    }
+                                }
                             }
                         }
                     }
@@ -9239,6 +9269,20 @@ priv fn infer_vec_ty_from_body(ast: Ast, sema: SemaResult, locals: Map<str, str>
         }
         .MethodCall { receiver, method, args, .. } => {
             let mn = span_str(ast.src, method)
+            if mn == "copy_from_slice" && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                let cr_u = unwrap_ref_and_parens(ast, receiver)
+                while cr_u != NO_ID && cr_u.to_u64() < ast.exprs.len() && ast.exprs[cr_u.to_u64()].kind is .Index { target: it_u, .. } {
+                    cr_u = unwrap_ref_and_parens(ast, it_u)
+                }
+                if cr_u != NO_ID && cr_u.to_u64() < ast.exprs.len() && ast.exprs[cr_u.to_u64()].kind is .Path { path: rp_u, .. } && span_str(ast.src, rp_u) == var_name {
+                    let sa_u = unwrap_ref_and_parens(ast, ast.id_pool[args.start.to_u64()])
+                    if sa_u != NO_ID && sa_u.to_u64() < ast.exprs.len() && ast.exprs[sa_u.to_u64()].kind is .Path { path: sp_u, .. } {
+                        if locals.get_view(span_str(ast.src, sp_u)) is .Some(sty_u) && sty_u.starts_with("Vec<") {
+                            return sty_u.to_owned()
+                        }
+                    }
+                }
+            }
             for (mk, msig) in sema.method_sigs.entries() {
                 if mk.ends_with(".${mn}") {
                     for ai in 0..args.len {

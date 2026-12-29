@@ -5917,3 +5917,49 @@ test "emit and e2e blood check wave 42a vec infer radix underscore phantomdata s
         check_emitted_pkg("wave42a_blake3_bitvec_httparse_rh", src)?
     }
 }
+
+test "emit and e2e blood check wave 43a blake3 pop_stack struct field clone let mut clone copy_from_slice infer" {
+    let src = """
+    pub struct Out {
+        pub cv: Vec<u32>,
+        pub words: Vec<u32>,
+    }
+
+    pub struct State {
+        pub cv: Vec<u32>,
+        pub stack: Vec<Vec<u32>>,
+    }
+
+    impl State {
+        pub fn to_out(&self, words: Vec<u32>) -> Out {
+            Out { cv: self.cv, words }
+        }
+
+        pub fn pop_cv(&mut self) -> Vec<u32> {
+            self.stack[0]
+        }
+    }
+
+    pub fn copy_into_zero(left: Vec<u32>) -> [u32; 8] {
+        let mut bw = [0; 8];
+        bw[..4].copy_from_slice(&left[..4]);
+        bw
+    }
+
+    pub fn mut_clone(src: [u32; 4]) -> [u32; 4] {
+        let mut b: [u32; 4] = src;
+        b[0] = 9;
+        b
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("cv: val.cv.clone()")
+    assert out.code.contains("val.stack[0].clone()")
+    assert out.code.contains("let bw: Vec<u32> = Vec.filled(8, 0)")
+    assert out.code.contains("src.clone()")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave43a_blake3_clones_and_infer", src)?
+    }
+}
