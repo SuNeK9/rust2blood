@@ -2051,6 +2051,42 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
         }
     }
 
+    // In-place reverse mutable iteration: `for x in xs.iter_mut().rev()`
+    if is_iter_mut && has_rev && !has_enum && !has_take && !has_skip && !has_step && !has_chain && !has_zip && !has_pred && (src_kind is .Normal) && pat != NO_ID && pat.to_u64() < ast.pats.len() {
+        if ast.pats[pat.to_u64()].kind is .Ident { name, is_mut: _, is_ref: _, subpat: _ } {
+            let vname = escape_blood_ident(span_str(ast.src, name))
+            let ri = ctx.fresh_tmp("fmri")
+            ctx.out.push_str("{\n")
+            ctx.indent += 1
+            ctx.write_indent()
+            ctx.out.push_str("let ${ri}: u64 = ")
+            emit_expr(mut ctx, ast, sema, src_expr)
+            ctx.out.push_str(".len()\n")
+            ctx.push_line("while ${ri} > 0 {")
+            ctx.indent += 1
+            ctx.push_line("${ri} -= 1")
+            ctx.write_indent()
+            ctx.out.push_str("let ${vname} = ")
+            emit_expr(mut ctx, ast, sema, src_expr)
+            ctx.out.push_str("[${ri}]\n")
+            let pbinds: Vec<str> = []
+            collect_pat_bindings(ast, pat, mut pbinds)
+            let saved_locals = if pbinds.len() > 0 { clone_locals_map(ctx.locals) } else { Map.new<str, str>() }
+            if pbinds.len() > 0 { insert_pat_locals(mut ctx, pbinds) }
+            emit_block_contents(mut ctx, ast, sema, body)
+            if pbinds.len() > 0 { ctx.locals = saved_locals }
+            ctx.write_indent()
+            emit_expr(mut ctx, ast, sema, src_expr)
+            ctx.out.push_str("[${ri}] = ${vname}\n")
+            ctx.indent -= 1
+            ctx.push_line("}")
+            ctx.indent -= 1
+            ctx.write_indent()
+            ctx.out.push_byte('}')
+            return true
+        }
+    }
+
     // Native Blood in-place mutable iteration with skip/take: `for x in xs.iter_mut().skip(k).take(n)`
     if is_iter_mut && !has_enum && !has_rev && !has_step && !has_chain && !has_zip && (has_skip || has_take) && (src_kind is .Normal) {
         let only_skip_take = true
@@ -2486,7 +2522,15 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
         .Chunks { size, exact } => {
             let src_ty = infer_expr_type(ast, sema, ctx.locals, src_expr)
             let use_slice_mut = is_chunks_mut && src_ty.starts_with("Vec<")
-            let use_wb_direct = is_chunks_mut && !use_slice_mut && !has_enum && !has_zip && !has_pred && pat != NO_ID && pat.to_u64() < ast.pats.len() && ast.pats[pat.to_u64()].kind is .Ident { .. }
+            let single_enum = has_enum && for_stages_rev.len() == 1 && for_stages_rev[0] is .Enumerate
+            let wb_pat_id = if !has_enum {
+                pat
+            } else if single_enum && pat != NO_ID && pat.to_u64() < ast.pats.len() && ast.pats[pat.to_u64()].kind is .Tuple { elems: e_p } && e_p.len == 2 && (e_p.start + 1).to_u64() < ast.id_pool.len() {
+                ast.id_pool[(e_p.start + 1).to_u64()]
+            } else {
+                NO_ID
+            }
+            let use_wb_direct = is_chunks_mut && !use_slice_mut && (!has_enum || single_enum) && !has_zip && (!has_pred || single_enum) && wb_pat_id != NO_ID && wb_pat_id.to_u64() < ast.pats.len() && ast.pats[wb_pat_id.to_u64()].kind is .Ident { .. }
             let csv = ctx.fresh_tmp("fcsrc")
             let csz = ctx.fresh_tmp("fcsz")
             let civ = ctx.fresh_tmp("fci")
@@ -2562,7 +2606,7 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                     emit_expr(mut ctx, ast, sema, src_expr)
                     ctx.out.push_str("[${cst}..${cev}].to_vec()\n")
                 }
-                if ast.pats[pat.to_u64()].kind is .Ident { name, is_mut: _, is_ref: _, subpat: _ } {
+                if wb_pat_id != NO_ID && wb_pat_id.to_u64() < ast.pats.len() && ast.pats[wb_pat_id.to_u64()].kind is .Ident { name, is_mut: _, is_ref: _, subpat: _ } {
                     chunks_mut_wb_src = src_expr
                     chunks_mut_wb_start = cst
                     chunks_mut_wb_var = escape_blood_ident(span_str(ast.src, name))
@@ -7970,5 +8014,60 @@ test "iter wave46d2 zip chunks_mut writeback (BLAKE3 root_output_bytes pattern) 
     assert(!out.code.contains(".chunks_mut("))
     provide { std.sys.Host } {
         check_iter_e2e("wave46d2_zip_chunks_mut", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave47d iter_mut rev chunks_mut enum and format align pad sign e2e" {
+    let src = """
+    pub fn rev_bump(xs: &mut [i64]) -> i64 {
+        let mut order: i64 = 0;
+        for x in xs.iter_mut().rev() {
+            order = order * 10 + *x;
+            *x += 100;
+        }
+        order
+    }
+
+    pub fn tag_chunks(buf: &mut [u8]) {
+        for (i, ch) in buf.chunks_mut(2).enumerate() {
+            ch[0] = (i as u8) + 10;
+        }
+    }
+
+    pub fn fmt_align_pad() -> (String, String, String, String, String, String) {
+        let s1 = format!("{:>6}", "hi");
+        let s2 = format!("{:<6}", "hi");
+        let s3 = format!("{:^6}", "hi");
+        let s4 = format!("{:04}", 7i64);
+        let s5 = format!("{:04}", -7i64);
+        let s6 = format!("{:+}", 5i64);
+        (s1, s2, s3, s4, s5, s6)
+    }
+
+    #[test]
+    fn test_wave47d_runtime() {
+        let mut xs = [1i64, 2, 3];
+        assert_eq!(rev_bump(&mut xs), 321);
+        assert_eq!(xs[0], 101);
+        assert_eq!(xs[2], 103);
+        let mut buf = [0u8; 5];
+        tag_chunks(&mut buf);
+        assert_eq!(buf[0], 10);
+        assert_eq!(buf[2], 11);
+        assert_eq!(buf[4], 12);
+        let (s1, s2, s3, s4, s5, s6) = fmt_align_pad();
+        assert_eq!(s1, "    hi");
+        assert_eq!(s2, "hi    ");
+        assert_eq!(s3, "  hi  ");
+        assert_eq!(s4, "0007");
+        assert_eq!(s5, "-007");
+        assert_eq!(s6, "+5");
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(!out.code.contains(".iter_mut("))
+    assert(!out.code.contains(".chunks_mut("))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave47d_revm_chunks_fmt", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }

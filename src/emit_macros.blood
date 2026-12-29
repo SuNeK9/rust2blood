@@ -1335,6 +1335,42 @@ priv fn format_with_rust_spec(arg_str: str, arg_ty: str, spec: str) -> str {
         let val_expr = if arg_ty == "u64" { arg_str.clone() } else { "(${arg_str}).to_u64()" }
         return "{ let _bv: u64 = ${val_expr}; let _bd: Vec<u8> = []; if _bv == 0 { _bd.push('0') } else { let _bt = _bv; while _bt > 0 { _bd.push(if (_bt & 1) == 1 { '1' } else { '0' }); _bt >>= 1 } }; let _bb = std.text.Builder.new(); while _bb.len() + _bd.len() < ${width} { _bb.push_byte('0') }; let _bi = _bd.len(); while _bi > 0 { _bi -= 1; _bb.push_byte(_bd[_bi]) }; _bb.finish() }"
     }
+    if s == "+" {
+        return "{ let _sv = ${arg_str}; if _sv >= 0 { \"+$${_sv}\" } else { \"$${_sv}\" } }"
+    }
+    if s.starts_with("0") && s.len() > 1 {
+        let wv: view str = s[1..s.len()]
+        let ws = wv.trim()
+        if is_fmt_digits(ws) {
+            let width = std.num.parse_u64(ws) catch { _ => 0 }
+            return "{ let _fs = \"$${${arg_str}}\"; let _fb = std.text.Builder.new(); if _fs.starts_with(\"-\") { _fb.push_byte('-'); let _rest: view str = _fs[1.._fs.len()]; while _fb.len() + _rest.len() < ${width} { _fb.push_byte('0') }; _fb.push_str(_rest) } else { while _fb.len() + _fs.len() < ${width} { _fb.push_byte('0') }; _fb.push_str(_fs) }; _fb.finish() }"
+        }
+    }
+    let align_pos = s.len()
+    let align_ch: u8 = 0
+    for ai in 0..s.len() {
+        let c = s.byte(ai)
+        if c == '<' || c == '>' || c == '^' {
+            align_pos = ai
+            align_ch = c
+            break
+        }
+    }
+    if align_pos < s.len() {
+        let wv: view str = s[(align_pos + 1)..s.len()]
+        let ws = wv.trim()
+        if is_fmt_digits(ws) {
+            let width = std.num.parse_u64(ws) catch { _ => 0 }
+            let fill_ch: u8 = if align_pos > 0 { s.byte(align_pos - 1) } else { ' ' }
+            if align_ch == '>' {
+                return "{ let _fs = \"$${${arg_str}}\"; let _fb = std.text.Builder.new(); while _fb.len() + _fs.len() < ${width} { _fb.push_byte(${fill_ch}) }; _fb.push_str(_fs); _fb.finish() }"
+            } else if align_ch == '<' {
+                return "{ let _fs = \"$${${arg_str}}\"; let _fb = std.text.Builder.new(); _fb.push_str(_fs); while _fb.len() < ${width} { _fb.push_byte(${fill_ch}) }; _fb.finish() }"
+            } else {
+                return "{ let _fs = \"$${${arg_str}}\"; let _pad = if ${width} > _fs.len() { ${width} - _fs.len() } else { 0 }; let _lp = _pad / 2; let _rp = _pad - _lp; let _fb = std.text.Builder.new(); for _ in 0.._lp { _fb.push_byte(${fill_ch}) }; _fb.push_str(_fs); for _ in 0.._rp { _fb.push_byte(${fill_ch}) }; _fb.finish() }"
+            }
+        }
+    }
     arg_str.clone()
 }
 
