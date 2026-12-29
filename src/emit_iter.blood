@@ -306,6 +306,34 @@ pub fn try_emit_iter_chain_typed(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, e
         }
     }
     let (found_source, source_expr, src_kind, stages) = collect_iter_chain(ast, receiver)
+    if (!found_source || source_expr == NO_ID) && (term == "rfold" || term == "fold") {
+        let rty = infer_expr_type(ast, sema, ctx.locals, receiver)
+        let is_seq = rty.starts_with("Vec<") || rty.starts_with("[") || rty == "Vec"
+        if !is_seq {
+            let r_id = unwrap_parens_id(ast, receiver)
+            if r_id != NO_ID && r_id.to_u64() < ast.exprs.len() {
+                if ast.exprs[r_id.to_u64()].kind is .Path { path: rp, turbofish: _ } {
+                    let rname = span_str(ast.src, rp)
+                    if ctx.locals.lookup(rname) is .Some(lty) {
+                        is_seq = lty.starts_with("Vec<") || lty.starts_with("[") || lty == "Vec"
+                    }
+                }
+            }
+        }
+        if is_seq {
+            let chain = IterChain {
+                source: receiver
+                src_kind: .Normal
+                stages: []
+                terminal: term
+                term_turbofish
+                term_args: args
+                target_ty: target_ty.clone()
+            }
+            emit_fused_iter_chain(mut ctx, ast, sema, chain)
+            return true
+        }
+    }
     if !found_source || source_expr == NO_ID {
         return false
     }
@@ -4967,5 +4995,26 @@ test "iter wave24 matches const pattern and rfold closure ret_ty e2e" {
     assert(out.code.contains(": (i64, i64) = (0, init)"))
     provide { std.sys.Host } {
         check_iter_e2e("wave24_matches_const_rfold_ty", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave25b direct vec slice rfold fold e2e" {
+    let src = """
+    pub fn vec_rfold_sum(s: Vec<u32>, init: u64) -> u64 {
+        s.rfold((0u64, init), |(sum, prev), c| {
+            let v = c as u64;
+            (sum + v + prev, v)
+        }).0
+    }
+
+    pub fn slice_fold_sum(xs: &[i64]) -> i64 {
+        xs.fold(0i64, |acc, x| acc + x)
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(!out.code.contains(".rfold("))
+    assert(!out.code.contains(".fold("))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave25b_direct_vec_rfold_fold", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }
