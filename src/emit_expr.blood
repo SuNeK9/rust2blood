@@ -354,13 +354,22 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
                 if rendered_ty.is_empty() && rt_trim.starts_with("(") && (rt_trim.contains(".Some(") || rt_trim.contains(".None")) {
                     rendered_init = rt_trim.replace(" .Some(", " Option.Some(").replace(",.Some(", ",Option.Some(").replace("(.Some(", "(Option.Some(").replace(" .None)", " Option.None)").replace(" .None,", " Option.None,").replace(",.None)", ",Option.None)").replace("(.None,", "(Option.None,")
                 }
+                let init_u = unwrap_ref_and_parens(ast, init)
+                if rendered_ty.is_empty() && init_u != NO_ID && init_u.to_u64() < ast.exprs.len() {
+                    let vnm_pre = if pat != NO_ID && pat.to_u64() < ast.pats.len() && ast.pats[pat.to_u64()].kind is .Ident { name: pn, .. } { span_str(ast.src, pn) } else { "" }
+                    let is_empty_vec_lit = (ast.exprs[init_u.to_u64()].kind is .Array { elems: ev } && ev.len == 0)
+                        || (ast.exprs[init_u.to_u64()].kind is .MacroCall { name: mnp, .. } && span_str(ast.src, mnp).ends_with("vec"))
+                    if !vnm_pre.is_empty() && is_empty_vec_lit && ctx.current_fn_body != NO_ID && expr_uses_var_as_bytes(ast, sema, ctx.current_fn_body, vnm_pre, 0) {
+                        ctx.out.push_str(": Vec<u8>")
+                    }
+                }
                 ctx.out.push_str(" = ")
                 if rendered_init.trim().is_empty() {
                     ctx.out.push_str("()")
                 } else {
-                    if rendered_ty.is_empty() && init != NO_ID && init.to_u64() < ast.exprs.len() {
-                        let is_arr = ast.exprs[init.to_u64()].kind is .Array { elems } && elems.len > 0 && elems.start.to_u64() < ast.id_pool.len() && is_untyped_int_expr(ast, ast.id_pool[elems.start.to_u64()])
-                        let is_vec_mac = ast.exprs[init.to_u64()].kind is .MacroCall { name: mnm, .. } && span_str(ast.src, mnm) == "vec"
+                    if rendered_ty.is_empty() && init_u != NO_ID && init_u.to_u64() < ast.exprs.len() {
+                        let is_arr = ast.exprs[init_u.to_u64()].kind is .Array { elems } && elems.len > 0 && elems.start.to_u64() < ast.id_pool.len() && is_untyped_int_expr(ast, ast.id_pool[elems.start.to_u64()])
+                        let is_vec_mac = ast.exprs[init_u.to_u64()].kind is .MacroCall { name: mnm, .. } && span_str(ast.src, mnm) == "vec"
                         if is_arr || is_vec_mac {
                             let rb = rendered_init.trim()
                             if rb.starts_with("[") && rb.ends_with("]") && rb.len() >= 3 {
@@ -1194,8 +1203,9 @@ pub fn emit_expr(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32) {
                             }
                         }
                         .Field { target: ft, field: ff } => {
-                            if !ctx.current_self_ty.is_empty() && ft != NO_ID && ft.to_u64() < ast.exprs.len() {
-                                if ast.exprs[ft.to_u64()].kind is .Path { path: ftp, .. } {
+                            let ft_un = unwrap_parens_id(ast, ft)
+                            if !ctx.current_self_ty.is_empty() && ft_un != NO_ID && ft_un.to_u64() < ast.exprs.len() {
+                                if ast.exprs[ft_un.to_u64()].kind is .Path { path: ftp, .. } {
                                     let ftn = span_str(ast.src, ftp)
                                     if ftn == "self" || ftn == ctx.self_ident {
                                         let sbase = strip_generic_args(ctx.current_self_ty)
@@ -4421,6 +4431,28 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                 ctx.out.push_byte('[')
                 ctx.out.push_str(ci)
                 ctx.out.push_str("] } }")
+                return
+            }
+        }
+        "extend_from_slice" => {
+            if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                let es = ctx.fresh_tmp("es")
+                let ei = ctx.fresh_tmp("ei")
+                ctx.out.push_str("{ let ")
+                ctx.out.push_str(es)
+                ctx.out.push_str(" = ")
+                emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
+                ctx.out.push_str("; for ")
+                ctx.out.push_str(ei)
+                ctx.out.push_str(" in 0..")
+                ctx.out.push_str(es)
+                ctx.out.push_str(".len() { ")
+                emit_expr(mut ctx, ast, sema, receiver)
+                ctx.out.push_str(".push(")
+                ctx.out.push_str(es)
+                ctx.out.push_byte('[')
+                ctx.out.push_str(ei)
+                ctx.out.push_str("]) } }")
                 return
             }
         }
@@ -7697,7 +7729,7 @@ priv fn expr_uses_var_as_bytes(ast: Ast, sema: SemaResult, expr_id: u32, var_nam
     match ast.exprs[expr_id.to_u64()].kind {
         .MethodCall { receiver, method, args, .. } => {
             let mr = span_str(ast.src, method)
-            if (mr == "extend_from_slice" || mr == "copy_from_slice" || mr == "push") && receiver != NO_ID && receiver.to_u64() < ast.exprs.len() && ast.exprs[receiver.to_u64()].kind is .Path { path: rp, .. } && span_str(ast.src, rp) == var_name {
+            if (mr == "extend_from_slice" || mr == "copy_from_slice") && receiver != NO_ID && receiver.to_u64() < ast.exprs.len() && ast.exprs[receiver.to_u64()].kind is .Path { path: rp, .. } && span_str(ast.src, rp) == var_name {
                 return true
             }
             if expr_uses_var_as_bytes(ast, sema, receiver, var_name, depth + 1) { return true }
@@ -7751,6 +7783,12 @@ priv fn expr_uses_var_as_bytes(ast: Ast, sema: SemaResult, expr_id: u32, var_nam
             }
             expr_uses_var_as_bytes(ast, sema, tail, var_name, depth + 1)
         }
+        .Binary { lhs, rhs, .. } => {
+            expr_uses_var_as_bytes(ast, sema, lhs, var_name, depth + 1)
+                || expr_uses_var_as_bytes(ast, sema, rhs, var_name, depth + 1)
+        }
+        .Unary { operand, .. } => expr_uses_var_as_bytes(ast, sema, operand, var_name, depth + 1)
+        .Paren { inner } => expr_uses_var_as_bytes(ast, sema, inner, var_name, depth + 1)
         _ => false
     }
 }

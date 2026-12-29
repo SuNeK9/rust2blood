@@ -5417,3 +5417,30 @@ test "emit wave 33a ext unwrap u8 byte vec literal suffix and split_at shadow gu
     assert out.code.contains("ext_read(out).value()?")
     assert out.code.contains("rem.len()")
 }
+
+test "emit and e2e blood check wave 34a extend_from_slice vec u8 literal and ref array u8" {
+    let src = """
+    fn use_bytes(a: &[u8], b: &[u8]) -> usize {
+        a.len() + b.len()
+    }
+
+    pub fn build_bytes() -> usize {
+        let mut input = vec![0x64];
+        input.extend_from_slice(b"abc");
+        let mut expected = vec![];
+        expected.extend_from_slice(b"xyz");
+        let dict = &[10, 12, 14];
+        use_bytes(&input, dict) + expected.len()
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("let input: Vec<u8> = [0x64u8]")
+    assert out.code.contains("let expected: Vec<u8> = []")
+    assert out.code.contains("[10u8, 12, 14]")
+    assert !out.code.contains(".extend_from_slice(")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave34a_extend_from_slice_vec_u8", src)?
+    }
+}
