@@ -2554,3 +2554,11 @@ test "e2e wave 31b bridge verify u16 u32 f32 f64 across mut slice vec option res
         assert rc == 0
     }
 }
+
+test "wave 32c target-scoped cargo dependencies and dev-dependencies parsing" {
+    let toml = "[package]\nname = \"sv\"\n[features]\ndefault = [\"std\"]\nextra = [\"optdep\"]\n[target.'cfg(unix)'.dependencies]\noptdep = { version = \"1\", optional = true }\n[target.'cfg(not(miri))'.dev-dependencies]\ncriterion = { version = \"0.8\" }\n"
+    let devs = ws_parse_dev_deps(toml)
+    assert devs.contains("criterion")
+    let missing = ws_parse_unavailable_features(toml, Set.new<str>())
+    assert missing.contains("extra")
+}

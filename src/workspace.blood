@@ -304,7 +304,8 @@ pub fn ws_parse_dev_deps(cargo_toml: str) -> Set<str> {
             section = t.clone()
             continue
         }
-        if section != "[dev-dependencies]" { continue }
+        let is_dev_sec = section == "[dev-dependencies]" || (section.starts_with("[target.") && section.ends_with(".dev-dependencies]"))
+        if !is_dev_sec { continue }
         let eq = t.find("=") catch { NotFound { .. } => continue }
         let lhs_v: view str = t[0..eq]
         let raw = lhs_v.trim()
@@ -432,7 +433,8 @@ pub fn ws_parse_unavailable_features(cargo_toml: str, avail_deps: Set<str>) -> S
             section = t.clone()
             continue
         }
-        if section == "[dependencies]" && t.contains("optional") && t.contains("true") {
+        let is_dep_sec = section == "[dependencies]" || (section.starts_with("[target.") && section.ends_with(".dependencies]"))
+        if is_dep_sec && t.contains("optional") && t.contains("true") {
             let eq = t.find("=") catch { NotFound { .. } => continue }
             let lhs_v: view str = t[0..eq]
             let dep = lhs_v.trim().replace("-", "_")
