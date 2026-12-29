@@ -5123,3 +5123,75 @@ test "e2e wave 84b bridge verify tagged payload enum params and returns" {
         assert dts_src.contains("{ tag: number; v1_0: number; v2_0: number; v2_1: number }")
     }
 }
+
+test "e2e wave 85b bridge verify tagged enum refs opt res and impl methods" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave85b_tenum"
+        let src_path = "${base}/shape.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        pub enum Shape {
+            Point,
+            Circle(f64),
+            Rect(f64, f64),
+        }
+        impl Shape {
+            pub fn area(&self) -> f64 {
+                match self {
+                    Shape::Point => 0.0,
+                    Shape::Circle(r) => 3.14 * r * r,
+                    Shape::Rect(w, h) => w * h,
+                }
+            }
+            pub fn scale(&mut self, k: f64) {
+                match self {
+                    Shape::Point => {},
+                    Shape::Circle(r) => { *self = Shape::Circle(*r * k); },
+                    Shape::Rect(w, h) => { *self = Shape::Rect(*w * k, *h * k); },
+                }
+            }
+        }
+        pub fn area_ref(s: &Shape) -> f64 {
+            match s {
+                Shape::Point => 0.0,
+                Shape::Circle(r) => 3.14 * r * r,
+                Shape::Rect(w, h) => w * h,
+            }
+        }
+        pub fn opt_area(s: Option<Shape>) -> f64 {
+            match s {
+                Some(v) => match v {
+                    Shape::Point => 0.0,
+                    Shape::Circle(r) => 3.14 * r * r,
+                    Shape::Rect(w, h) => w * h,
+                },
+                None => -1.0,
+            }
+        }
+        pub fn maybe_shape(k: u32, x: f64) -> Option<Shape> {
+            if k % 4 == 0 { None }
+            else if k % 4 == 1 { Some(Shape::Point) }
+            else if k % 4 == 2 { Some(Shape::Circle(x)) }
+            else { Some(Shape::Rect(x, x + 1.0)) }
+        }
+        pub fn checked_shape(k: u32, x: f64) -> Result<Shape, i32> {
+            if k % 4 == 0 { Err(-7) }
+            else if k % 4 == 1 { Ok(Shape::Point) }
+            else if k % 4 == 2 { Ok(Shape::Circle(x)) }
+            else { Ok(Shape::Rect(x, x + 1.0)) }
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir.clone(), "--verify", "--count", "9", "--namespace", "shapemod2"])
+        assert rc == 0
+
+        let rs_src = std.sys.Fs.read_text("${out_dir}/bindings.rs") catch { _ => { assert false; return } }
+        assert rs_src.contains("pub fn Shape__area(")
+        assert rs_src.contains("pub fn Shape__scale(")
+        assert rs_src.contains("pub fn area_ref(x0_f0: u32, x0_f1: f64, x0_f2: f64, x0_f3: f64) -> Result<f64, i32>")
+        assert rs_src.contains("pub fn opt_area(x0: Option<(u32, f64, f64, f64)>) -> Result<f64, i32>")
+        assert rs_src.contains("pub fn maybe_shape(x0: u32, x1: f64) -> Result<Option<(u32, f64, f64, f64)>, i32>")
+        assert rs_src.contains("pub fn checked_shape(x0: u32, x1: f64) -> Result<Result<(u32, f64, f64, f64), i32>, i32>")
+    }
+}

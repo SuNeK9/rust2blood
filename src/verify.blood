@@ -267,8 +267,26 @@ priv fn verify_tenum_zero_rust(ty: str) -> str {
     if ty == "bool" { "false" } else if ty == "f32" { "0.0f32" } else if ty == "f64" { "0.0f64" } else { "0${ty}" }
 }
 
+priv fn verify_tenum_raw_spec(s: str) -> str {
+    let base = bridge_strip_err_meta(s)
+    if base.starts_with("tenum:") {
+        base
+    } else if base.starts_with("ref_tenum:") || base.starts_with("mut_tenum:") || base.starts_with("opt_tenum:") || base.starts_with("res_tenum:") {
+        let rest_v: view str = base[10..base.len()]
+        "tenum:${rest_v.to_owned()}"
+    } else {
+        ""
+    }
+}
+
 priv fn verify_tenum_arg_exprs(arg: BridgeArg, s: u64, edges: bool, mut rng: Rng) -> (str, str) {
-    let spec = arg.orig_size
+    let orig_osz = arg.orig_size
+    let is_ref = orig_osz.starts_with("ref_tenum:")
+    let is_opt = orig_osz.starts_with("opt_tenum:")
+    if is_opt && s % 3 == 0 {
+        return ("None", "None")
+    }
+    let spec = verify_tenum_raw_spec(orig_osz)
     let bar = spec.find("|") catch { NotFound { .. } => return ("", "") }
     let ename_v: view str = spec[6..bar]
     let ename = ename_v.to_owned()
@@ -328,20 +346,26 @@ priv fn verify_tenum_arg_exprs(arg: BridgeArg, s: u64, edges: bool, mut rng: Rng
             bb.push_str(verify_tenum_zero_rust(sfs[si].ty))
         }
     }
-    (verify_bytes_str(move ob), verify_bytes_str(move bb))
+    let o_s = verify_bytes_str(move ob)
+    let b_s = verify_bytes_str(move bb)
+    if is_opt {
+        ("Some(${o_s})", "Some((${b_s}))")
+    } else if is_ref {
+        ("&${o_s}", b_s)
+    } else {
+        (o_s, b_s)
+    }
 }
 
-priv fn verify_tenum_ret_exprs(f: BridgeFn, orig_call: str, bind_call: str) -> (str, str) {
-    let spec = f.orig_ret
-    let sfs = f.ret_struct_fields
-    let bar = spec.find("|") catch { NotFound { .. } => return (orig_call.clone(), bind_call.clone()) }
+priv fn verify_tenum_match_rust(spec: str, sfs: Vec<BridgeStructField>, expr: str) -> str {
+    let bar = spec.find("|") catch { NotFound { .. } => return expr.clone() }
     let ename_v: view str = spec[6..bar]
     let ename = ename_v.to_owned()
     let body_v: view str = spec[(bar + 1)..spec.len()]
     let body = body_v.to_owned()
     let vars = body.split(";")
     let ob = std.bytes.Bytes.with_capacity(128)
-    ob.push_str("match ${orig_call} { ")
+    ob.push_str("match ${expr} { ")
     let slot: u64 = 1
     for vi in 0..vars.len() {
         if vi > 0 { ob.push_str(", ") }
@@ -386,14 +410,41 @@ priv fn verify_tenum_ret_exprs(f: BridgeFn, orig_call: str, bind_call: str) -> (
         ob.push_byte(')')
     }
     ob.push_str(" }")
-    let bb = std.bytes.Bytes.with_capacity(64)
-    bb.push_str("{ let __t = ${bind_call}; (__t.0")
+    verify_bytes_str(move ob)
+}
+
+priv fn verify_tenum_ret_exprs(f: BridgeFn, orig_call: str, bind_call: str) -> (str, str) {
+    let raw = verify_tenum_raw_spec(f.orig_ret)
+    let sfs = f.ret_struct_fields
+    if raw.is_empty() { return (orig_call.clone(), bind_call.clone()) }
+    let b_tup = std.bytes.Bytes.with_capacity(48)
+    b_tup.push_str("(__t.0")
     for si in 1..sfs.len() {
         let ft = sfs[si].ty
-        if ft.starts_with("f") { bb.push_str(", __t.${si}.to_bits()") } else { bb.push_str(", __t.${si}") }
+        if ft.starts_with("f") { b_tup.push_str(", __t.${si}.to_bits()") } else { b_tup.push_str(", __t.${si}") }
     }
-    bb.push_str(") }")
-    (verify_bytes_str(move ob), verify_bytes_str(move bb))
+    b_tup.push_byte(')')
+    let bt_s = verify_bytes_str(move b_tup)
+    if f.orig_ret.starts_with("opt_tenum:") {
+        (
+            "(${orig_call}).map(|__tv| ${verify_tenum_match_rust(raw, sfs, "__tv")})",
+            "(${bind_call}).map(|__t| ${bt_s})",
+        )
+    } else if f.orig_ret.starts_with("res_tenum:") {
+        let err_t = abi_result_err(f.result)
+        let ee_map = verify_err_enum_map(f)
+        let em = if !ee_map.is_empty() { ee_map } else if err_t == "str" { ".map_err(|e| e.to_string())" } else if err_t.starts_with("f") { ".map_err(|e| e.to_bits())" } else if err_t == "u64" { ".map_err(|e| e as u64)" } else if err_t == "i64" { ".map_err(|e| e as i64)" } else { "" }
+        let bem = if err_t.starts_with("f") { ".map_err(|e| e.to_bits())" } else { "" }
+        (
+            "(${orig_call}).map(|__tv| ${verify_tenum_match_rust(raw, sfs, "__tv")})${em}",
+            "(${bind_call}).map(|__t| ${bt_s})${bem}",
+        )
+    } else {
+        (
+            verify_tenum_match_rust(raw, sfs, orig_call),
+            "{ let __t = ${bind_call}; ${bt_s} }",
+        )
+    }
 }
 
 priv fn verify_str_set_arg_exprs(arg: BridgeArg, s: u64) -> (str, str) {
@@ -1081,7 +1132,7 @@ priv fn emit_verify_main_body(
         let vectors: Vec<str> = []
         let has_mut_slice = false
         for j in 0..f.args.len() {
-            if is_abi_mut_slice(f.args[j].ty) || f.args[j].orig_size == "mut_vec_string" || ((f.args[j].orig_size.starts_with("mut_struct:") || f.args[j].orig_size.starts_with("mut_slice_struct:") || f.args[j].orig_size.starts_with("mut_vec_struct:") || f.args[j].orig_size.starts_with("mut_arr_struct:")) && f.args[j].struct_fields.len() > 0) {
+            if is_abi_mut_slice(f.args[j].ty) || f.args[j].orig_size == "mut_vec_string" || ((f.args[j].orig_size.starts_with("mut_struct:") || f.args[j].orig_size.starts_with("mut_tenum:") || f.args[j].orig_size.starts_with("mut_slice_struct:") || f.args[j].orig_size.starts_with("mut_vec_struct:") || f.args[j].orig_size.starts_with("mut_arr_struct:")) && f.args[j].struct_fields.len() > 0) {
                 has_mut_slice = true
                 break
             }
@@ -1097,7 +1148,17 @@ priv fn emit_verify_main_body(
                         bind_args.push_str(", ")
                     }
                     let aty = f.args[j].ty
-                    if f.args[j].orig_size.starts_with("mut_struct:") && f.args[j].struct_fields.len() > 0 {
+                    if f.args[j].orig_size.starts_with("mut_tenum:") && f.args[j].struct_fields.len() > 0 {
+                        let sfs = f.args[j].struct_fields
+                        let (oe, be) = verify_tenum_arg_exprs(f.args[j], s, opts.edges, mut rng)
+                        out.push_str("        let mut __orig_s${j} = ${oe};\n        let __bi_s${j} = (${be});\n")
+                        for fi in 0..sfs.len() {
+                            if fi > 0 { bind_args.push_str(", ") }
+                            out.push_str("        let mut __bind_s${j}_f${fi} = __bi_s${j}.${fi};\n")
+                            bind_args.push_str("&mut __bind_s${j}_f${fi}")
+                        }
+                        orig_args.push_str("&mut __orig_s${j}")
+                    } else if f.args[j].orig_size.starts_with("mut_struct:") && f.args[j].struct_fields.len() > 0 {
                         let sfs = f.args[j].struct_fields
                         let osz = f.args[j].orig_size
                         let sname_v: view str = osz[11..osz.len()]
@@ -1205,7 +1266,7 @@ priv fn emit_verify_main_body(
                             bind_args.push_str("&mut __bind_a${j}_f${fi}")
                         }
                         orig_args.push_str("&mut __orig_a${j}")
-                    } else if f.args[j].orig_size.starts_with("tenum:") {
+                    } else if f.args[j].orig_size.starts_with("tenum:") || f.args[j].orig_size.starts_with("ref_tenum:") || f.args[j].orig_size.starts_with("opt_tenum:") {
                         let (oe, be) = verify_tenum_arg_exprs(f.args[j], s, opts.edges, mut rng)
                         orig_args.push_str(oe)
                         bind_args.push_str(be)
@@ -1465,7 +1526,7 @@ priv fn emit_verify_main_body(
                         "{ let __t = bindings::${f.name}(${bind_a_str}).unwrap(); ${bb_s} }",
                     )
                 }
-            } else if f.orig_ret.starts_with("tenum:") && f.ret_struct_fields.len() > 0 {
+            } else if (f.orig_ret.starts_with("tenum:") || f.orig_ret.starts_with("opt_tenum:") || f.orig_ret.starts_with("res_tenum:")) && f.ret_struct_fields.len() > 0 {
                 verify_tenum_ret_exprs(f, "${orig_fn_path}(${orig_a_str})", "bindings::${f.name}(${bind_a_str}).unwrap()")
             } else if f.orig_ret.starts_with("str_set_ret:") {
                 (
@@ -1571,7 +1632,22 @@ priv fn emit_verify_main_body(
                 out.push_u64(s)
                 out.push_str("\");\n")
                 for j in 0..f.args.len() {
-                    if f.args[j].orig_size.starts_with("mut_struct:") && f.args[j].struct_fields.len() > 0 {
+                    if f.args[j].orig_size.starts_with("mut_tenum:") && f.args[j].struct_fields.len() > 0 {
+                        let sfs = f.args[j].struct_fields
+                        let raw = verify_tenum_raw_spec(f.args[j].orig_size)
+                        let lhs = verify_tenum_match_rust(raw, sfs, "__orig_s${j}")
+                        let rhs_b = std.bytes.Bytes.with_capacity(48)
+                        rhs_b.push_str("(__bind_s${j}_f0")
+                        for fi in 1..sfs.len() {
+                            if sfs[fi].ty.starts_with("f") {
+                                rhs_b.push_str(", __bind_s${j}_f${fi}.to_bits()")
+                            } else {
+                                rhs_b.push_str(", __bind_s${j}_f${fi}")
+                            }
+                        }
+                        rhs_b.push_byte(')')
+                        out.push_str("                assert_eq!(${lhs}, ${verify_bytes_str(move rhs_b)}, \"${f.name} mut tenum arg ${j} sample ${s}\");\n")
+                    } else if f.args[j].orig_size.starts_with("mut_struct:") && f.args[j].struct_fields.len() > 0 {
                         let sfs = f.args[j].struct_fields
                         for fi in 0..sfs.len() {
                             let ft = sfs[fi].ty
@@ -1783,7 +1859,7 @@ priv fn emit_verify_main_body(
                     bind_args.push_str("${l0}, ${l1}")
                     continue
                 }
-                if osz.starts_with("tenum:") {
+                if osz.starts_with("tenum:") || osz.starts_with("ref_tenum:") || osz.starts_with("opt_tenum:") {
                     let (oe, be) = verify_tenum_arg_exprs(f.args[j], s, opts.edges, mut rng)
                     orig_args.push_str(oe)
                     bind_args.push_str(be)
@@ -2107,7 +2183,7 @@ priv fn emit_verify_main_body(
                         "{ let __t = bindings::${f.name}(${args_str}).unwrap(); ${bb_s} }",
                     )
                 }
-            } else if f.orig_ret.starts_with("tenum:") && f.ret_struct_fields.len() > 0 {
+            } else if (f.orig_ret.starts_with("tenum:") || f.orig_ret.starts_with("opt_tenum:") || f.orig_ret.starts_with("res_tenum:")) && f.ret_struct_fields.len() > 0 {
                 verify_tenum_ret_exprs(f, "${orig_fn_path}(${orig_args_str})", "bindings::${f.name}(${args_str}).unwrap()")
             } else if f.orig_ret.starts_with("str_set_ret:") {
                 (
