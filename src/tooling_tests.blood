@@ -4884,3 +4884,67 @@ test "e2e wave 80b bridge verify Option<&[&str]/Vec<String>> and &mut Vec<String
         assert dts_src.contains("export function push_word(x0: string[], x1: string): bigint;")
     }
 }
+
+test "e2e wave 81b bridge verify numeric HashMap and BTreeMap params and returns" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave81b_maps"
+        let src_path = "${base}/maps.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        use std::collections::{HashMap, BTreeMap};
+        pub fn sum_map(m: &HashMap<u64, i64>) -> i64 {
+            let mut s = 0i64;
+            for (_, v) in m.iter() {
+                s = s.wrapping_add(*v);
+            }
+            s
+        }
+        pub fn sum_btree(m: &BTreeMap<i32, u64>) -> u64 {
+            let mut s = 0u64;
+            for (_, v) in m.iter() {
+                s = s.wrapping_add(*v);
+            }
+            s
+        }
+        pub fn make_map(n: u64) -> HashMap<u64, i64> {
+            let mut m: HashMap<u64, i64> = HashMap::new();
+            for i in 0..(n % 5) {
+                m.insert(i, (i as i64).wrapping_mul(10));
+            }
+            m
+        }
+        pub fn make_btree(n: u64) -> BTreeMap<u64, i64> {
+            let mut m: BTreeMap<u64, i64> = BTreeMap::new();
+            for i in 0..(n % 5) {
+                m.insert(i, (i as i64).wrapping_add(1));
+            }
+            m
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir.clone(), "--verify", "--count", "8", "--namespace", "mapsmod"])
+        assert rc == 0
+
+        let rs_src = std.sys.Fs.read_text("${out_dir}/bindings.rs") catch { _ => { assert false; return } }
+        assert rs_src.contains("pub fn sum_map(x0: &std::collections::HashMap<u64, i64>) -> Result<i64, i32>")
+        assert rs_src.contains("pub fn sum_btree(x0: &std::collections::BTreeMap<i32, u64>) -> Result<u64, i32>")
+        assert rs_src.contains("pub fn make_map(x0: u64) -> Result<std::collections::HashMap<u64, i64>, i32>")
+        assert rs_src.contains("pub fn make_btree(x0: u64) -> Result<std::collections::BTreeMap<u64, i64>, i32>")
+
+        let h_src = std.sys.Fs.read_text("${out_dir}/bindings.h") catch { _ => { assert false; return } }
+        assert h_src.contains("const uint64_t *x0_keys_ptr, size_t x0_keys_len, const int64_t *x0_vals_ptr, size_t x0_vals_len")
+        assert h_src.contains("uint64_t *out_keys_ptr, size_t out_keys_len, int64_t *out_vals_ptr, size_t out_vals_len, uint64_t *out_len_ptr, size_t out_len_len")
+
+        let go_src = std.sys.Fs.read_text("${out_dir}/bindings.go") catch { _ => { assert false; return } }
+        assert go_src.contains("x0 map[uint64]int64")
+        assert go_src.contains(") (map[uint64]int64,error)")
+
+        let py_src = std.sys.Fs.read_text("${out_dir}/bindings.py") catch { _ => { assert false; return } }
+        assert py_src.contains("dict(sorted(")
+
+        let dts_src = std.sys.Fs.read_text("${out_dir}/node/index.d.ts") catch { _ => { assert false; return } }
+        assert dts_src.contains("export function sum_map(x0: Array<[bigint, bigint]>): bigint;")
+        assert dts_src.contains("export function make_map(x0: bigint): Array<[bigint, bigint]>;")
+    }
+}

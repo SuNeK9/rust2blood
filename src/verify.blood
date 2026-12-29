@@ -263,6 +263,44 @@ pub fn sample_literal_for(ty: str, index: u64, edges: bool, mut rng: Rng) -> str
     "${n}${ty}"
 }
 
+priv fn verify_map_meta(s: str, prefix_len: u64) -> (str, str, str, str, str) {
+    if s.len() <= prefix_len { return ("", "", "", "", "") }
+    let rest_v: view str = s[prefix_len..s.len()]
+    let rest = rest_v.to_owned()
+    let c1 = rest.find(":") catch { NotFound { .. } => return ("", "", "", "", "") }
+    let kind_v: view str = rest[0..c1]
+    let r2_v: view str = rest[(c1 + 1)..rest.len()]
+    let r2 = r2_v.to_owned()
+    let c2 = r2.find(":") catch { NotFound { .. } => return ("", "", "", "", "") }
+    let ko_v: view str = r2[0..c2]
+    let vo_v: view str = r2[(c2 + 1)..r2.len()]
+    let ko = ko_v.to_owned()
+    let vo = vo_v.to_owned()
+    (kind_v.to_owned(), normalize_abi_scalar_or_size(ko), normalize_abi_scalar_or_size(vo), ko, vo)
+}
+
+priv fn verify_map_arg_exprs(arg: BridgeArg, s: u64, edges: bool, mut rng: Rng) -> (str, str) {
+    let (mk, ka, va, ko, vo) = verify_map_meta(arg.orig_size, 4)
+    let rmty = if mk == "btree" { "std::collections::BTreeMap" } else { "std::collections::HashMap" }
+    let n = s % 5
+    let ob = std.bytes.Bytes.with_capacity(96)
+    let bb = std.bytes.Bytes.with_capacity(96)
+    ob.push_str("&${rmty}::from([")
+    bb.push_str("&${rmty}::from([")
+    for k in 0..n {
+        if k > 0 { ob.push_str(", "); bb.push_str(", ") }
+        let kl = sample_literal_for(ka, k + s, false, mut rng)
+        let vl = sample_literal_for(va, k + s + 1, edges, mut rng)
+        let ok = if ko == "usize" || ko == "isize" { "(${kl}) as ${ko}" } else { kl.clone() }
+        let ov = if vo == "usize" || vo == "isize" { "(${vl}) as ${vo}" } else { vl.clone() }
+        ob.push_str("(${ok}, ${ov})")
+        bb.push_str("(${kl}, ${vl})")
+    }
+    ob.push_str("])")
+    bb.push_str("])")
+    (verify_bytes_str(move ob), verify_bytes_str(move bb))
+}
+
 priv fn verify_str_slice_exprs(arg: BridgeArg, s: u64) -> (str, str) {
     let osz = arg.orig_size
     let is_owned = osz == "slice_string" || osz == "vec_string"
@@ -942,6 +980,10 @@ priv fn emit_verify_main_body(
                             bind_args.push_str("&mut __bind_a${j}_f${fi}")
                         }
                         orig_args.push_str("&mut __orig_a${j}")
+                    } else if f.args[j].orig_size.starts_with("map:") {
+                        let (oe, be) = verify_map_arg_exprs(f.args[j], s, opts.edges, mut rng)
+                        orig_args.push_str(oe)
+                        bind_args.push_str(be)
                     } else if f.args[j].orig_size == "mut_vec_string" {
                         let (_, be) = verify_str_slice_exprs(BridgeArg { name: "", ty: "[str]", is_mut: false, orig_size: "vec_string", enum_variants: [], struct_fields: [] }, s)
                         out.push_str("        let mut __orig_a${j}: Vec<String> = (${be}).to_vec();\n        let mut __bind_a${j}: Vec<String> = __orig_a${j}.clone();\n")
@@ -1182,6 +1224,18 @@ priv fn emit_verify_main_body(
                         "{ let __t = bindings::${f.name}(${bind_a_str}).unwrap(); ${bb_s} }",
                     )
                 }
+            } else if f.orig_ret.starts_with("map_ret:") {
+                let (_, _, va, _, vo) = verify_map_meta(f.orig_ret, 8)
+                let v_map_o = if va.starts_with("f") { "v.to_bits()" } else if vo == "usize" || vo == "isize" { "v as ${va}" } else { "v" }
+                let v_map_b = if va.starts_with("f") { "v.to_bits()" } else { "v" }
+                let k_map_o = if f.orig_ret.contains(":usize:") || f.orig_ret.contains(":isize:") {
+                    let (_, ka, _, _, _) = verify_map_meta(f.orig_ret, 8)
+                    "k as ${ka}"
+                } else { "k" }
+                (
+                    "{ let mut __mv: Vec<_> = (${orig_fn_path}(${orig_a_str})).into_iter().map(|(k, v)| (${k_map_o}, ${v_map_o})).collect(); __mv.sort_by_key(|p| p.0); __mv }",
+                    "{ let mut __mv: Vec<_> = (bindings::${f.name}(${bind_a_str}).unwrap()).into_iter().map(|(k, v)| (k, ${v_map_b})).collect(); __mv.sort_by_key(|p| p.0); __mv }",
+                )
             } else if f.orig_ret == "vec_str" || f.orig_ret == "opt_vec_str" || f.orig_ret.starts_with("res_vec_str") {
                 if is_abi_option(f.result) {
                     (
@@ -1461,6 +1515,12 @@ priv fn emit_verify_main_body(
                     let o1 = if sfs[1].orig_ty == "usize" || sfs[1].orig_ty == "isize" { "(${l1}) as ${sfs[1].orig_ty}" } else { l1.clone() }
                     orig_args.push_str("(${o0}, ${o1})")
                     bind_args.push_str("${l0}, ${l1}")
+                    continue
+                }
+                if osz.starts_with("map:") {
+                    let (oe, be) = verify_map_arg_exprs(f.args[j], s, opts.edges, mut rng)
+                    orig_args.push_str(oe)
+                    bind_args.push_str(be)
                     continue
                 }
                 if osz == "opt_slice_str" || osz == "opt_slice_string" || osz == "opt_vec_str" || osz == "opt_vec_string" {
@@ -1757,6 +1817,18 @@ priv fn emit_verify_main_body(
                         "{ let __t = bindings::${f.name}(${args_str}).unwrap(); ${bb_s} }",
                     )
                 }
+            } else if f.orig_ret.starts_with("map_ret:") {
+                let (_, _, va, _, vo) = verify_map_meta(f.orig_ret, 8)
+                let v_map_o = if va.starts_with("f") { "v.to_bits()" } else if vo == "usize" || vo == "isize" { "v as ${va}" } else { "v" }
+                let v_map_b = if va.starts_with("f") { "v.to_bits()" } else { "v" }
+                let k_map_o = if f.orig_ret.contains(":usize:") || f.orig_ret.contains(":isize:") {
+                    let (_, ka, _, _, _) = verify_map_meta(f.orig_ret, 8)
+                    "k as ${ka}"
+                } else { "k" }
+                (
+                    "{ let mut __mv: Vec<_> = (${orig_fn_path}(${orig_args_str})).into_iter().map(|(k, v)| (${k_map_o}, ${v_map_o})).collect(); __mv.sort_by_key(|p| p.0); __mv }",
+                    "{ let mut __mv: Vec<_> = (bindings::${f.name}(${args_str}).unwrap()).into_iter().map(|(k, v)| (k, ${v_map_b})).collect(); __mv.sort_by_key(|p| p.0); __mv }",
+                )
             } else if f.orig_ret == "vec_str" || f.orig_ret == "opt_vec_str" || f.orig_ret.starts_with("res_vec_str") {
                 if is_abi_option(f.result) {
                     (
