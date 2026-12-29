@@ -4528,3 +4528,68 @@ test "e2e wave 73b bridge verify Vec<UnitEnum> returns and &mut [UnitEnum]" {
         assert h_src.contains("ba_res_palette(")
     }
 }
+
+test "e2e wave 74b bridge verify &mut Vec<UnitEnum> [UnitEnum;N] and &[Struct]/Vec<Struct>" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave74b_soa_enum_vec"
+        let src_path = "${base}/sv.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        #[derive(Copy, Clone, PartialEq)]
+        pub enum Color {
+            Red,
+            Green,
+            Blue,
+        }
+        pub struct Point {
+            pub x: i64,
+            pub y: i64,
+        }
+        pub fn push_red(cs: &mut Vec<Color>) -> u64 {
+            cs.push(Color::Red);
+            cs.len() as u64
+        }
+        pub fn count_blue3(cs: [Color; 3]) -> u32 {
+            let mut n = 0u32;
+            for i in 0..3 {
+                if matches!(cs[i], Color::Blue) { n += 1; }
+            }
+            n
+        }
+        pub fn sum_points(pts: &[Point]) -> Point {
+            let mut sx = 0i64;
+            let mut sy = 0i64;
+            for p in pts {
+                sx = sx.wrapping_add(p.x);
+                sy = sy.wrapping_add(p.y);
+            }
+            Point { x: sx, y: sy }
+        }
+        pub fn sum_points_vec(pts: Vec<Point>) -> i64 {
+            let mut total = 0i64;
+            for p in pts {
+                total = total.wrapping_add(p.x.wrapping_add(p.y));
+            }
+            total
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir.clone(), "--verify", "--count", "8", "--namespace", "svmod"])
+        assert rc == 0
+
+        let rs_src = std.sys.Fs.read_text("${out_dir}/bindings.rs") catch { _ => { assert false; return } }
+        assert rs_src.contains("pub fn push_red(x0: &mut Vec<u32>)")
+        assert rs_src.contains("pub fn count_blue3(x0: &[u32])")
+        assert rs_src.contains("pub fn sum_points(x0_f0: &[i64], x0_f1: &[i64])")
+        assert rs_src.contains("pub fn sum_points_vec(x0_f0: &[i64], x0_f1: &[i64])")
+
+        let h_src = std.sys.Fs.read_text("${out_dir}/bindings.h") catch { _ => { assert false; return } }
+        assert h_src.contains("ba_push_red(const uint32_t *x0_in_ptr, size_t x0_in_len, uint32_t *x0_out_ptr, size_t x0_out_len, uint64_t *x0_out_len_ptr, size_t x0_out_len_len)")
+        assert h_src.contains("ba_count_blue3(const uint32_t *x0_ptr, size_t x0_len)")
+        assert h_src.contains("const int64_t *x0_f0_ptr, size_t x0_f0_len, const int64_t *x0_f1_ptr, size_t x0_f1_len")
+
+        let dts_src = std.sys.Fs.read_text("${out_dir}/node/index.d.ts") catch { _ => { assert false; return } }
+        assert dts_src.contains("Array<{ x: bigint; y: bigint }>")
+    }
+}

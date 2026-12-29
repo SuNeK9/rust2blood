@@ -57,6 +57,32 @@ priv fn push_blood_struct_ctor(mut out: std.bytes.Bytes, sname: str, sfs: Vec<Br
     out.push_str(" }")
 }
 
+priv fn push_blood_soa_struct_ctor(mut out: std.bytes.Bytes, sname: str, sfs: Vec<BridgeStructField>, arg_i: u64, idx_var: str) {
+    out.push_str("${sname} { ")
+    let fi: u64 = 0
+    while fi < sfs.len() {
+        if fi > 0 { out.push_str(", ") }
+        let p = sfs[fi].parent_name
+        if p.is_empty() {
+            out.push_str("${sfs[fi].name}: ")
+            push_struct_field_to_blood(mut out, sfs[fi], "x${arg_i}_f${fi}[${idx_var}]")
+            fi += 1
+        } else {
+            out.push_str("${p}: ${sfs[fi].parent_ty} { ")
+            let inner_i: u64 = 0
+            while fi < sfs.len() && sfs[fi].parent_name == p {
+                if inner_i > 0 { out.push_str(", ") }
+                out.push_str("${sfs[fi].leaf_name}: ")
+                push_struct_field_to_blood(mut out, sfs[fi], "x${arg_i}_f${fi}[${idx_var}]")
+                fi += 1
+                inner_i += 1
+            }
+            out.push_str(" }")
+        }
+    }
+    out.push_str(" }")
+}
+
 pub struct BridgeArg {
     pub name: str
     pub ty: str
@@ -1509,12 +1535,73 @@ priv fn has_mut_enum_arg(f: BridgeFn) -> bool {
     false
 }
 
+priv fn is_mut_enum_vec_arg(arg: BridgeArg) -> bool {
+    arg.orig_size.starts_with("mut_vec_enum:") && arg.enum_variants.len() > 0
+}
+
 priv fn is_mut_enum_slice_arg(arg: BridgeArg) -> bool {
     arg.orig_size.starts_with("mut_slice_enum:") && arg.enum_variants.len() > 0
 }
 
 priv fn is_enum_slice_arg(arg: BridgeArg) -> bool {
-    (arg.orig_size.starts_with("slice_enum:") || arg.orig_size.starts_with("vec_enum:") || arg.orig_size.starts_with("mut_slice_enum:")) && arg.enum_variants.len() > 0
+    (arg.orig_size.starts_with("slice_enum:") || arg.orig_size.starts_with("vec_enum:") || arg.orig_size.starts_with("mut_slice_enum:") || arg.orig_size.starts_with("mut_vec_enum:") || arg.orig_size.starts_with("arr_enum:")) && arg.enum_variants.len() > 0
+}
+
+priv fn enum_slice_type_name(osz: str) -> str {
+    if osz.starts_with("arr_enum:") {
+        let rest_v: view str = osz[9..osz.len()]
+        let rest = rest_v.to_owned()
+        let cpos = rest.find(":") catch { NotFound { .. } => return "" }
+        return rest[(cpos + 1)..rest.len()].clone()
+    }
+    let off: u64 = if osz.starts_with("mut_slice_enum:") { 15 }
+        else if osz.starts_with("mut_vec_enum:") { 13 }
+        else if osz.starts_with("slice_enum:") { 11 }
+        else if osz.starts_with("vec_enum:") { 9 }
+        else { 0 }
+    if off == 0 || off >= osz.len() { return "" }
+    osz[off..osz.len()]
+}
+
+priv fn is_struct_slice_arg(arg: BridgeArg) -> bool {
+    (arg.orig_size.starts_with("slice_struct:") || arg.orig_size.starts_with("vec_struct:")) && arg.struct_fields.len() > 0
+}
+
+priv fn has_struct_slice_arg(f: BridgeFn) -> bool {
+    for j in 0..f.args.len() {
+        if is_struct_slice_arg(f.args[j]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn struct_slice_type_name(osz: str) -> str {
+    let off: u64 = if osz.starts_with("slice_struct:") { 13 } else if osz.starts_with("vec_struct:") { 11 } else { 0 }
+    if off == 0 || off >= osz.len() { return "" }
+    osz[off..osz.len()]
+}
+
+priv fn parse_fixed_enum_array_ty(raw: str, enums: Map<str, Vec<str>>) -> (str, u64) {
+    let r = normalize_spaces(raw)
+    if !r.starts_with("[") || !r.ends_with("]") || r.len() < 5 {
+        return ("", 0)
+    }
+    let inner = r[1..(r.len() - 1)].trim()
+    let semi = inner.find(";") catch { NotFound { .. } => return ("", 0) }
+    let elem_raw = normalize_spaces(inner[0..semi])
+    let len_str = inner[(semi + 1)..inner.len()].trim()
+    if len_str.is_empty() || len_str.len() > 4 || enums.get_view(elem_raw) is .None {
+        return ("", 0)
+    }
+    let n: u64 = 0
+    for i in 0..len_str.len() {
+        let ch = len_str.byte(i)
+        if ch < '0' || ch > '9' { return ("", 0) }
+        n = n * 10 + (ch - '0').to_u64()
+    }
+    if n == 0 || n > 1024 { return ("", 0) }
+    (elem_raw, n)
 }
 
 priv fn has_enum_slice_arg(f: BridgeFn) -> bool {
@@ -1701,11 +1788,18 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str, enums: Map<str
                 } else if rnorm.starts_with("&mut Vec<") && rnorm.ends_with(">") && rnorm.len() > 10 {
                     let ev: view str = rnorm[9..(rnorm.len() - 1)]
                     let elem = normalize_spaces(ev.to_owned())
-                    let elem_abi = normalize_abi_scalar_or_size(elem)
-                    if !elem_abi.is_empty() {
+                    if enums.get_view(elem) is .Some(evs) {
+                        for ei in 0..evs.len() { enum_vs.push(evs[ei].clone()) }
                         is_mut = true
-                        orig_size = if elem == "usize" { "mut_vec_usize" } else if elem == "isize" { "mut_vec_isize" } else { "mut_vec" }
-                        ty = "mut [${elem_abi}]"
+                        orig_size = "mut_vec_enum:${elem}"
+                        ty = "mut [u32]"
+                    } else {
+                        let elem_abi = normalize_abi_scalar_or_size(elem)
+                        if !elem_abi.is_empty() {
+                            is_mut = true
+                            orig_size = if elem == "usize" { "mut_vec_usize" } else if elem == "isize" { "mut_vec_isize" } else { "mut_vec" }
+                            ty = "mut [${elem_abi}]"
+                        }
                     }
                 } else if rnorm.starts_with("&mut [") && rnorm.ends_with("]") && rnorm.len() > 7 && enums.get_view(normalize_spaces(rnorm[6..(rnorm.len() - 1)])) is .Some(evs) {
                     let elem = normalize_spaces(rnorm[6..(rnorm.len() - 1)])
@@ -1718,6 +1812,18 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str, enums: Map<str
                     for ei in 0..evs.len() { enum_vs.push(evs[ei].clone()) }
                     orig_size = "slice_enum:${elem}"
                     ty = "[u32]"
+                } else if rnorm.starts_with("&[") && rnorm.ends_with("]") && rnorm.len() > 3 && structs.get_view(normalize_spaces(rnorm[2..(rnorm.len() - 1)])) is .Some(sfs) && sfs.len() <= 4 {
+                    let elem = normalize_spaces(rnorm[2..(rnorm.len() - 1)])
+                    for si in 0..sfs.len() { struct_fs.push(sfs[si].clone()) }
+                    orig_size = "slice_struct:${elem}"
+                    ty = "[struct:${elem}]"
+                } else if parse_fixed_enum_array_ty(rnorm, enums).1 > 0 {
+                    let (ea_name, ea_len) = parse_fixed_enum_array_ty(rnorm, enums)
+                    if enums.get_view(ea_name) is .Some(evs) {
+                        for ei in 0..evs.len() { enum_vs.push(evs[ei].clone()) }
+                        orig_size = "arr_enum:${ea_len}:${ea_name}"
+                        ty = "[u32]"
+                    }
                 } else if rnorm.starts_with("Vec<") && rnorm.ends_with(">") && rnorm.len() > 5 {
                     let ev: view str = rnorm[4..(rnorm.len() - 1)]
                     let elem = normalize_spaces(ev.to_owned())
@@ -1725,11 +1831,15 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str, enums: Map<str
                         for ei in 0..evs.len() { enum_vs.push(evs[ei].clone()) }
                         orig_size = "vec_enum:${elem}"
                         ty = "[u32]"
+                    } else if structs.get_view(elem) is .Some(sfs) && sfs.len() <= 4 {
+                        for si in 0..sfs.len() { struct_fs.push(sfs[si].clone()) }
+                        orig_size = "vec_struct:${elem}"
+                        ty = "[struct:${elem}]"
                     } else if elem == "usize" { orig_size = "vec_usize" }
                     else if elem == "isize" { orig_size = "vec_isize" }
                     else { orig_size = "vec" }
                 }
-                if !orig_size.starts_with("mut_vec") && orig_size != "mut_str" && !orig_size.starts_with("opt_arr") && !orig_size.starts_with("slice_enum:") && !orig_size.starts_with("vec_enum:") && !orig_size.starts_with("mut_slice_enum:") {
+                if !orig_size.starts_with("mut_vec") && orig_size != "mut_str" && !orig_size.starts_with("opt_arr") && !orig_size.starts_with("slice_enum:") && !orig_size.starts_with("vec_enum:") && !orig_size.starts_with("mut_slice_enum:") && !orig_size.starts_with("arr_enum:") && !orig_size.starts_with("slice_struct:") && !orig_size.starts_with("vec_struct:") {
                     ty = rust_to_abi_type(rhs_raw)
                 }
                 if is_abi_mut_slice(ty) {
@@ -1817,13 +1927,22 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str, enums: Map<str
             for ei in 0..evs.len() { enum_vs.push(evs[ei].clone()) }
             orig_size = if is_mut { "mut_slice_enum:${elem}" } else { "slice_enum:${elem}" }
             ty = if is_mut { "mut [u32]" } else { "[u32]" }
+        } else if norm.starts_with("[") && norm.ends_with("]") && norm.len() > 2 && !is_mut && structs.get_view(normalize_spaces(norm[1..(norm.len() - 1)])) is .Some(sfs) && sfs.len() <= 4 {
+            let elem = normalize_spaces(norm[1..(norm.len() - 1)])
+            for si in 0..sfs.len() { struct_fs.push(sfs[si].clone()) }
+            orig_size = "slice_struct:${elem}"
+            ty = "[struct:${elem}]"
         } else if norm.starts_with("Vec<") && norm.ends_with(">") && norm.len() > 5 {
             let ev: view str = norm[4..(norm.len() - 1)]
             let elem_raw = normalize_spaces(ev.to_owned())
             if enums.get_view(elem_raw) is .Some(evs) {
                 for ei in 0..evs.len() { enum_vs.push(evs[ei].clone()) }
-                orig_size = "vec_enum:${elem_raw}"
-                ty = "[u32]"
+                orig_size = if is_mut { "mut_vec_enum:${elem_raw}" } else { "vec_enum:${elem_raw}" }
+                ty = if is_mut { "mut [u32]" } else { "[u32]" }
+            } else if !is_mut && structs.get_view(elem_raw) is .Some(sfs) && sfs.len() <= 4 {
+                for si in 0..sfs.len() { struct_fs.push(sfs[si].clone()) }
+                orig_size = "vec_struct:${elem_raw}"
+                ty = "[struct:${elem_raw}]"
             } else {
                 let elem = normalize_abi_scalar_or_size(elem_raw)
                 if !elem.is_empty() {
@@ -2405,6 +2524,13 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
             }
             continue
         }
+        if is_export && is_struct_slice_arg(arg) {
+            for fi in 0..arg.struct_fields.len() {
+                if fi > 0 { out.push_str(", ") }
+                out.push_str("x${i}_f${fi}: [${arg.struct_fields[fi].ty}]")
+            }
+            continue
+        }
         if is_export && arg.struct_fields.len() > 0 {
             let is_ms = is_mut_struct_arg(arg)
             for fi in 0..arg.struct_fields.len() {
@@ -2580,13 +2706,19 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
             }
             if is_mut_enum_arg(f.args[i]) {
                 call_buf.push_str("mut _me${i}")
-            } else if is_mut_enum_slice_arg(f.args[i]) {
+            } else if is_mut_enum_slice_arg(f.args[i]) || is_mut_enum_vec_arg(f.args[i]) {
                 call_buf.push_str("mut _ev${i}")
             } else if is_enum_slice_arg(f.args[i]) {
-                if f.args[i].orig_size.starts_with("vec_enum:") {
+                if f.args[i].orig_size.starts_with("vec_enum:") || f.args[i].orig_size.starts_with("arr_enum:") {
                     call_buf.push_str("_ev${i}")
                 } else {
                     call_buf.push_str("_ev${i}.view_of()")
+                }
+            } else if is_struct_slice_arg(f.args[i]) {
+                if f.args[i].orig_size.starts_with("vec_struct:") {
+                    call_buf.push_str("_sv${i}")
+                } else {
+                    call_buf.push_str("_sv${i}.view_of()")
                 }
             } else if is_mut_vec_arg(f.args[i]) || is_mut_arr_arg(f.args[i]) {
                 call_buf.push_str("mut _mv${i}")
@@ -2663,13 +2795,23 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
         }
         call_buf.push_byte(')')
         let call_str = bridge_bytes_str(move call_buf)
-        let has_ms = has_mut_struct_arg(f) || has_mut_arr_arg(f) || has_mut_vec_arg(f) || has_mut_enum_arg(f) || has_enum_slice_arg(f)
+        let has_ms = has_mut_struct_arg(f) || has_mut_arr_arg(f) || has_mut_vec_arg(f) || has_mut_enum_arg(f) || has_enum_slice_arg(f) || has_struct_slice_arg(f)
         if f.has_needs {
             out.push_str("provide { BaFfi } {\n        ")
         }
         if has_ms {
             for mi in 0..f.args.len() {
-                if is_mut_struct_arg(f.args[mi]) {
+                if is_struct_slice_arg(f.args[mi]) {
+                    let sname = struct_slice_type_name(f.args[mi].orig_size)
+                    let sfs = f.args[mi].struct_fields
+                    out.push_str("let _sln${mi} = x${mi}_f0.len()\n    ")
+                    for fi in 1..sfs.len() {
+                        out.push_str("if x${mi}_f${fi}.len() < _sln${mi} { _sln${mi} = x${mi}_f${fi}.len() }\n    ")
+                    }
+                    out.push_str("let _sv${mi}: Vec<${sname}> = Vec.with_capacity(_sln${mi})\n    for _si${mi} in 0.._sln${mi} { _sv${mi}.push(")
+                    push_blood_soa_struct_ctor(mut out, sname, sfs, mi, "_si${mi}")
+                    out.push_str(") }\n    ")
+                } else if is_mut_struct_arg(f.args[mi]) {
                     let ms_name_v: view str = f.args[mi].orig_size[11..f.args[mi].orig_size.len()]
                     let ms_name = ms_name_v.to_owned()
                     let sfs = f.args[mi].struct_fields
@@ -2681,11 +2823,15 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
                     out.push_str("let _me${mi} = ")
                     push_enum_from_tag_match(mut out, "(if x${mi}.len() > 0 { x${mi}[0] } else { 0 })", me_name_v.to_owned(), f.args[mi].enum_variants)
                     out.push_str("\n    ")
+                } else if is_mut_enum_vec_arg(f.args[mi]) {
+                    let es_name = enum_slice_type_name(f.args[mi].orig_size)
+                    out.push_str("let _ev${mi}: Vec<${es_name}> = Vec.with_capacity(x${mi}_in.len())\n    for _ei${mi} in 0..x${mi}_in.len() { _ev${mi}.push(")
+                    push_enum_from_tag_match(mut out, "x${mi}_in[_ei${mi}]", es_name, f.args[mi].enum_variants)
+                    out.push_str(") }\n    ")
                 } else if is_enum_slice_arg(f.args[mi]) {
-                    let off: u64 = if f.args[mi].orig_size.starts_with("vec_enum:") { 9 } else if f.args[mi].orig_size.starts_with("mut_slice_enum:") { 15 } else { 11 }
-                    let es_name_v: view str = f.args[mi].orig_size[off..f.args[mi].orig_size.len()]
-                    out.push_str("let _ev${mi}: Vec<${es_name_v.to_owned()}> = Vec.with_capacity(x${mi}.len())\n    for _ei${mi} in 0..x${mi}.len() { _ev${mi}.push(")
-                    push_enum_from_tag_match(mut out, "x${mi}[_ei${mi}]", es_name_v.to_owned(), f.args[mi].enum_variants)
+                    let es_name = enum_slice_type_name(f.args[mi].orig_size)
+                    out.push_str("let _ev${mi}: Vec<${es_name}> = Vec.with_capacity(x${mi}.len())\n    for _ei${mi} in 0..x${mi}.len() { _ev${mi}.push(")
+                    push_enum_from_tag_match(mut out, "x${mi}[_ei${mi}]", es_name, f.args[mi].enum_variants)
                     out.push_str(") }\n    ")
                 } else if is_mut_str_arg(f.args[mi]) {
                     out.push_str("let _mv${mi} = (std.text.from_utf8_slice(x${mi}_in) catch { std.Malformed { .. } => \"\" })\n    ")
@@ -2865,6 +3011,11 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
                     out.push_str("    if x${mi}.len() > 0 { x${mi}[0] = ")
                     push_enum_tag_match(mut out, "_me${mi}", f.args[mi].enum_variants)
                     out.push_str(" }\n")
+                } else if is_mut_enum_vec_arg(f.args[mi]) {
+                    out.push_str("    let _mn${mi} = if _ev${mi}.len() < x${mi}_out.len() { _ev${mi}.len() } else { x${mi}_out.len() }\n")
+                    out.push_str("    for _mi${mi} in 0.._mn${mi} { x${mi}_out[_mi${mi}] = ")
+                    push_enum_tag_match(mut out, "_ev${mi}[_mi${mi}]", f.args[mi].enum_variants)
+                    out.push_str(" }\n    if x${mi}_out_len.len() > 0 { x${mi}_out_len[0] = _mn${mi} }\n")
                 } else if is_mut_enum_slice_arg(f.args[mi]) {
                     out.push_str("    let _mn${mi} = if _ev${mi}.len() < x${mi}.len() { _ev${mi}.len() } else { x${mi}.len() }\n")
                     out.push_str("    for _mi${mi} in 0.._mn${mi} { x${mi}[_mi${mi}] = ")
@@ -2996,6 +3147,11 @@ priv fn push_c_proto(mut out: std.bytes.Bytes, f: BridgeFn) {
                 out.push_str("uint8_t x${j}_has")
                 for fi in 0..f.args[j].struct_fields.len() {
                     out.push_str(", ${abi_to_c_type(f.args[j].struct_fields[fi].ty)} x${j}_f${fi}")
+                }
+            } else if is_struct_slice_arg(f.args[j]) {
+                for fi in 0..f.args[j].struct_fields.len() {
+                    if fi > 0 { out.push_str(", ") }
+                    out.push_str("const ${abi_to_c_type(f.args[j].struct_fields[fi].ty)} *x${j}_f${fi}_ptr, size_t x${j}_f${fi}_len")
                 }
             } else if f.args[j].struct_fields.len() > 0 {
                 let is_ms = is_mut_struct_arg(f.args[j])
@@ -3253,6 +3409,20 @@ priv fn gen_bindings_rs(fns: Vec<BridgeFn>, batch_fns: Vec<str>) -> str {
                     } else {
                         call_args.push_str(", x${j}.map(|_t| _t.${fi}).unwrap_or_default()")
                     }
+                }
+                continue
+            }
+            if is_struct_slice_arg(f.args[j]) {
+                for fi in 0..f.args[j].struct_fields.len() {
+                    if fi > 0 {
+                        externs.push_str(", ")
+                        wrappers.push_str(", ")
+                        call_args.push_str(", ")
+                    }
+                    let ft = f.args[j].struct_fields[fi].ty
+                    externs.push_str("x${j}_f${fi}: *const ${ft}, x${j}_f${fi}_len: usize")
+                    wrappers.push_str("x${j}_f${fi}: &[${ft}]")
+                    call_args.push_str("x${j}_f${fi}.as_ptr(), x${j}_f${fi}.len()")
                 }
                 continue
             }
@@ -3890,6 +4060,16 @@ priv fn gen_bindings_py(fns: Vec<BridgeFn>) -> str {
                 }
                 continue
             }
+            if is_struct_slice_arg(f.args[j]) {
+                for fi in 0..f.args[j].struct_fields.len() {
+                    if fi > 0 { init.push_str(", "); pcall.push_str(", ") }
+                    let ct = abi_to_ctypes(f.args[j].struct_fields[fi].ty)
+                    methods.push_str(", x${j}_f${fi}")
+                    init.push_str("c.POINTER(c.${ct}), c.c_size_t")
+                    pcall.push_str("*_bytes(x${j}_f${fi}, False)")
+                }
+                continue
+            }
             if f.args[j].struct_fields.len() > 0 {
                 let is_ms = is_mut_struct_arg(f.args[j])
                 for fi in 0..f.args[j].struct_fields.len() {
@@ -4428,7 +4608,7 @@ priv fn gen_bindings_go(fns: Vec<BridgeFn>) -> str {
             has_res_str = true
         }
         for j in 0..fns[i].args.len() {
-            if is_abi_slice(fns[i].args[j].ty) {
+            if is_abi_slice(fns[i].args[j].ty) || is_struct_slice_arg(fns[i].args[j]) {
                 has_slices = true
             }
         }
@@ -4502,6 +4682,17 @@ priv fn gen_bindings_go(fns: Vec<BridgeFn>) -> str {
                     let ft = sfs[fi].ty
                     out.push_str(", ${x}_f${fi} ${abi_to_go_type(ft)}")
                     call.push_str(", C.${abi_to_go_ctype(ft)}(${x}_f${fi})")
+                }
+                continue
+            }
+            if is_struct_slice_arg(f.args[j]) {
+                for fi in 0..f.args[j].struct_fields.len() {
+                    if fi > 0 { out.push_str(", "); call.push_str(", ") }
+                    let ft = f.args[j].struct_fields[fi].ty
+                    let gty = abi_to_go_type(ft)
+                    let gcty = abi_to_go_ctype(ft)
+                    out.push_str("${x}_f${fi} []${gty}")
+                    call.push_str("func() *C.${gcty} { if len(${x}_f${fi})==0 { return new(C.${gcty}) }; return (*C.${gcty})(unsafe.Pointer(&${x}_f${fi}[0])) }(), C.size_t(len(${x}_f${fi}))")
                 }
                 continue
             }
@@ -5004,6 +5195,23 @@ priv fn gen_node_addon_c(fns: Vec<BridgeFn>) -> str {
                 for fi in 0..sfs.len() {
                     out.push_str("        { napi_value _fv; CHECK(napi_get_named_property(env,args[${j}],\"${sfs[fi].name}\",&_fv)==napi_ok);\n")
                     push_napi_read_scalar(mut out, sfs[fi].ty, "_fv", "x${j}_f${fi}")
+                    out.push_str("        }\n")
+                }
+                out.push_str("    }\n")
+                continue
+            }
+            if is_struct_slice_arg(f.args[j]) {
+                let sfs = f.args[j].struct_fields
+                out.push_str("    uint32_t x${j}_n=0;\n    CHECK(napi_get_array_length(env,args[${j}],&x${j}_n)==napi_ok);\n    if (x${j}_n>1024) x${j}_n=1024;\n")
+                for fi in 0..sfs.len() {
+                    if fi > 0 { call.push_str(", ") }
+                    out.push_str("    ${abi_to_go_ctype(sfs[fi].ty)} x${j}_f${fi}[1024];\n")
+                    call.push_str("x${j}_f${fi}, x${j}_n")
+                }
+                out.push_str("    for (uint32_t _si=0;_si<x${j}_n;_si++) {\n        napi_value _el; CHECK(napi_get_element(env,args[${j}],_si,&_el)==napi_ok);\n")
+                for fi in 0..sfs.len() {
+                    out.push_str("        { napi_value _fv; CHECK(napi_get_named_property(env,_el,\"${sfs[fi].name}\",&_fv)==napi_ok);\n")
+                    push_napi_read_scalar(mut out, sfs[fi].ty, "_fv", "x${j}_f${fi}[_si]")
                     out.push_str("        }\n")
                 }
                 out.push_str("    }\n")
@@ -5625,6 +5833,10 @@ priv fn gen_node_dts(fns: Vec<BridgeFn>) -> str {
             if is_opt_struct_arg(f.args[j]) {
                 push_dts_struct_type(mut out, f.args[j].struct_fields)
                 out.push_str(" | null")
+            } else if is_struct_slice_arg(f.args[j]) {
+                out.push_str("Array<")
+                push_dts_struct_type(mut out, f.args[j].struct_fields)
+                out.push_byte('>')
             } else if f.args[j].struct_fields.len() > 0 {
                 push_dts_struct_type(mut out, f.args[j].struct_fields)
             } else {
