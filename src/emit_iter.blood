@@ -31,6 +31,8 @@ priv enum IterSrcKind {
     Lines
     Split { sep: u32 }
     SplitInclusive { sep: u32 }
+    SplitTerminator { sep: u32 }
+    SplitN { count: u32, sep: u32 }
     RSplit { sep: u32 }
     SplitWhitespace
     Chunks { size: u32, exact: bool }
@@ -117,7 +119,7 @@ priv fn is_iter_chain_expr(ast: Ast, expr_id: u32) -> bool {
                 let m = span_str(ast.src, msp)
                 return match m {
                     "iter" | "into_iter" | "iter_mut" | "bytes" | "chars" | "char_indices"
-                    | "lines" | "split" | "split_inclusive" | "rsplit" | "split_whitespace" | "split_ascii_whitespace" | "chunks" | "chunks_mut" | "chunks_exact" | "chunks_exact_mut" | "rchunks" | "rchunks_exact" | "windows"
+                    | "lines" | "split" | "split_inclusive" | "split_terminator" | "splitn" | "rsplit" | "split_whitespace" | "split_ascii_whitespace" | "chunks" | "chunks_mut" | "chunks_exact" | "chunks_exact_mut" | "rchunks" | "rchunks_exact" | "windows"
                     | "keys" | "into_keys" | "values" | "into_values"
                     | "copied" | "cloned" | "by_ref" | "fuse"
                     | "filter" | "filter_map" | "map_while" | "flat_map" | "flatten" | "scan" | "inspect" | "map" | "enumerate"
@@ -657,6 +659,16 @@ priv fn collect_iter_chain(ast: Ast, start_expr: u32) -> (bool, u32, IterSrcKind
                 } else if m == "split_inclusive" && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
                     source_expr = next_recv
                     src_kind = .SplitInclusive { sep: ast.id_pool[margs.start.to_u64()] }
+                    found_source = true
+                    break
+                } else if m == "split_terminator" && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
+                    source_expr = next_recv
+                    src_kind = .SplitTerminator { sep: ast.id_pool[margs.start.to_u64()] }
+                    found_source = true
+                    break
+                } else if m == "splitn" && margs.len == 2 && (margs.start + 1).to_u64() < ast.id_pool.len() {
+                    source_expr = next_recv
+                    src_kind = .SplitN { count: ast.id_pool[margs.start.to_u64()], sep: ast.id_pool[(margs.start + 1).to_u64()] }
                     found_source = true
                     break
                 } else if m == "rsplit" && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
@@ -1775,6 +1787,16 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                 src_expr = receiver
                 matched_any = true
                 break
+            } else if m == "split_terminator" && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                src_kind = .SplitTerminator { sep: ast.id_pool[args.start.to_u64()] }
+                src_expr = receiver
+                matched_any = true
+                break
+            } else if m == "splitn" && args.len == 2 && (args.start + 1).to_u64() < ast.id_pool.len() {
+                src_kind = .SplitN { count: ast.id_pool[args.start.to_u64()], sep: ast.id_pool[(args.start + 1).to_u64()] }
+                src_expr = receiver
+                matched_any = true
+                break
             } else if m == "rsplit" && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
                 src_kind = .RSplit { sep: ast.id_pool[args.start.to_u64()] }
                 src_expr = receiver
@@ -1893,6 +1915,47 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
         }
     }
 
+    // Native Blood in-place mutable iteration: `for (i, x) in xs.iter_mut().enumerate()` -> `let _e: u64 = 0; for x in mut xs { let i = _e; _e += 1; ... }`
+    if is_iter_mut && has_enum && for_stages_rev.len() == 1 && for_stages_rev[0] is .Enumerate && !has_rev && !has_take && !has_skip && !has_step && !has_chain && !has_zip && (src_kind is .Normal) && pat != NO_ID && pat.to_u64() < ast.pats.len() {
+        if ast.pats[pat.to_u64()].kind is .Tuple { elems } && elems.len == 2 && elems.start.to_u64() < ast.id_pool.len() && (elems.start + 1).to_u64() < ast.id_pool.len() {
+            let p0 = ast.id_pool[elems.start.to_u64()]
+            let p1 = ast.id_pool[(elems.start + 1).to_u64()]
+            let ev = ctx.fresh_tmp("fmeidx")
+            ctx.out.push_str("{\n")
+            ctx.indent += 1
+            ctx.push_line("let ${ev}: u64 = 0")
+            ctx.write_indent()
+            ctx.out.push_str("for ")
+            emit_pat(mut ctx, ast, sema, p1)
+            ctx.out.push_str(" in mut ")
+            emit_expr(mut ctx, ast, sema, src_expr)
+            ctx.out.push_str(" {\n")
+            ctx.indent += 1
+            ctx.write_indent()
+            ctx.out.push_str("let ")
+            emit_pat(mut ctx, ast, sema, p0)
+            ctx.out.push_str(" = ${ev}\n")
+            ctx.push_line("${ev} += 1")
+            let pbinds: Vec<str> = []
+            collect_pat_bindings(ast, pat, mut pbinds)
+            let saved_locals = if pbinds.len() > 0 { clone_locals_map(ctx.locals) } else { Map.new<str, str>() }
+            if pbinds.len() > 0 {
+                insert_pat_locals(mut ctx, pbinds)
+                if p0 != NO_ID && p0.to_u64() < ast.pats.len() && ast.pats[p0.to_u64()].kind is .Ident { name, is_mut: _, is_ref: _, subpat: _ } {
+                    ctx.locals.insert(escape_blood_ident(span_str(ast.src, name)), "u64")
+                }
+            }
+            emit_block_contents(mut ctx, ast, sema, body)
+            if pbinds.len() > 0 { ctx.locals = saved_locals }
+            ctx.indent -= 1
+            ctx.push_line("}")
+            ctx.indent -= 1
+            ctx.write_indent()
+            ctx.out.push_byte('}')
+            return true
+        }
+    }
+
     // Native Blood in-place mutable iteration: `for x in xs.iter_mut()` -> `for x in mut xs`
     if is_iter_mut && !has_enum && !has_rev && !has_take && !has_skip && !has_step && !has_chain && !has_zip && !has_pred && (src_kind is .Normal) {
         ctx.out.push_str("for ")
@@ -1925,7 +1988,7 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
     if has_step && src_is_range && !has_enum && !has_rev && !has_skip && !has_take && !has_chain && !has_zip && !has_pred {
         return false
     }
-    let wrap_block = has_enum || has_rev || has_take || has_skip || has_step || has_chain || has_zip || has_pred || src_is_range || (src_kind is .Chunks { .. }) || (src_kind is .RChunks { .. }) || (src_kind is .Windows { .. }) || (src_kind is .CharIndices) || (src_kind is .SplitWhitespace) || (src_kind is .SplitInclusive { .. }) || (src_kind is .RSplit { .. }) || (src_kind is .Once { .. }) || (src_kind is .Repeat { .. }) || (src_kind is .Successors { .. }) || (src_kind is .RepeatWith { .. }) || (src_kind is .FromFn { .. })
+    let wrap_block = has_enum || has_rev || has_take || has_skip || has_step || has_chain || has_zip || has_pred || src_is_range || (src_kind is .Chunks { .. }) || (src_kind is .RChunks { .. }) || (src_kind is .Windows { .. }) || (src_kind is .CharIndices) || (src_kind is .SplitWhitespace) || (src_kind is .SplitInclusive { .. }) || (src_kind is .SplitTerminator { .. }) || (src_kind is .SplitN { .. }) || (src_kind is .RSplit { .. }) || (src_kind is .Once { .. }) || (src_kind is .Repeat { .. }) || (src_kind is .Successors { .. }) || (src_kind is .RepeatWith { .. }) || (src_kind is .FromFn { .. })
     if wrap_block {
         ctx.out.push_str("{\n")
         ctx.indent += 1
@@ -2292,6 +2355,55 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
             ctx.push_line("let ${sihit} = ${sis}.find_from(${sisep}, ${sipos}) catch { NotFound => ${sis}.len() }")
             ctx.push_line("let ${elem} = if ${sihit} < ${sis}.len() && !${sisep}.is_empty() { let ${siend} = ${sihit} + ${sisep}.len(); let _sp = ${sis}[${sipos}..${siend}]; ${sipos} = ${siend}; _sp } else { let _sp = ${sis}[${sipos}..${sis}.len()]; _si_done = true; _sp }")
         }
+        .SplitTerminator { sep } => {
+            let sts = ctx.fresh_tmp("fsts")
+            let stsep = ctx.fresh_tmp("fstsep")
+            let stpos = ctx.fresh_tmp("fstpos")
+            let sthit = ctx.fresh_tmp("fsthit")
+            ctx.write_indent()
+            ctx.out.push_str("let ${sts} = ")
+            emit_expr(mut ctx, ast, sema, src_expr)
+            ctx.out.push_byte('\n')
+            ctx.write_indent()
+            ctx.out.push_str("let ${stsep} = ")
+            emit_split_sep_expr(mut ctx, ast, sema, sep)
+            ctx.out.push_byte('\n')
+            ctx.push_line("let ${stpos}: u64 = 0")
+            ctx.push_line("while ${stpos} < ${sts}.len() {")
+            ctx.indent += 1
+            ctx.push_line("let ${sthit} = ${sts}.find_from(${stsep}, ${stpos}) catch { NotFound => ${sts}.len() }")
+            ctx.push_line("let ${elem} = ${sts}[${stpos}..${sthit}]")
+            ctx.push_line("${stpos} = if ${sthit} < ${sts}.len() && !${stsep}.is_empty() { ${sthit} + ${stsep}.len() } else { ${sts}.len() }")
+        }
+        .SplitN { count, sep } => {
+            let sns = ctx.fresh_tmp("fsns")
+            let snsep = ctx.fresh_tmp("fsnsep")
+            let snrem = ctx.fresh_tmp("fsnrem")
+            let snpos = ctx.fresh_tmp("fsnpos")
+            let sndone = ctx.fresh_tmp("fsndone")
+            let snlast = ctx.fresh_tmp("fsnlast")
+            let snhit = ctx.fresh_tmp("fsnhit")
+            ctx.write_indent()
+            ctx.out.push_str("let ${sns} = ")
+            emit_expr(mut ctx, ast, sema, src_expr)
+            ctx.out.push_byte('\n')
+            ctx.write_indent()
+            ctx.out.push_str("let ${snsep} = ")
+            emit_split_sep_expr(mut ctx, ast, sema, sep)
+            ctx.out.push_byte('\n')
+            ctx.write_indent()
+            ctx.out.push_str("let ${snrem}: u64 = ")
+            emit_expr(mut ctx, ast, sema, count)
+            ctx.out.push_byte('\n')
+            ctx.push_line("let ${snpos}: u64 = 0")
+            ctx.push_line("let ${sndone} = ${snrem} == 0")
+            ctx.push_line("while !${sndone} {")
+            ctx.indent += 1
+            ctx.push_line("let ${snlast} = ${snrem} == 1")
+            ctx.push_line("let ${snhit} = if ${snlast} { ${sns}.len() } else { ${sns}.find_from(${snsep}, ${snpos}) catch { NotFound => ${sns}.len() } }")
+            ctx.push_line("let ${elem} = ${sns}[${snpos}..${snhit}]")
+            ctx.push_line("if ${snlast} || ${snhit} >= ${sns}.len() || ${snsep}.is_empty() { ${sndone} = true } else { ${snpos} = ${snhit} + ${snsep}.len(); ${snrem} -= 1 }")
+        }
         .RSplit { sep } => {
             let rsv = ctx.fresh_tmp("frsv")
             let rri = ctx.fresh_tmp("frri")
@@ -2472,7 +2584,58 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
     }
 
     let direct_zip_bind = false
-    if has_zip && fzip_vars.len() == 1 && !has_pred && !has_step && pat != NO_ID && pat.to_u64() < ast.pats.len() {
+    let direct_enum_zip_bind = false
+    if has_zip && fzip_vars.len() == 1 && !has_step && for_stages_rev.len() == 1 && for_stages_rev[0] is .Enumerate && pat != NO_ID && pat.to_u64() < ast.pats.len() {
+        if ast.pats[pat.to_u64()].kind is .Tuple { elems } && elems.len == 2 && elems.start.to_u64() < ast.id_pool.len() && (elems.start + 1).to_u64() < ast.id_pool.len() {
+            let p_idx = ast.id_pool[elems.start.to_u64()]
+            let p_pair = ast.id_pool[(elems.start + 1).to_u64()]
+            if p_pair != NO_ID && p_pair.to_u64() < ast.pats.len() && ast.pats[p_pair.to_u64()].kind is .Tuple { elems: inner } && inner.len == 2 && inner.start.to_u64() < ast.id_pool.len() && (inner.start + 1).to_u64() < ast.id_pool.len() {
+                let zv = fzip_vars[0]
+                let ziv = fzip_idx_vars[0]
+                let zev = fzip_end_vars[0]
+                let ev = f_en_vars[0]
+                let pa = ast.id_pool[inner.start.to_u64()]
+                let pb = ast.id_pool[(inner.start + 1).to_u64()]
+                if fzip_is_range[0] {
+                    let cmp = if fzip_is_incl[0] { "<=" } else { "<" }
+                    ctx.push_line("if !(${ziv} ${cmp} ${zev}) { break }")
+                    ctx.write_indent()
+                    ctx.out.push_str("let ")
+                    emit_pat(mut ctx, ast, sema, p_idx)
+                    ctx.out.push_str(" = ${ev}\n")
+                    ctx.push_line("${ev} += 1")
+                    ctx.write_indent()
+                    ctx.out.push_str("let ")
+                    emit_pat(mut ctx, ast, sema, pa)
+                    ctx.out.push_str(" = ${elem}\n")
+                    ctx.write_indent()
+                    ctx.out.push_str("let ")
+                    emit_pat(mut ctx, ast, sema, pb)
+                    ctx.out.push_str(" = ${ziv}\n")
+                    ctx.push_line("${ziv} += 1")
+                } else {
+                    ctx.push_line("if ${ziv} >= ${zv}.len() { break }")
+                    ctx.write_indent()
+                    ctx.out.push_str("let ")
+                    emit_pat(mut ctx, ast, sema, p_idx)
+                    ctx.out.push_str(" = ${ev}\n")
+                    ctx.push_line("${ev} += 1")
+                    ctx.write_indent()
+                    ctx.out.push_str("let ")
+                    emit_pat(mut ctx, ast, sema, pa)
+                    ctx.out.push_str(" = ${elem}\n")
+                    ctx.write_indent()
+                    ctx.out.push_str("let ")
+                    emit_pat(mut ctx, ast, sema, pb)
+                    ctx.out.push_str(" = ${zv}[${ziv}]\n")
+                    ctx.push_line("${ziv} += 1")
+                }
+                direct_zip_bind = true
+                direct_enum_zip_bind = true
+            }
+        }
+    }
+    if !direct_zip_bind && has_zip && fzip_vars.len() == 1 && !has_pred && !has_step && pat != NO_ID && pat.to_u64() < ast.pats.len() {
         if ast.pats[pat.to_u64()].kind is .Tuple { elems } && elems.len == 2 && elems.start.to_u64() < ast.id_pool.len() && (elems.start + 1).to_u64() < ast.id_pool.len() {
             let zv = fzip_vars[0]
             let ziv = fzip_idx_vars[0]
@@ -2543,6 +2706,10 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
         pi -= 1
         match for_stages_rev[pi] {
             .Enumerate => {
+                if direct_enum_zip_bind && pi == 0 {
+                    direct_enum_bind = true
+                    continue
+                }
                 let ev = f_en_vars[f_en_pos]
                 f_en_pos += 1
                 if pi == 0 && !direct_zip_bind && pat != NO_ID && pat.to_u64() < ast.pats.len() {
@@ -2554,10 +2721,14 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                         emit_pat(mut ctx, ast, sema, p0)
                         ctx.out.push_str(" = ${ev}\n")
                         ctx.push_line("${ev} += 1")
-                        ctx.write_indent()
-                        ctx.out.push_str("let ")
-                        emit_pat(mut ctx, ast, sema, p1)
-                        ctx.out.push_str(" = ${elem}\n")
+                        if p1 != NO_ID && p1.to_u64() < ast.pats.len() && ast.pats[p1.to_u64()].kind is .Slice { elems: se } {
+                            emit_slice_pat_binds(mut ctx, ast, sema, se, elem)
+                        } else {
+                            ctx.write_indent()
+                            ctx.out.push_str("let ")
+                            emit_pat(mut ctx, ast, sema, p1)
+                            ctx.out.push_str(" = ${elem}\n")
+                        }
                         direct_enum_bind = true
                         continue
                     }
@@ -2924,7 +3095,7 @@ priv fn infer_chain_elem_ty(ast: Ast, sema: SemaResult, locals: Map<str, str>, c
         .Chars => "u32"
         .Bytes => "u8"
         .CharIndices => "(u64, u32)"
-        .Lines | .Split { sep: _ } | .SplitInclusive { sep: _ } | .RSplit { sep: _ } | .SplitWhitespace => "str"
+        .Lines | .Split { sep: _ } | .SplitInclusive { sep: _ } | .SplitTerminator { sep: _ } | .SplitN { count: _, sep: _ } | .RSplit { sep: _ } | .SplitWhitespace => "str"
         .Chunks { size: _, exact: _ } | .RChunks { size: _, exact: _ } | .Windows { size: _ } | .Empty => ""
         .Once { val } | .Repeat { val } => infer_expr_type(ast, sema, locals, val)
         .Successors { init, next_fn: _ } => unwrap_result_or_option_inner(infer_expr_type(ast, sema, locals, init))
@@ -4084,6 +4255,53 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         ctx.indent += 1
         ctx.push_line("let ${sihit} = ${sis}.find_from(${sisep}, ${sipos}) catch { NotFound => ${sis}.len() }")
         ctx.push_line("let ${elem} = if ${sihit} < ${sis}.len() && !${sisep}.is_empty() { let ${siend} = ${sihit} + ${sisep}.len(); let _sp = ${sis}[${sipos}..${siend}]; ${sipos} = ${siend}; _sp } else { let _sp = ${sis}[${sipos}..${sis}.len()]; _si_done = true; _sp }")
+    } else if chain.src_kind is .SplitTerminator { sep } {
+        let sts = ctx.fresh_tmp("sts")
+        let stsep = ctx.fresh_tmp("stsep")
+        let stpos = ctx.fresh_tmp("stpos")
+        let sthit = ctx.fresh_tmp("sthit")
+        ctx.write_indent()
+        ctx.out.push_str("let ${sts} = ")
+        emit_expr(mut ctx, ast, sema, chain.source)
+        ctx.out.push_byte('\n')
+        ctx.write_indent()
+        ctx.out.push_str("let ${stsep} = ")
+        emit_split_sep_expr(mut ctx, ast, sema, sep)
+        ctx.out.push_byte('\n')
+        ctx.push_line("let ${stpos}: u64 = 0")
+        ctx.push_line("while ${stpos} < ${sts}.len() {")
+        ctx.indent += 1
+        ctx.push_line("let ${sthit} = ${sts}.find_from(${stsep}, ${stpos}) catch { NotFound => ${sts}.len() }")
+        ctx.push_line("let ${elem} = ${sts}[${stpos}..${sthit}]")
+        ctx.push_line("${stpos} = if ${sthit} < ${sts}.len() && !${stsep}.is_empty() { ${sthit} + ${stsep}.len() } else { ${sts}.len() }")
+    } else if chain.src_kind is .SplitN { count, sep } {
+        let sns = ctx.fresh_tmp("sns")
+        let snsep = ctx.fresh_tmp("snsep")
+        let snrem = ctx.fresh_tmp("snrem")
+        let snpos = ctx.fresh_tmp("snpos")
+        let sndone = ctx.fresh_tmp("sndone")
+        let snlast = ctx.fresh_tmp("snlast")
+        let snhit = ctx.fresh_tmp("snhit")
+        ctx.write_indent()
+        ctx.out.push_str("let ${sns} = ")
+        emit_expr(mut ctx, ast, sema, chain.source)
+        ctx.out.push_byte('\n')
+        ctx.write_indent()
+        ctx.out.push_str("let ${snsep} = ")
+        emit_split_sep_expr(mut ctx, ast, sema, sep)
+        ctx.out.push_byte('\n')
+        ctx.write_indent()
+        ctx.out.push_str("let ${snrem}: u64 = ")
+        emit_expr(mut ctx, ast, sema, count)
+        ctx.out.push_byte('\n')
+        ctx.push_line("let ${snpos}: u64 = 0")
+        ctx.push_line("let ${sndone} = ${snrem} == 0")
+        ctx.push_line("while !${sndone} {")
+        ctx.indent += 1
+        ctx.push_line("let ${snlast} = ${snrem} == 1")
+        ctx.push_line("let ${snhit} = if ${snlast} { ${sns}.len() } else { ${sns}.find_from(${snsep}, ${snpos}) catch { NotFound => ${sns}.len() } }")
+        ctx.push_line("let ${elem} = ${sns}[${snpos}..${snhit}]")
+        ctx.push_line("if ${snlast} || ${snhit} >= ${sns}.len() || ${snsep}.is_empty() { ${sndone} = true } else { ${snpos} = ${snhit} + ${snsep}.len(); ${snrem} -= 1 }")
     } else if chain.src_kind is .RSplit { sep } {
         let rsv = ctx.fresh_tmp("rsv")
         let rri = ctx.fresh_tmp("rri")
@@ -7136,5 +7354,70 @@ test "iter wave43d slice for-pat adapters enumerate and macro trailing/nested re
     assert(!out.code.contains(".enumerate("))
     provide { std.sys.Host } {
         check_iter_e2e("wave43d_slice_pat_enum_macros", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave44d enum slice enum zip iter_mut enum split_terminator splitn e2e" {
+    let src = """
+    pub fn enum_pairs(seeds: &[[i64; 2]]) -> i64 {
+        let mut s: i64 = 0;
+        for (i, [a, b]) in seeds.iter().enumerate() {
+            s += (i as i64) * 100 + a * 10 + b;
+        }
+        s
+    }
+
+    pub fn enum_zip_sum(xs: &[i64], ys: &[i64]) -> i64 {
+        let mut s: i64 = 0;
+        for (i, (a, b)) in xs.iter().zip(ys.iter()).enumerate() {
+            s += (i as i64) * 100 + a + b;
+        }
+        s
+    }
+
+    pub fn bump_with_idx(xs: &mut Vec<i64>) {
+        for (i, x) in xs.iter_mut().enumerate() {
+            *x += i as i64;
+        }
+    }
+
+    pub fn split_term_and_n(s: &str) -> (usize, usize, usize) {
+        let a = s.split_terminator(',').count();
+        let b = s.splitn(2, ',').count();
+        let mut c = 0usize;
+        for p in s.split_terminator(',') {
+            c += p.len();
+        }
+        (a, b, c)
+    }
+
+    #[test]
+    fn test_wave44d_runtime() {
+        let seeds: [[i64; 2]; 2] = [[1, 2], [3, 4]];
+        assert_eq!(enum_pairs(&seeds), 146);
+        let xs = [1i64, 2, 3];
+        let ys = [10i64, 20, 30];
+        assert_eq!(enum_zip_sum(&xs, &ys), 366);
+        let mut v: Vec<i64> = Vec::new();
+        v.push(10);
+        v.push(20);
+        v.push(30);
+        bump_with_idx(&mut v);
+        assert_eq!(v[0], 10);
+        assert_eq!(v[1], 21);
+        assert_eq!(v[2], 32);
+        assert_eq!(split_term_and_n("a,bb,ccc,"), (3, 2, 6));
+        assert_eq!(split_term_and_n(""), (0, 1, 0));
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(!out.code.contains(".split_terminator("))
+    assert(!out.code.contains(".splitn("))
+    assert(!out.code.contains(".zip("))
+    assert(!out.code.contains(".enumerate("))
+    let mp = parse_rust("macro_rules! byte_map { ($$($$p:pat_param)|+) => {{ $$(matches!(1u8, $$p))|+ }}; }")
+    assert(mp.parse_errors.is_empty())
+    provide { std.sys.Host } {
+        check_iter_e2e("wave44d_combos_splits", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }
