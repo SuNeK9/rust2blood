@@ -5689,3 +5689,50 @@ test "emit wave 37a buffer copy_from_slice as_ptr add is_ascii owned slice presc
     assert out.code.contains("Disp { input: input.to_vec() }")
     assert out.code.contains("let e = e; ")
 }
+
+test "emit and e2e blood check wave 38a read_volatile transmute extend struct self wild array bitand" {
+    let src = """
+    #[derive(Copy, Clone)]
+    pub struct Choice(pub u8);
+
+    impl core::ops::BitAnd for Choice {
+        type Output = Choice;
+        fn bitand(self, rhs: Choice) -> Choice {
+            Choice(self.0 & rhs.0)
+        }
+    }
+
+    pub fn and_choice(mut a: Choice, b: Choice) -> Choice {
+        a = a & b;
+        a
+    }
+
+    pub fn read_vol(x: u8) -> u8 {
+        unsafe { core::ptr::read_volatile(&x) }
+    }
+
+    pub fn static_chk() {
+        let _ = core::mem::transmute;
+    }
+
+    pub struct Enc {
+        pub tbl: [u8; 4],
+    }
+
+    impl Enc {
+        pub fn new() -> Self {
+            Self { tbl: [255u8; _] }
+        }
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("a.bitand(b)")
+    assert !out.code.contains("core.ptr.read_volatile")
+    assert !out.code.contains("mem.transmute")
+    assert out.code.contains("Vec.filled(4, 255u8)")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave38a_subtle_pe_base32", src)?
+    }
+}

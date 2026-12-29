@@ -1965,6 +1965,10 @@ priv fn emit_path(mut ctx: EmitCtx, sema: SemaResult, raw: str) {
         ctx.out.push_str(mod_resolved)
         return
     }
+    if raw == "mem::transmute" || raw == "core::mem::transmute" || raw == "std::mem::transmute" {
+        ctx.out.push_str("()")
+        return
+    }
     if raw.starts_with("self::") || raw.starts_with("super::") {
         emit_path(mut ctx, sema, strip_rel_mod_prefix(raw))
         return
@@ -2475,6 +2479,29 @@ priv fn emit_binary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: BinOp, lhs
         .AddAssign | .SubAssign | .MulAssign | .DivAssign | .RemAssign
         | .BitAndAssign | .BitOrAssign | .BitXorAssign | .ShlAssign | .ShrAssign => true
         _ => false
+    }
+    if !is_compound {
+        let bin_method = match op {
+            .BitAnd => "bitand"
+            .BitOr => "bitor"
+            .BitXor => "bitxor"
+            _ => ""
+        }
+        if !bin_method.is_empty() {
+            let lhs_ty = strip_generic_args(infer_expr_type(ast, sema, ctx.locals, lhs))
+            if !lhs_ty.is_empty() && sema.structs.contains_str(lhs_ty) {
+                let mk = "${lhs_ty}.${bin_method}"
+                if sema.method_sigs.contains_str(mk) {
+                    emit_expr(mut ctx, ast, sema, lhs)
+                    ctx.out.push_byte('.')
+                    ctx.out.push_str(bin_method)
+                    ctx.out.push_byte('(')
+                    emit_expr(mut ctx, ast, sema, rhs)
+                    ctx.out.push_byte(')')
+                    return
+                }
+            }
+        }
     }
     // Lower compound assignment on user structs implementing std::ops::*Assign (`U32X4 += val` -> `U32X4.add_assign(val)`).
     if is_compound {
@@ -3278,6 +3305,12 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
             }
             ctx.out.push_str("()")
             return
+        }
+        "ptr::read_volatile" | "std::ptr::read_volatile" | "core::ptr::read_volatile" => {
+            if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
+                return
+            }
         }
         "MaybeUninit::uninit" | "std::mem::MaybeUninit::uninit" | "core::mem::MaybeUninit::uninit"
         | "mem::MaybeUninit::uninit" => {
@@ -6124,10 +6157,14 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
         "extend" => {
             if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
                 let it = ctx.fresh_tmp("ext")
+                let ea = ast.id_pool[args.start.to_u64()]
+                let wrap_struct = ea != NO_ID && ea.to_u64() < ast.exprs.len() && ast.exprs[ea.to_u64()].kind is .StructLit { .. }
                 ctx.out.push_str("for ")
                 ctx.out.push_str(it)
                 ctx.out.push_str(" in ")
-                emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
+                if wrap_struct { ctx.out.push_byte('(') }
+                emit_expr(mut ctx, ast, sema, ea)
+                if wrap_struct { ctx.out.push_byte(')') }
                 ctx.out.push_str(" { ")
                 emit_expr(mut ctx, ast, sema, receiver)
                 ctx.out.push_str(".push(")
@@ -6740,6 +6777,9 @@ priv fn emit_struct_lit(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, path: Span
         }
     }
     let sname_lit = strip_generic_args(last_path_segment(praw.replace("::", ".")))
+    if sname_lit == "Self" && !ctx.current_self_ty.is_empty() {
+        sname_lit = strip_generic_args(ctx.current_self_ty.clone())
+    }
     ctx.out.push_str(" { ")
     for i in 0..fields.len {
         if i > 0 {
@@ -6760,7 +6800,42 @@ priv fn emit_struct_lit(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, path: Span
         ctx.out.push_str(fname)
         if !fi.shorthand {
             ctx.out.push_str(": ")
-            emit_expr(mut ctx, ast, sema, fi.value)
+            let handled_wild_arr = false
+            if fi.value != NO_ID && fi.value.to_u64() < ast.exprs.len() {
+                if ast.exprs[fi.value.to_u64()].kind is .ArrayRepeat { val: ar_val, count: ar_cnt } && ar_cnt != NO_ID && ar_cnt.to_u64() < ast.exprs.len() {
+                    if ast.exprs[ar_cnt.to_u64()].kind is .Path { path: cp_w, .. } && span_str(ast.src, cp_w) == "_" {
+                        for si_w in 0..ast.structs.len() {
+                            let sd_w = ast.structs[si_w]
+                            if escape_blood_ident(span_str(ast.src, sd_w.name)) == sname_lit {
+                                for ffi_w in 0..sd_w.fields.len {
+                                    let ffidx = (sd_w.fields.start + ffi_w).to_u64()
+                                    if ffidx < ast.id_pool.len() {
+                                        let ffid = ast.id_pool[ffidx]
+                                        if ffid.to_u64() < ast.fields.len() {
+                                            let ff_w = ast.fields[ffid.to_u64()]
+                                            if escape_blood_ident(span_str(ast.src, ff_w.name)) == fname && ff_w.ty != NO_ID && ff_w.ty.to_u64() < ast.tys.len() {
+                                                if ast.tys[ff_w.ty.to_u64()].kind is .Array { elem: _, len_expr: al_id } && al_id != NO_ID {
+                                                    ctx.out.push_str("Vec.filled(")
+                                                    emit_expr(mut ctx, ast, sema, al_id)
+                                                    ctx.out.push_str(", ")
+                                                    emit_expr(mut ctx, ast, sema, ar_val)
+                                                    ctx.out.push_byte(')')
+                                                    handled_wild_arr = true
+                                                    break
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            if !handled_wild_arr {
+                emit_expr(mut ctx, ast, sema, fi.value)
+            }
             if needs_owned_vec && !infer_expr_type(ast, sema, ctx.locals, fi.value).starts_with("Vec<") {
                 ctx.out.push_str(".to_vec()")
             }
