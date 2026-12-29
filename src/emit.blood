@@ -3004,15 +3004,51 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
         }
     }
     let trait_base = strip_self_prefix(strip_generic_args(trait_raw))
+    let trait_impl_hdr = trait_base.clone()
     let matched_trait_idx: u64 = 999999
     if !trait_base.is_empty() && !ctx.is_foreign_impl && imp.generics.len == 0 && is_simple_blood_ident(target_base) && !is_builtin_prelude_owner(target_base) && !is_rust_only_std_bound(trait_base) {
         let has_assocs = ctx.trait_assocs_map.contains_str(trait_base)
         if !has_assocs {
             for ti in 0..ast.traits.len() {
                 let tr = ast.traits[ti]
-                if escape_blood_ident(span_str(ast.src, tr.name)) == trait_base && tr.generics.len == 0 {
-                    matched_trait_idx = ti
-                    break
+                if escape_blood_ident(span_str(ast.src, tr.name)) == trait_base {
+                    if tr.generics.len == 0 {
+                        matched_trait_idx = ti
+                        break
+                    } else if tr.generics.len == 1 {
+                        let t_args_s = ""
+                        if trait_raw.contains("<") {
+                            t_args_s = trait_raw.clone()
+                        } else if imp.trait_path.end < imp.span.end && imp.span.end.to_u64() <= ast.src.len() {
+                            let after_tp: view str = ast.src[imp.trait_path.end.to_u64()..imp.span.end.to_u64()]
+                            let at_t = after_tp.trim_start()
+                            if at_t.starts_with("<") {
+                                let depth_a: i64 = 0
+                                let end_a: u64 = 0
+                                for ai in 0..at_t.len() {
+                                    let b = at_t.byte(ai)
+                                    if b == '<' { depth_a += 1 }
+                                    else if b == '>' {
+                                        depth_a -= 1
+                                        if depth_a == 0 {
+                                            end_a = ai + 1
+                                            break
+                                        }
+                                    }
+                                }
+                                if end_a > 1 {
+                                    let ga_v: view str = at_t[0..end_a]
+                                    t_args_s = "${trait_raw}${ga_v}"
+                                }
+                            }
+                        }
+                        if t_args_s.contains("<") && !t_args_s.contains("'") && !t_args_s.contains("&") && !t_args_s.contains("(") {
+                            let norm_t = strip_self_prefix(t_args_s).replace("<usize>", "<u64>").replace("<isize>", "<i64>").replace("<usize,", "<u64,").replace("<isize,", "<i64,")
+                            trait_impl_hdr = norm_t
+                            matched_trait_idx = ti
+                            break
+                        }
+                    }
                 }
             }
         }
@@ -3039,7 +3075,7 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
         }
         ctx.write_indent()
         ctx.out.push_str("impl ")
-        ctx.out.push_str(trait_base)
+        ctx.out.push_str(trait_impl_hdr)
         ctx.out.push_str(" for ")
         ctx.out.push_str(target_ty)
         ctx.out.push_str(" {\n")
@@ -6526,6 +6562,27 @@ pub fn transpile_parsed_with_ctx(mut ctx: EmitCtx, ast: Ast, sema: SemaResult) -
                         if !cname.is_empty() && cname != "_" {
                             let _ = ctx.seen_const_names.insert(cname.clone())
                             let _ = ctx.local_consts.insert(cname)
+                        }
+                    }
+                }
+                .Struct(sid) => {
+                    if sid.to_u64() < ast.structs.len() {
+                        let sd = ast.structs[sid.to_u64()]
+                        let sbname = escape_blood_ident(span_str(ast.src, sd.name))
+                        for fi in 0..sd.fields.len {
+                            let fidx = (sd.fields.start + fi).to_u64()
+                            if fidx < ast.id_pool.len() {
+                                let fid = ast.id_pool[fidx]
+                                if fid.to_u64() < ast.fields.len() {
+                                    let ff = ast.fields[fid.to_u64()]
+                                    let fft = map_rust_type(ast, sema, ff.ty)
+                                    let fft_t = fft.trim()
+                                    if fft_t.starts_with("[") && fft_t.ends_with("]") && !fft_t.contains(";") {
+                                        let ffn = if !sd.is_tuple { escape_blood_ident(span_str(ast.src, ff.name)) } else { "f${fi}" }
+                                        let _ = ctx.owned_slice_fields.insert("${sbname}.${ffn}")
+                                    }
+                                }
+                            }
                         }
                     }
                 }

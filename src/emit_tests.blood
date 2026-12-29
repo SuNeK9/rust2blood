@@ -5632,3 +5632,60 @@ test "emit and e2e blood check wave 36a vec consts owned slice fields map_err tr
         check_emitted_pkg("wave36a_vec_const_owned_slice_map_err", src)?
     }
 }
+
+test "emit wave 37a buffer copy_from_slice as_ptr add is_ascii owned slice prescan map_err mut" {
+    let src = """
+    pub struct Buf {
+        pub ptr: [u8; 4],
+        pub len: usize,
+        pub offset: usize,
+    }
+
+    pub fn fill_buf(mut result: [u8; 4], off: usize, src: &[u8]) -> [u8; 4] {
+        let mut b = Buf { ptr: result, len: 4, offset: off };
+        let _ = b.len;
+        Buf { ptr: result, len: 4, offset: off }.copy_from_slice(src);
+        result
+    }
+
+    pub fn slice_after(input: &[u8], off: usize) -> *const u8 {
+        unsafe { input.as_ptr().add(off) }
+    }
+
+    pub fn ascii_ok(b: &[u8]) -> bool {
+        b.is_ascii()
+    }
+
+    pub fn make_disp(input: &[u8]) -> Disp<'_> {
+        Disp { input }
+    }
+
+    pub struct Disp<'a> {
+        input: &'a [u8],
+    }
+
+    #[derive(Copy, Clone)]
+    struct ErrPos { pos: usize }
+
+    fn fail_pos() -> Result<usize, ErrPos> {
+        Err(ErrPos { pos: 1 })
+    }
+
+    pub fn bump_err() -> Result<usize, ErrPos> {
+        let v = fail_pos().map_err(|mut e| {
+            e.pos += 2;
+            e
+        })?;
+        Ok(v)
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("result[(off) + _ci_")
+    assert !out.code.contains("Buf { ptr: result") || out.code.contains("let b = Buf { ptr: result")
+    assert out.code.contains("input[off..input.len()]")
+    assert out.code.contains(">= 128")
+    assert out.code.contains("Disp { input: input.to_vec() }")
+    assert out.code.contains("let e = e; ")
+}
