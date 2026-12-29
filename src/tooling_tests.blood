@@ -2588,3 +2588,20 @@ test "e2e wave 33b cross-file mut call arg rewrite" {
         assert rep.check_ok
     }
 }
+
+test "wave 37b fallback scan excludes cfg-disabled mod files" {
+    provide { std.sys.Host } {
+        let base = "/tmp/r2b_wave37b_cfg_mod_excl"
+        let src_dir = "${base}/src"
+        std.sys.Fs.make_dir_all(src_dir) catch { _ => {} }
+        std.sys.write_text("${base}/Cargo.toml", "[package]\nname = \"cfgexcl\"\nedition = \"2021\"\n[features]\nsmall = []\n") catch { _ => {} }
+        std.sys.write_text("${src_dir}/lib.rs", "#[cfg(not(feature = \"small\"))]\nmod full_tbl;\n#[cfg(feature = \"small\")]\nmod small_tbl;\npub fn get() -> u32 { full_tbl::VAL }\n") catch { _ => {} }
+        std.sys.write_text("${src_dir}/full_tbl.rs", "pub const VAL: u32 = 1;\n") catch { _ => {} }
+        std.sys.write_text("${src_dir}/small_tbl.rs", "pub const VAL: u32 = 2;\n") catch { _ => {} }
+        let dis = Set.new<str>()
+        let _ = dis.insert("small")
+        let (_, rels) = ws_discover_rs_files_ex(base, dis) catch { _ => { assert false; return } }
+        assert ws_contains(rels, "full_tbl.rs")
+        assert !ws_contains(rels, "small_tbl.rs")
+    }
+}
