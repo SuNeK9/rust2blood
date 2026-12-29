@@ -108,8 +108,56 @@ pub fn try_emit_iter_chain_typed(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, e
     if !is_iter_terminal(term) {
         return false
     }
+    let (found_source, source_expr, src_kind, stages) = collect_iter_chain(ast, receiver)
+    if !found_source || source_expr == NO_ID {
+        return false
+    }
+    let chain = IterChain {
+        source: source_expr
+        src_kind
+        stages
+        terminal: term
+        term_turbofish
+        term_args: args
+        target_ty: target_ty.clone()
+    }
+    emit_fused_iter_chain(mut ctx, ast, sema, chain)
+    true
+}
+
+pub fn try_emit_iter_let_init(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32, target_ty: str) -> bool {
+    if try_emit_iter_chain_typed(mut ctx, ast, sema, expr_id, target_ty) {
+        return true
+    }
+    let (found_source, source_expr, src_kind, stages) = collect_iter_chain(ast, expr_id)
+    if !found_source || source_expr == NO_ID || stages.is_empty() {
+        return false
+    }
+    let eff_ty = if !target_ty.is_empty() && target_ty != "_" {
+        target_ty.clone()
+    } else if src_kind is .Chars {
+        "Vec<u32>"
+    } else if src_kind is .Bytes {
+        "Vec<u8>"
+    } else {
+        ""
+    }
+    let chain = IterChain {
+        source: source_expr
+        src_kind
+        stages
+        terminal: "collect"
+        term_turbofish: empty_range()
+        term_args: empty_range()
+        target_ty: eff_ty
+    }
+    emit_fused_iter_chain(mut ctx, ast, sema, chain)
+    true
+}
+
+priv fn collect_iter_chain(ast: Ast, start_expr: u32) -> (bool, u32, IterSrcKind, Vec<IterStageKind>) {
     let stages_rev: Vec<IterStageKind> = []
-    let cur = receiver
+    let cur = start_expr
     let found_source = false
     let src_kind: IterSrcKind = .Normal
     let source_expr = NO_ID
@@ -223,28 +271,140 @@ pub fn try_emit_iter_chain_typed(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, e
         }
     }
 
-    if !found_source || source_expr == NO_ID {
-        return false
-    }
-
     let stages: Vec<IterStageKind> = []
     let i = stages_rev.len()
     while i > 0 {
         i -= 1
         stages.push(stages_rev[i])
     }
+    (found_source, source_expr, src_kind, stages)
+}
 
-    let chain = IterChain {
-        source: source_expr
-        src_kind
-        stages
-        terminal: term
-        term_turbofish
-        term_args: args
-        target_ty: target_ty.clone()
+priv fn int_lit_is_unsuffixed(ast: Ast, expr_id: u32) -> (bool, bool) {
+    let e_id = unwrap_parens_id(ast, expr_id)
+    if e_id == NO_ID || e_id.to_u64() >= ast.exprs.len() {
+        return (false, false)
     }
-    emit_fused_iter_chain(mut ctx, ast, sema, chain)
-    true
+    let is_neg = false
+    if ast.exprs[e_id.to_u64()].kind is .Unary { op, operand } && op is .Neg {
+        is_neg = true
+        e_id = unwrap_parens_id(ast, operand)
+        if e_id == NO_ID || e_id.to_u64() >= ast.exprs.len() {
+            return (false, false)
+        }
+    }
+    if ast.exprs[e_id.to_u64()].kind is .IntLit { span } {
+        let raw = span_str(ast.src, span)
+        if raw.contains("u") || raw.contains("i") {
+            return (false, false)
+        }
+        return (true, is_neg)
+    }
+    (false, false)
+}
+
+priv fn closure_first_param_is_wild(ast: Ast, closure_id: u32) -> bool {
+    if closure_id == NO_ID || closure_id.to_u64() >= ast.exprs.len() {
+        return false
+    }
+    if ast.exprs[closure_id.to_u64()].kind is .Closure { is_move: _, params, ret_ty: _, body: _ } {
+        if params.len == 0 || params.start.to_u64() >= ast.id_pool.len() {
+            return true
+        }
+        let pid = ast.id_pool[params.start.to_u64()].to_u64()
+        if pid >= ast.params.len() {
+            return false
+        }
+        let p = ast.params[pid]
+        if p.pat != NO_ID && p.pat.to_u64() < ast.pats.len() {
+            if ast.pats[p.pat.to_u64()].kind is .Wild {
+                return true
+            }
+        }
+        let raw = span_str(ast.src, p.name)
+        return raw == "_"
+    }
+    false
+}
+
+priv fn range_elem_ty_annot(ast: Ast, ctx: EmitCtx, lo: u32, hi: u32, chain: IterChain) -> str {
+    let (lo_ok, lo_neg) = int_lit_is_unsuffixed(ast, lo)
+    let (hi_ok, _) = int_lit_is_unsuffixed(ast, hi)
+    if !lo_ok || !hi_ok {
+        return ""
+    }
+    let elem_unused = false
+    let checked_consumer = false
+    for st in chain.stages {
+        match st {
+            .Rev | .Take { count: _ } | .Skip { count: _ } | .StepBy { step: _ } => continue
+            .Filter { closure } => {
+                elem_unused = closure_first_param_is_wild(ast, closure)
+                checked_consumer = true
+                break
+            }
+            .FilterMap { closure } => {
+                elem_unused = closure_first_param_is_wild(ast, closure)
+                checked_consumer = true
+                break
+            }
+            .FlatMap { closure } => {
+                elem_unused = closure_first_param_is_wild(ast, closure)
+                checked_consumer = true
+                break
+            }
+            .Map { closure } => {
+                elem_unused = closure_first_param_is_wild(ast, closure)
+                checked_consumer = true
+                break
+            }
+            _ => {
+                checked_consumer = true
+                break
+            }
+        }
+    }
+    if !checked_consumer {
+        if chain.terminal == "count" {
+            elem_unused = true
+        } else if chain.terminal == "for_each" && chain.term_args.len == 1 && chain.term_args.start.to_u64() < ast.id_pool.len() {
+            elem_unused = closure_first_param_is_wild(ast, ast.id_pool[chain.term_args.start.to_u64()])
+        }
+    }
+    if elem_unused {
+        return if lo_neg { ": i64" } else { ": u64" }
+    }
+    if chain.terminal == "sum" || chain.terminal == "product" {
+        match ctx.current_fn_ret {
+            "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" => return ": ${ctx.current_fn_ret}"
+            _ => {}
+        }
+    }
+    ""
+}
+
+priv fn unwrap_result_or_option_inner(ty: str) -> str {
+    let t = ty.trim()
+    if t.starts_with("Option<") && t.ends_with(">") && t.len() > 8 {
+        let inner: view str = t[7..(t.len() - 1)]
+        return inner.to_owned().trim()
+    }
+    if t.starts_with("Result<") && t.ends_with(">") && t.len() > 8 {
+        let body: view str = t[7..(t.len() - 1)]
+        let bs = body.to_owned()
+        let depth: u64 = 0
+        for i in 0..bs.len() {
+            let b = bs.byte(i)
+            if b == '<' || b == '(' { depth += 1 }
+            else if (b == '>' || b == ')') && depth > 0 { depth -= 1 }
+            else if b == ',' && depth == 0 {
+                let first: view str = bs[0..i]
+                return first.to_owned().trim()
+            }
+        }
+        return bs.trim()
+    }
+    ""
 }
 
 priv fn is_iter_terminal(m: str) -> bool {
@@ -790,6 +950,11 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             }
         } else if ctx.current_fn_ret.starts_with("Vec<") || ctx.current_fn_ret == "str" || ctx.current_fn_ret.starts_with("Set<") {
             collect_ty = ctx.current_fn_ret.clone()
+        } else {
+            let inner = unwrap_result_or_option_inner(ctx.current_fn_ret)
+            if inner.starts_with("Vec<") || inner.starts_with("Set<") || (inner == "str" && (source_is_chars || source_is_bytes)) {
+                collect_ty = inner
+            }
         }
     }
     let collect_is_str = chain.terminal == "collect" && collect_ty == "str"
@@ -1116,13 +1281,14 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         ctx.push_line("let ${elem} = ${wsv}[${wst}..${wiv}]")
     } else if has_rev && src_is_range {
         if ast.exprs[src_unwrap.to_u64()].kind is .Range { lo, hi, inclusive } {
+            let r_annot = range_elem_ty_annot(ast, ctx, lo, hi, chain)
             let lo_var = ctx.fresh_tmp("rlo")
             ctx.write_indent()
             ctx.out.push_str("let ${lo_var} = ")
             if lo != NO_ID { emit_expr(mut ctx, ast, sema, lo) } else { ctx.out.push_byte('0') }
             ctx.out.push_byte('\n')
             ctx.write_indent()
-            ctx.out.push_str("let ${elem} = ")
+            ctx.out.push_str("let ${elem}${r_annot} = ")
             if hi != NO_ID { emit_expr(mut ctx, ast, sema, hi) } else { ctx.out.push_byte('0') }
             ctx.out.push_byte('\n')
             if inclusive {
@@ -1164,10 +1330,12 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
     } else if src_is_range {
         if ast.exprs[src_unwrap.to_u64()].kind is .Range { lo, hi, inclusive } {
             range_mode = true
+            let r_annot = range_elem_ty_annot(ast, ctx, lo, hi, chain)
             range_hi_var = ctx.fresh_tmp("end")
             ctx.write_indent()
             ctx.out.push_str("let ")
             ctx.out.push_str(elem)
+            ctx.out.push_str(r_annot)
             ctx.out.push_str(" = ")
             if lo != NO_ID {
                 emit_expr(mut ctx, ast, sema, lo)
@@ -1430,6 +1598,10 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                 }
             } else if collect_is_set {
                 ctx.push_line("${acc}.insert(${cur_elem})")
+            } else if source_is_chars && collect_elem_ty == "u32" {
+                let cv = ctx.fresh_tmp("chv")
+                ctx.push_line("let ${cv}: u32 = ${cur_elem}")
+                ctx.push_line("${acc}.push(${cv})")
             } else {
                 ctx.push_line("${acc}.push(${cur_elem})")
             }
@@ -2370,5 +2542,56 @@ test "macro_expand wave3a repetition outer_sep and crate" {
             assert(exp.contains("let a = 1 + 2;"))
             assert(exp.contains("let b = 3 * 4;"))
         }
+    }
+}
+
+test "iter wave4a fnv repeat range elem typing caesar result str and let init e2e" {
+    let src = """
+    pub fn repeat_10(bytes: &[u8]) -> Vec<u8> {
+        (0..10).flat_map(|_| bytes.iter().copied()).collect()
+    }
+
+    pub fn repeat_5_rev(bytes: &[u8]) -> Vec<u8> {
+        (0..5).rev().flat_map(|_| bytes.iter().copied()).collect()
+    }
+
+    pub fn sum_ten() -> i32 {
+        (0..10).sum()
+    }
+
+    pub fn caesar_chars(text: &str) -> Result<String, &'static str> {
+        let result = text
+            .chars()
+            .map(|c| c)
+            .collect();
+        Ok(result)
+    }
+
+    pub fn opt_vec_chars(text: &str) -> Option<Vec<u32>> {
+        let out = text.chars().filter(|&c| c != ' ').collect();
+        Some(out)
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(out.code.contains(": u64 = 0"))
+    assert(out.code.contains("std.text.push_scalar(mut "))
+    assert(out.code.contains("= \"\""))
+    // Verify try_emit_iter_let_init materializes non-terminal iter chain cleanly
+    let let_ast = parse_rust("fn f(s: &str) { let chars = s.chars().filter(|&c| c >= 'a').map(|c| c); }")
+    let let_sema = analyze_ast(let_ast)
+    let let_ctx = EmitCtx.new(iter_test_opts())
+    let materialized = false
+    for si in 0..let_ast.stmts.len() {
+        if let_ast.stmts[si].kind is .Let { pat: _, ty: _, init, else_br: _ } && init != NO_ID {
+            materialized = try_emit_iter_let_init(mut let_ctx, let_ast, let_sema, init, "")
+        }
+    }
+    let let_emitted = let_ctx.out.to_str() catch { std.Malformed => { assert(false); "" } }
+    assert(materialized)
+    assert(let_emitted.contains("Vec<u32> = []"))
+    assert(!let_emitted.contains(".filter("))
+    assert(!let_emitted.contains(".map("))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave4a_fnv_caesar", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }
