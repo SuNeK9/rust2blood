@@ -1182,7 +1182,43 @@ priv fn emit_format_macro(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, args: Id
     emit_format_ids(mut ctx, ast, sema, ids)
 }
 
-priv fn format_named_captures_to_blood(fmt_raw: str) -> str {
+priv fn is_fmt_ident(s: str) -> bool {
+    if s.is_empty() { return false }
+    let c0 = s.byte(0)
+    if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_') {
+        return false
+    }
+    for j in 1..s.len() {
+        let c = s.byte(j)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_fmt_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for j in 0..s.len() {
+        let c = s.byte(j)
+        if c < '0' || c > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn split_fmt_target_spec(inner: str) -> (str, str) {
+    let colon = inner.find(":") catch { NotFound => inner.len() }
+    if colon < inner.len() {
+        let tv: view str = inner[0..colon]
+        let sv: view str = inner[(colon + 1)..inner.len()]
+        return (tv.to_owned().trim(), sv.to_owned())
+    }
+    (inner.trim(), "")
+}
+
+priv fn format_named_captures_to_blood(locals: Map<str, str>, fmt_raw: str) -> str {
     if !fmt_raw.contains("{") {
         return fmt_raw.clone()
     }
@@ -1228,24 +1264,12 @@ priv fn format_named_captures_to_blood(fmt_raw: str) -> str {
             }
             if close < n {
                 let inner_v: view str = fmt_raw[(i + 1)..close]
-                let inner = inner_v.to_owned()
-                let is_ident = !inner.is_empty() && (
-                    (inner.byte(0) >= 'a' && inner.byte(0) <= 'z')
-                    || (inner.byte(0) >= 'A' && inner.byte(0) <= 'Z')
-                    || inner.byte(0) == '_'
-                )
-                if is_ident {
-                    for j in 1..inner.len() {
-                        let c = inner.byte(j)
-                        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
-                            is_ident = false
-                            break
-                        }
-                    }
-                }
-                if is_ident {
+                let (target, spec) = split_fmt_target_spec(inner_v.to_owned())
+                if is_fmt_ident(target) {
+                    let t_ty = if locals.get_view(target) is .Some(tv) { tv.to_owned() } else { "" }
+                    let rendered = format_with_rust_spec(target, t_ty, spec)
                     out.push_str("$${")
-                    out.push_str(inner)
+                    out.push_str(rendered)
                     out.push_byte('}')
                     i = close + 1
                     continue
@@ -1324,7 +1348,7 @@ priv fn emit_format_ids(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ids: Vec<u
         if fmt_id.to_u64() < ast.exprs.len() && ast.exprs[fmt_id.to_u64()].kind is .StrLit { span, is_raw } {
             if !is_raw {
                 let raw = strip_str_continuations(span_str(ast.src, span))
-                ctx.out.push_str(format_named_captures_to_blood(raw))
+                ctx.out.push_str(format_named_captures_to_blood(ctx.locals, raw))
                 return
             }
         }
@@ -1369,30 +1393,45 @@ priv fn emit_format_ids(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ids: Vec<u
                     while close < len && fmt_raw.byte(close) != '}' {
                         close += 1
                     }
+                    let target = ""
                     let spec = ""
                     if close < len {
                         let inner_v: view str = fmt_raw[(i + 1)..close]
-                        let inner = inner_v.to_owned()
-                        let colon = inner.find(":") catch { NotFound => inner.len() }
-                        if colon < inner.len() {
-                            let sv: view str = inner[(colon + 1)..inner.len()]
-                            spec = sv.to_owned()
-                        }
+                        let (t_s, sp_s) = split_fmt_target_spec(inner_v.to_owned())
+                        target = t_s
+                        spec = sp_s
                     }
-                    if arg_idx < ids.len() {
-                        let arg_id = ids[arg_idx]
-                        let arg_ty = infer_expr_type(ast, sema, ctx.locals, arg_id)
-                        let tmp_buf = std.bytes.Bytes.with_capacity(32)
-                        let saved = std.mem.replace(mut ctx.out, tmp_buf)
-                        emit_expr(mut ctx, ast, sema, arg_id)
-                        let arg_str = ctx.out.to_str() catch { std.Malformed => "" }
-                        ctx.out = saved
-                        let rendered_arg = format_with_rust_spec(arg_str, arg_ty, spec)
+                    if is_fmt_ident(target) {
+                        let t_ty = if ctx.locals.get_view(target) is .Some(tv) { tv.to_owned() } else { "" }
+                        let rendered_arg = format_with_rust_spec(target, t_ty, spec)
                         out.push_byte('$')
                         out.push_byte('{')
                         out.push_str(rendered_arg)
                         out.push_byte('}')
-                        arg_idx += 1
+                    } else {
+                        let is_pos = is_fmt_digits(target)
+                        let pick_idx = if is_pos {
+                            1 + (std.num.parse_u64(target) catch { _ => arg_idx })
+                        } else {
+                            arg_idx
+                        }
+                        if pick_idx < ids.len() {
+                            let arg_id = ids[pick_idx]
+                            let arg_ty = infer_expr_type(ast, sema, ctx.locals, arg_id)
+                            let tmp_buf = std.bytes.Bytes.with_capacity(32)
+                            let saved = std.mem.replace(mut ctx.out, tmp_buf)
+                            emit_expr(mut ctx, ast, sema, arg_id)
+                            let arg_str = ctx.out.to_str() catch { std.Malformed => "" }
+                            ctx.out = saved
+                            let rendered_arg = format_with_rust_spec(arg_str, arg_ty, spec)
+                            out.push_byte('$')
+                            out.push_byte('{')
+                            out.push_str(rendered_arg)
+                            out.push_byte('}')
+                        }
+                        if !is_pos {
+                            arg_idx += 1
+                        }
                     }
                     i = if close < len { close + 1 } else { len }
                 } else {
