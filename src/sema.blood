@@ -2167,6 +2167,12 @@ priv fn infer_std_method_ret(recv_t: str, method: str) -> str {
         "is_ascii_alphabetic" => "bool"
         "is_ascii_alphanumeric" => "bool"
         "is_ascii_whitespace" => "bool"
+        "checked_add" | "checked_sub" | "checked_mul" | "checked_div" => {
+            if is_int_blood_type(recv_t) {
+                return format_generic_1("Option", recv_t)
+            }
+            ""
+        }
         "unwrap" => {
             if extract_generic_arg(recv_t, "Option<") is .Some(v) {
                 return v

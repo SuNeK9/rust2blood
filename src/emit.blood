@@ -139,6 +139,8 @@ pub struct EmitCtx {
     pub mut_slice_aliases: Map<str, (str, str)>
     pub shadowed_slice_params: Set<str>
     pub fn_call_arg_vars: Set<str>
+    pub trait_method_muts: Map<str, Vec<u32>>
+    pub fn_generic_bounds: Map<str, Vec<str>>
     pub in_trait_impl: bool
     pub opts: TranspileOptions
 }
@@ -503,6 +505,8 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         mut_slice_aliases: Map.new<str, (str, str)>()
         shadowed_slice_params: Set.new<str>()
         fn_call_arg_vars: Set.new<str>()
+        trait_method_muts: Map.new<str, Vec<u32>>()
+        fn_generic_bounds: Map.new<str, Vec<str>>()
         in_trait_impl: false
         opts: TranspileOptions {
             namespace_name: opts.namespace_name.clone()
@@ -577,6 +581,8 @@ pub fn EmitCtx.reset_for_file(mut ctx: EmitCtx) {
     ctx.mut_slice_aliases.clear()
     ctx.shadowed_slice_params.clear()
     ctx.fn_call_arg_vars.clear()
+    ctx.trait_method_muts.clear()
+    ctx.fn_generic_bounds.clear()
     ctx.in_trait_impl = false
     ctx.root_fn_ret_types.clear()
     ctx.local_closures.clear()
@@ -2380,6 +2386,39 @@ priv fn collect_same_file_trait_assocs(mut ctx: EmitCtx, ast: Ast) {
             ctx.trait_supers_map.insert(root.clone(), sup_acc)
         }
     }
+    for ti in 0..ast.traits.len() {
+        let tr = ast.traits[ti]
+        let tname = escape_blood_ident(span_str(ast.src, tr.name))
+        if tname.is_empty() { continue }
+        for ii in 0..tr.items.len {
+            let idx = (tr.items.start + ii).to_u64()
+            if idx >= ast.id_pool.len() { continue }
+            let iid = ast.id_pool[idx]
+            if iid.to_u64() >= ast.items.len() { continue }
+            if ast.items[iid.to_u64()].kind is .Fn(fid) && fid.to_u64() < ast.fns.len() {
+                let fd = ast.fns[fid.to_u64()]
+                let mname = escape_reserved_method(span_str(ast.src, fd.name))
+                let muts: Vec<u32> = []
+                let arg_pos: u32 = 0
+                for pi in 0..fd.params.len {
+                    let pidx = (fd.params.start + pi).to_u64()
+                    if pidx >= ast.id_pool.len() { continue }
+                    let pid = ast.id_pool[pidx]
+                    if pid.to_u64() >= ast.params.len() { continue }
+                    let p = ast.params[pid.to_u64()]
+                    if p.kind is .Normal {
+                        if is_param_mut(ast, p) {
+                            muts.push(arg_pos)
+                        }
+                        arg_pos += 1
+                    }
+                }
+                if !muts.is_empty() {
+                    ctx.trait_method_muts.insert("${tname}.${mname}", muts)
+                }
+            }
+        }
+    }
 }
 
 pub fn emit_trait_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, t_id: u32) {
@@ -3655,6 +3694,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     let saved_mut_slice_aliases = std.mem.replace(mut ctx.mut_slice_aliases, Map.new<str, (str, str)>())
     let saved_shadowed_slices = std.mem.replace(mut ctx.shadowed_slice_params, Set.new<str>())
     let saved_call_arg_vars = std.mem.replace(mut ctx.fn_call_arg_vars, Set.new<str>())
+    let saved_fn_gen_bounds = std.mem.replace(mut ctx.fn_generic_bounds, Map.new<str, Vec<str>>())
     ctx.in_test_fn = fn_d.derives.is_test
     ctx.current_fn_name = raw_name.clone()
     let saved_self_ident = ctx.self_ident.clone()
@@ -3821,7 +3861,28 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
                 let flat_b = flatten_bound_paths(ctx, no_self_b)
                 let qbound = strip_self_crate_prefix(ctx, qualify_dep_ident(ctx, flat_b).replace(" <", "<"))
                 if is_clean_blood_trait_bound(qbound) && qbound.contains("<") && !qbound.contains("+") {
-                    ctx.fn_param_bounds.insert(gname, strip_generic_args(qbound))
+                    ctx.fn_param_bounds.insert(gname.clone(), strip_generic_args(qbound.clone()))
+                }
+                let blist: Vec<str> = []
+                let bseen = Set.new<str>()
+                for bp in qbound.split("+") {
+                    let bbase = strip_generic_args(bp.trim())
+                    if !bbase.is_empty() && !bseen.contains(bbase) {
+                        let _ = bseen.insert(bbase.clone())
+                        blist.push(bbase.clone())
+                        if ctx.trait_supers_map.get_view(bbase) is .Some(slist) {
+                            for si in 0..slist.len() {
+                                let st = slist[si].clone()
+                                if !bseen.contains(st) {
+                                    let _ = bseen.insert(st.clone())
+                                    blist.push(st)
+                                }
+                            }
+                        }
+                    }
+                }
+                if !blist.is_empty() {
+                    ctx.fn_generic_bounds.insert(gname, blist)
                 }
             }
         }
@@ -3874,6 +3935,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
         ctx.mut_slice_aliases = saved_mut_slice_aliases
         ctx.shadowed_slice_params = saved_shadowed_slices
         ctx.fn_call_arg_vars = saved_call_arg_vars
+        ctx.fn_generic_bounds = saved_fn_gen_bounds
         ctx.self_ident = saved_self_ident
         return rep
     }
@@ -4059,6 +4121,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     ctx.mut_slice_aliases = saved_mut_slice_aliases
     ctx.shadowed_slice_params = saved_shadowed_slices
     ctx.fn_call_arg_vars = saved_call_arg_vars
+    ctx.fn_generic_bounds = saved_fn_gen_bounds
     ctx.self_ident = saved_self_ident
     FnReport {
         rust_name: raw_name

@@ -4618,3 +4618,34 @@ test "emit and e2e blood check wave 12a supertraits trait impls mut hoists shift
         check_emitted_pkg("wave12a_supertraits_impl_mut_slice", src)?
     }
 }
+
+test "emit and e2e blood check wave 13 mut ref arg not hoisted and checked ops" {
+    let src = """
+    fn mark(s: &mut [bool], n: usize) {
+        s[n] = false;
+    }
+
+    pub fn sieve_reuse(n: usize) -> Vec<bool> {
+        let mut sieve = vec![true; n + 1];
+        mark(&mut sieve, 0);
+        mark(&mut sieve, 1);
+        sieve
+    }
+
+    pub fn checked_math(a: u64, b: u64) -> Option<u64> {
+        let s = a.checked_add(b)?;
+        let d = s.checked_sub(1)?;
+        let m = d.checked_mul(2)?;
+        m.checked_div(b)
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert !out.code.contains("let _ma_")
+    assert out.code.contains("std.Overflow")
+    assert out.code.contains("std.DivByZero")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave13_mut_ref_and_checked_ops", src)?
+    }
+}
