@@ -498,6 +498,7 @@ pub fn ws_parse_unavailable_features(cargo_toml: str, avail_deps: Set<str>) -> S
 
 pub fn ws_parse_cargo_default_features(cargo_toml: str) -> Set<str> {
     let defaults = Set.new<str>()
+    let feat_edges = Map.new<str, Vec<str>>()
     let lines = cargo_toml.lines()
     let section = ""
     for line in lines {
@@ -510,30 +511,56 @@ pub fn ws_parse_cargo_default_features(cargo_toml: str) -> Set<str> {
         if section != "[features]" { continue }
         let eq = t.find("=") catch { NotFound { .. } => continue }
         let fname_v: view str = t[0..eq]
-        if fname_v.trim() != "default" { continue }
+        let fname = fname_v.trim()
+        if fname.is_empty() { continue }
         let rhs_v: view str = t[(eq + 1)..t.len()]
         let lb = rhs_v.find("[") catch { NotFound { .. } => continue }
         let scan_v: view str = rhs_v[(lb + 1)..rhs_v.len()]
         let scan = scan_v.to_owned()
+        let deps: Vec<str> = []
         let i: u64 = 0
         let sn = scan.len()
         while i < sn {
             let ch = scan.byte(i)
             if ch == ']' { break }
-            if ch == '"' {
+            if ch == '"' || ch == '\'' {
+                let q = ch
                 let j = i + 1
-                while j < sn && scan.byte(j) != '"' { j += 1 }
+                while j < sn && scan.byte(j) != q { j += 1 }
                 if j > i + 1 && j < sn {
                     let item_v: view str = scan[(i + 1)..j]
                     let item = item_v.trim()
-                    if !item.is_empty() {
-                        let _ = defaults.insert(item)
+                    if !item.is_empty() && !item.starts_with("dep:") && !item.contains("/") {
+                        deps.push(item)
                     }
                 }
                 i = j + 1
                 continue
             }
             i += 1
+        }
+        feat_edges.insert(fname, deps)
+    }
+    let stack: Vec<str> = []
+    if feat_edges.get_view("default") is .Some(root_deps) {
+        for ri in 0..root_deps.len() {
+            stack.push(root_deps[ri].clone())
+        }
+    }
+    let steps: u32 = 0
+    while !stack.is_empty() && steps < 256 {
+        steps += 1
+        let cur = stack.pop() catch { std.NotFound { .. } => break }
+        if cur.is_empty() || cur == "default" || defaults.contains(cur) {
+            continue
+        }
+        let _ = defaults.insert(cur.clone())
+        if feat_edges.get_view(cur) is .Some(next_deps) {
+            for ni in 0..next_deps.len() {
+                if !defaults.contains(next_deps[ni]) {
+                    stack.push(next_deps[ni].clone())
+                }
+            }
         }
     }
     defaults
@@ -1090,9 +1117,16 @@ priv fn ws_collect_disabled_mod_names(src: str, disabled: Set<str>, mut excluded
         let cfg_inner = ws_extract_cfg_inner(lines[i])
         if !cfg_inner.is_empty() && ws_cfg_refs_any_feature(cfg_inner) && !ws_eval_cfg_expr(cfg_inner, disabled) {
             let j = i + 1
+            let pending_path = ""
             while j < lines.len() {
                 let tj = lines[j].trim()
                 if tj.is_empty() || tj.starts_with("#[") || tj.starts_with("///") || tj.starts_with("//") {
+                    if tj.starts_with("#[") {
+                        let p = ws_extract_attr_path(tj)
+                        if !p.is_empty() {
+                            pending_path = p
+                        }
+                    }
                     j += 1
                     continue
                 }
@@ -1123,6 +1157,20 @@ priv fn ws_collect_disabled_mod_names(src: str, disabled: Set<str>, mut excluded
                     if cut > 0 {
                         let mnm_v: view str = tail[0..cut]
                         let _ = excluded.insert(mnm_v.trim())
+                        if !pending_path.is_empty() {
+                            let norm_p = pending_path.replace("\\", "/")
+                            if norm_p.ends_with(".rs") && norm_p.len() > 3 {
+                                let sl: u64 = 0
+                                for pi in 0..norm_p.len() {
+                                    if norm_p.byte(pi) == '/' { sl = pi + 1 }
+                                }
+                                let pstem_v: view str = norm_p[sl..(norm_p.len() - 3)]
+                                let pstem = pstem_v.trim()
+                                if !pstem.is_empty() && pstem != "mod" && pstem != "lib" && pstem != "main" {
+                                    let _ = excluded.insert(pstem)
+                                }
+                            }
+                        }
                     }
                 }
             }

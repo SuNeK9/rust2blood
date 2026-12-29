@@ -2605,3 +2605,29 @@ test "wave 37b fallback scan excludes cfg-disabled mod files" {
         assert !ws_contains(rels, "small_tbl.rs")
     }
 }
+
+test "wave 37c transitive default features and disabled path-attr mod exclusion" {
+    let toml = "[features]\ndefault = [\"std\"]\nstd = [\"alloc\", \"foo\"]\nfoo = [\"dep:bar\", \"baz\", \"other/feat\"]\nbaz = [\"std\"]\n"
+    let defs = ws_parse_cargo_default_features(toml)
+    assert defs.contains("std")
+    assert defs.contains("alloc")
+    assert defs.contains("foo")
+    assert defs.contains("baz")
+    assert !defs.contains("bar")
+    assert !defs.contains("other/feat")
+
+    provide { std.sys.Host } {
+        let base = "/tmp/r2b_wave37c_path_attr_mod"
+        let src_dir = "${base}/src"
+        std.sys.Fs.make_dir_all(src_dir) catch { _ => {} }
+        std.sys.write_text("${base}/Cargo.toml", "[package]\nname = \"pathexcl\"\nedition = \"2021\"\n[features]\nalt = []\n") catch { _ => {} }
+        std.sys.write_text("${src_dir}/lib.rs", "#[path = \"custom_impl.rs\"]\npub mod api;\n#[cfg(feature = \"alt\")]\n#[path = \"alt_impl.rs\"]\nmod alt_mod;\n") catch { _ => {} }
+        std.sys.write_text("${src_dir}/custom_impl.rs", "pub fn val() -> u32 { 7 }\n") catch { _ => {} }
+        std.sys.write_text("${src_dir}/alt_impl.rs", "pub fn val() -> u32 { 9 }\n") catch { _ => {} }
+        let dis = Set.new<str>()
+        let _ = dis.insert("alt")
+        let (_, rels) = ws_discover_rs_files_ex(base, dis) catch { _ => { assert false; return } }
+        assert ws_contains(rels, "custom_impl.rs")
+        assert !ws_contains(rels, "alt_impl.rs")
+    }
+}
