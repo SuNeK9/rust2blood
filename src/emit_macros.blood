@@ -1345,33 +1345,78 @@ priv fn emit_matches_nested_range_expr(mut ctx: EmitCtx, ast: Ast, sema: SemaRes
             let suffix_len = if has_rest { elems.len.to_u64() - rest_idx - 1 } else { 0 }
             let min_len = prefix_len + suffix_len
             let sv = ctx.fresh_tmp("ms")
-            ctx.out.push_str("({ let ${sv} = ${val}; ")
-            if has_rest {
-                ctx.out.push_str("${sv}.len() >= ${min_len}")
-            } else {
-                ctx.out.push_str("${sv}.len() == ${min_len}")
-            }
+            let bind_names: Vec<str> = []
+            let bind_exprs: Vec<str> = []
+            let check_vars: Vec<str> = []
+            let check_ids: Vec<u32> = []
             for pi in 0..prefix_len {
                 let idx = (elems.start + pi.to_u32()).to_u64()
                 let eid = ast.id_pool[idx]
-                let tv = ctx.fresh_tmp("mse")
-                ctx.out.push_str(" && { let ${tv} = ${sv}[${pi}]; ")
-                emit_matches_nested_range_expr(mut ctx, ast, sema, tv, eid, "")
-                ctx.out.push_str(" }")
+                if eid == NO_ID || eid.to_u64() >= ast.pats.len() || ast.pats[eid.to_u64()].kind is .Wild {
+                    continue
+                } else if ast.pats[eid.to_u64()].kind is .Ident { name, subpat, is_mut: _, is_ref: _ } && subpat == NO_ID && !pat_has_const(ctx, ast, sema, eid) {
+                    bind_names.push(escape_blood_ident(span_str(ast.src, name)))
+                    bind_exprs.push("${sv}[${pi}]")
+                } else if ast.pats[eid.to_u64()].kind is .Ident { name, subpat, is_mut: _, is_ref: _ } && subpat != NO_ID {
+                    let vn = escape_blood_ident(span_str(ast.src, name))
+                    bind_names.push(vn.clone())
+                    bind_exprs.push("${sv}[${pi}]")
+                    check_vars.push(vn)
+                    check_ids.push(subpat)
+                } else {
+                    let tv = ctx.fresh_tmp("mse")
+                    bind_names.push(tv.clone())
+                    bind_exprs.push("${sv}[${pi}]")
+                    check_vars.push(tv)
+                    check_ids.push(eid)
+                }
             }
             for si in 0..suffix_len {
                 let idx = (elems.start + (rest_idx + 1 + si).to_u32()).to_u64()
                 let eid = ast.id_pool[idx]
                 let from_end = suffix_len - si
-                let tv = ctx.fresh_tmp("mse")
-                ctx.out.push_str(" && { let ${tv} = ${sv}[${sv}.len() - ${from_end}]; ")
-                emit_matches_nested_range_expr(mut ctx, ast, sema, tv, eid, "")
-                ctx.out.push_str(" }")
+                if eid == NO_ID || eid.to_u64() >= ast.pats.len() || ast.pats[eid.to_u64()].kind is .Wild {
+                    continue
+                } else if ast.pats[eid.to_u64()].kind is .Ident { name, subpat, is_mut: _, is_ref: _ } && subpat == NO_ID && !pat_has_const(ctx, ast, sema, eid) {
+                    bind_names.push(escape_blood_ident(span_str(ast.src, name)))
+                    bind_exprs.push("${sv}[${sv}.len() - ${from_end}]")
+                } else if ast.pats[eid.to_u64()].kind is .Ident { name, subpat, is_mut: _, is_ref: _ } && subpat != NO_ID {
+                    let vn = escape_blood_ident(span_str(ast.src, name))
+                    bind_names.push(vn.clone())
+                    bind_exprs.push("${sv}[${sv}.len() - ${from_end}]")
+                    check_vars.push(vn)
+                    check_ids.push(subpat)
+                } else {
+                    let tv = ctx.fresh_tmp("mse")
+                    bind_names.push(tv.clone())
+                    bind_exprs.push("${sv}[${sv}.len() - ${from_end}]")
+                    check_vars.push(tv)
+                    check_ids.push(eid)
+                }
             }
-            if !guard_str.is_empty() {
-                ctx.out.push_str(" && (${guard_str})")
+            ctx.out.push_str("({ let ${sv} = ${val}; if ")
+            if has_rest {
+                ctx.out.push_str("${sv}.len() >= ${min_len}")
+            } else {
+                ctx.out.push_str("${sv}.len() == ${min_len}")
             }
-            ctx.out.push_str(" })")
+            ctx.out.push_str(" { ")
+            for bi in 0..bind_names.len() {
+                ctx.out.push_str("let ${bind_names[bi]} = ${bind_exprs[bi]}; ")
+            }
+            if check_ids.is_empty() && guard_str.is_empty() {
+                ctx.out.push_str("true")
+            } else {
+                for ci in 0..check_ids.len() {
+                    if ci > 0 { ctx.out.push_str(" && ") }
+                    emit_matches_nested_range_expr(mut ctx, ast, sema, check_vars[ci], check_ids[ci], "")
+                }
+                if !guard_str.is_empty() {
+                    if !check_ids.is_empty() { ctx.out.push_str(" && ") }
+                    ctx.out.push_str("(${guard_str})")
+                }
+            }
+            ctx.out.push_str(" } else { false } })")
         }
         _ => {
             ctx.out.push_str("match ${val} { ")
