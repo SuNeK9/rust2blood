@@ -1696,6 +1696,18 @@ priv fn format_with_rust_spec(arg_str: str, arg_ty: str, spec: str) -> str {
     if s == "+" {
         return "{ let _sv = ${arg_str}; if _sv >= 0 { \"+$${_sv}\" } else { \"$${_sv}\" } }"
     }
+    if s.starts_with(".") && s.len() > 1 {
+        let pv: view str = s[1..s.len()]
+        let ps = pv.trim()
+        if is_fmt_digits(ps) {
+            let prec = std.num.parse_u64(ps) catch { _ => 0 }
+            let val_expr = if arg_ty == "f32" || arg_ty.starts_with("i") || arg_ty.starts_with("u") { "(${arg_str}).to_f64()" } else { arg_str.clone() }
+            if prec == 0 {
+                return "{ let _fv: f64 = ${val_expr}; let _neg = _fv < 0.0; let _fa = if _neg { -_fv } else { _fv }; let _ip = (_fa + 0.5).to_u64(); if _neg { \"-$${_ip}\" } else { \"$${_ip}\" } }"
+            }
+            return "{ let _fv: f64 = ${val_expr}; let _neg = _fv < 0.0; let _fa = if _neg { -_fv } else { _fv }; let _scale: f64 = 1.0; for _ in 0..${prec} { _scale = _scale * 10.0 }; let _scaled = (_fa * _scale + 0.5).to_u64(); let _sp: u64 = 1; for _ in 0..${prec} { _sp = _sp * 10 }; let _ip = _scaled / _sp; let _fp = _scaled % _sp; let _fb = std.text.Builder.new(); if _neg { _fb.push_byte('-') }; _fb.push_u64(_ip); _fb.push_byte('.'); let _fs = \"$${_fp}\"; let _fpz: u64 = 0; while _fpz + _fs.len() < ${prec} { _fb.push_byte('0'); _fpz += 1 }; _fb.push_str(_fs); _fb.finish() }"
+        }
+    }
     if s.starts_with("0") && s.len() > 1 {
         let wv: view str = s[1..s.len()]
         let ws = wv.trim()

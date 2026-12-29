@@ -1710,6 +1710,18 @@ priv fn infer_for_chain_elem_ty(ast: Ast, sema: SemaResult, locals: Map<str, str
     if !et.is_empty() && !has_infer_placeholder(et) {
         return et
     }
+    let su = unwrap_parens_id(ast, src_expr)
+    if su != NO_ID && su.to_u64() < ast.exprs.len() && ast.exprs[su.to_u64()].kind is .Range { lo, hi, inclusive: _ } {
+        let lt = if lo != NO_ID { infer_expr_type(ast, sema, locals, lo) } else { "" }
+        if !lt.is_empty() && !has_infer_placeholder(lt) {
+            return lt
+        }
+        let ht = if hi != NO_ID { infer_expr_type(ast, sema, locals, hi) } else { "" }
+        if !ht.is_empty() && !has_infer_placeholder(ht) {
+            return ht
+        }
+        return "u64"
+    }
     let sty = infer_expr_type(ast, sema, locals, src_expr)
     if sty == "Range" || sty == "std.Range" {
         return "u64"
@@ -1873,6 +1885,16 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                 continue
             } else if m == "filter" && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
                 for_stages_rev.push(IterStageKind.Filter { closure: ast.id_pool[args.start.to_u64()] })
+                matched_any = true
+                cur = receiver
+                continue
+            } else if m == "filter_map" && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                for_stages_rev.push(IterStageKind.FilterMap { closure: ast.id_pool[args.start.to_u64()] })
+                matched_any = true
+                cur = receiver
+                continue
+            } else if m == "inspect" && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                for_stages_rev.push(IterStageKind.Inspect { closure: ast.id_pool[args.start.to_u64()] })
                 matched_any = true
                 cur = receiver
                 continue
@@ -3577,6 +3599,48 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                     ctx.out.push_str(") { continue }\n")
                 }
             }
+            .FilterMap { closure } => {
+                let (pn, body_id) = unpack_closure1(ast, closure)
+                let opt_v = ctx.fresh_tmp("ffmopt")
+                let val_v = ctx.fresh_tmp("ffmv")
+                if body_id != NO_ID {
+                    let tl = ctx.locals.clone()
+                    let src_el = infer_for_chain_elem_ty(ast, sema, ctx.locals, src_expr, src_kind, [])
+                    if !pn.is_empty() && pn != "_" && !src_el.is_empty() {
+                        tl.insert(escape_blood_ident(pn), src_el)
+                    }
+                    let fm_annot = infer_from_fn_opt_annot(ast, sema, tl, body_id, "")
+                    emit_closure_param_pat(mut ctx, ast, sema, closure, 0, elem)
+                    ctx.write_indent()
+                    ctx.out.push_str("let ${opt_v}${fm_annot} = ")
+                    emit_closure_body_expr(mut ctx, ast, sema, body_id, false)
+                    ctx.out.push_byte('\n')
+                } else {
+                    ctx.write_indent()
+                    ctx.out.push_str("let ${opt_v} = ")
+                    emit_unary_fn_call(mut ctx, ast, sema, closure, elem)
+                    ctx.out.push_byte('\n')
+                }
+                ctx.push_line("let ${val_v} = match ${opt_v} { .Some(_ffmval) => _ffmval, .None => continue }")
+                elem = val_v
+            }
+            .Inspect { closure } => {
+                let (_, body_id) = unpack_closure1(ast, closure)
+                if body_id != NO_ID {
+                    ctx.push_line("{")
+                    ctx.indent += 1
+                    emit_closure_param_pat(mut ctx, ast, sema, closure, 0, elem)
+                    ctx.write_indent()
+                    emit_closure_body_expr(mut ctx, ast, sema, body_id, false)
+                    ctx.out.push_byte('\n')
+                    ctx.indent -= 1
+                    ctx.push_line("}")
+                } else {
+                    ctx.write_indent()
+                    emit_unary_fn_call(mut ctx, ast, sema, closure, elem)
+                    ctx.out.push_byte('\n')
+                }
+            }
             .MapWhile { closure } => {
                 let (pn, body_id) = unpack_closure1(ast, closure)
                 let opt_v = ctx.fresh_tmp("fmwopt")
@@ -4840,7 +4904,10 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         let elem_annot = if chain.terminal == "sum" || chain.terminal == "product" {
             match ctx.current_fn_ret {
                 "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "f32" | "f64" => ": Vec<${ctx.current_fn_ret}>"
-                _ => ""
+                _ => {
+                    let inferred = infer_for_chain_elem_ty(ast, sema, ctx.locals, chain.source, chain.src_kind, [chain_other_id])
+                    if !inferred.is_empty() && !has_infer_placeholder(inferred) { ": Vec<${inferred}>" } else { "" }
+                }
             }
         } else if !collect_elem_ty.is_empty() && !has_infer_placeholder(collect_elem_ty) {
             ": Vec<${collect_elem_ty}>"
@@ -4853,7 +4920,8 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                 ""
             }
         } else {
-            ""
+            let inferred = infer_for_chain_elem_ty(ast, sema, ctx.locals, chain.source, chain.src_kind, [chain_other_id])
+            if !inferred.is_empty() && !has_infer_placeholder(inferred) { ": Vec<${inferred}>" } else { "" }
         }
         ctx.push_line("let ${cv}${elem_annot} = []")
         ctx.write_indent()
@@ -4862,6 +4930,14 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             ctx.out.push_str("std.bytes.of_str(")
             emit_expr(mut ctx, ast, sema, chain.source)
             ctx.out.push_byte(')')
+        } else if chain.src_kind is .MapKeys { ordered: _ } {
+            let mk = expr_map_kind(ast, sema, ctx.locals, chain.source)
+            emit_expr(mut ctx, ast, sema, chain.source)
+            if mk == 2 { ctx.out.push_str(".keys()") } else { ctx.out.push_str(".keys_view()") }
+        } else if chain.src_kind is .MapValues { ordered: _ } {
+            let mk = expr_map_kind(ast, sema, ctx.locals, chain.source)
+            emit_expr(mut ctx, ast, sema, chain.source)
+            if mk == 2 { ctx.out.push_str(".values()") } else { ctx.out.push_str(".values_view()") }
         } else {
             emit_expr(mut ctx, ast, sema, chain.source)
             if source_is_chars { ctx.out.push_str(".chars()") }
@@ -8863,5 +8939,60 @@ test "iter wave51d bytes chars rev for chain cycle flat_map alt fmt and nested m
     assert(!out.code.contains(".Some(1..=5)"))
     provide { std.sys.Host } {
         check_iter_e2e("wave51d_rev_cycle_fm_fmt_match", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave52d for filter_map inspect map keys values copied range chain and float prec fmt e2e" {
+    let src = """
+    use std::collections::HashMap;
+
+    pub fn for_fm_inspect(xs: &[i64]) -> (i64, i64, i64) {
+        let mut seen: i64 = 0;
+        let mut out: i64 = 0;
+        for (i, y) in xs.iter()
+            .inspect(|x| { seen += **x; })
+            .filter_map(|x| if *x > 0 { Some(*x * 2) } else { None })
+            .enumerate()
+        {
+            out += (i as i64) * 100 + y;
+        }
+        let mut sum_fm: i64 = 0;
+        for y in xs.iter().filter_map(|x| if *x % 2 == 0 { Some(*x) } else { None }) {
+            sum_fm += y;
+        }
+        (seen, out, sum_fm)
+    }
+
+    pub fn map_kv_and_range_chain(a: i64, b: i64, c: i64, d: i64) -> (i64, i64, i64, usize) {
+        let mut m: HashMap<i64, i64> = HashMap::new();
+        m.insert(1, 10);
+        m.insert(2, 20);
+        m.insert(3, 30);
+        let vs: i64 = m.values().copied().sum();
+        let ks: i64 = m.keys().copied().filter(|k| *k >= 2).sum();
+        let rs: i64 = (a..b).chain(c..d).sum();
+        let rc = (a..b).chain(c..d).collect::<Vec<i64>>().len();
+        (vs, ks, rs, rc)
+    }
+
+    pub fn fmt_float_prec(x: f64, y: f64) -> String {
+        format!("{:.2}|{:.2}|{:.2}|{:.0}|{:.2}", x, y, 1.999, 3.6, 2.05)
+    }
+
+    #[test]
+    fn test_wave52d_runtime() {
+        let xs = [1i64, -2, 3, 4];
+        assert_eq!(for_fm_inspect(&xs), (6, 316, 2));
+        assert_eq!(map_kv_and_range_chain(1, 3, 5, 8), (60, 5, 21, 5));
+        assert_eq!(fmt_float_prec(3.14159, -2.718), "3.14|-2.72|2.00|4|2.05");
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(!out.code.contains(".filter_map("))
+    assert(!out.code.contains(".inspect("))
+    assert(!out.code.contains(".copied("))
+    assert(!out.code.contains(".chain("))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave52d_fm_inspect_map_prec", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }
