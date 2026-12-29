@@ -2779,6 +2779,9 @@ priv fn run_single_crate_into(
     let sc_col_tests: Vec<str> = []
     let test_seen = Set.new<str>()
     let col_test_seen = Set.new<str>()
+    let sc_trait_direct = Map.new<str, Vec<str>>()
+    let sc_trait_supers = Map.new<str, Vec<str>>()
+    let sc_trait_keys: Vec<str> = []
     for ri in 0..rel_files.len() {
         let rel = rel_files[ri]
         if !opts.emit_tests && is_test_rs_file(rel) {
@@ -2836,6 +2839,19 @@ priv fn run_single_crate_into(
                             ws_collect_explicit_enum_vars(rest_v.trim(), "", pkg_name, pkg_name, true, mut sc_pre_vars)
                         }
                     }
+                } else if ik is .Trait(tid) && tid.to_u64() < ast.traits.len() {
+                    let tr = ast.traits[tid.to_u64()]
+                    let tnm = escape_blood_ident(span_str(ast.src, tr.name))
+                    if !tnm.is_empty() {
+                        let tkey = "${pkg_name}.${tnm}"
+                        let da = extract_trait_direct_assocs(ast, tr)
+                        let ss = extract_trait_supertraits(ast.src, tr)
+                        if !sc_trait_direct.contains_str(tkey) {
+                            sc_trait_keys.push(tkey.clone())
+                        }
+                        sc_trait_direct.insert(tkey.clone(), da)
+                        sc_trait_supers.insert(tkey, ss)
+                    }
                 } else if ik is .Unsupported(_) {
                     if parse_macro_rules_def(ast.src, ast.items[iid.to_u64()].span, pkg_name.clone(), false) is .Some(mdef) {
                         sc_macros.push(mdef)
@@ -2882,6 +2898,48 @@ priv fn run_single_crate_into(
         parsed_asts.push(move ast)
         parsed_semas.push(move sema)
     }
+    let sc_trait_assocs: Vec<str> = []
+    for ki in 0..known_trait_assocs.len() {
+        sc_trait_assocs.push(known_trait_assocs[ki].clone())
+    }
+    for ki in 0..sc_trait_keys.len() {
+        let root_key = sc_trait_keys[ki]
+        let visited = Set.new<str>()
+        let acc: Vec<str> = []
+        let acc_seen = Set.new<str>()
+        let stack: Vec<str> = [root_key.clone()]
+        let steps: u32 = 0
+        while !stack.is_empty() && steps < 64 {
+            steps += 1
+            let cur = stack.pop() catch { std.NotFound { .. } => { break } }
+            if visited.contains(cur) { continue }
+            let _ = visited.insert(cur.clone())
+            if sc_trait_direct.get_view(cur) is .Some(da) {
+                for di in 0..da.len() {
+                    if !acc_seen.contains(da[di]) {
+                        let _ = acc_seen.insert(da[di].clone())
+                        acc.push(da[di].clone())
+                    }
+                }
+            }
+            if sc_trait_supers.get_view(cur) is .Some(ss) {
+                for si in 0..ss.len() {
+                    let same_key = "${pkg_name}.${ss[si]}"
+                    if sc_trait_direct.contains_str(same_key) && !visited.contains(same_key) {
+                        stack.push(same_key)
+                    }
+                }
+            }
+        }
+        if !acc.is_empty() {
+            let abuf = std.bytes.Bytes.with_capacity(32)
+            for ai in 0..acc.len() {
+                if ai > 0 { abuf.push_byte(',') }
+                abuf.push_str(acc[ai])
+            }
+            sc_trait_assocs.push("${root_key}=${ws_bytes_str(move abuf)}")
+        }
+    }
     let crate_t_opts = TranspileOptions {
         namespace_name: pkg_name.clone(),
         emit_tests: opts.emit_tests,
@@ -2896,7 +2954,7 @@ priv fn run_single_crate_into(
         prelude_variants: sc_pre_vars,
         dep_pub_mods: dep_pub_mods.clone(),
         macro_defs: sc_macros,
-        known_trait_assocs: known_trait_assocs.clone(),
+        known_trait_assocs: sc_trait_assocs,
         mod_reexports: mod_reexports.clone(),
         local_defs: sc_local_defs,
         local_mods: local_mods,

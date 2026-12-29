@@ -2109,3 +2109,23 @@ test "e2e wave 10c combined no_std cfg_if optional feature assoc const and dev d
         assert rep.check_ok
     }
 }
+
+test "e2e wave 12c single crate cross-file supertrait associated types" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave12c_supertrait"
+        let in_dir = "${base}/crate"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all("${in_dir}/src") catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[package]\nname = \"stcrate\"\nversion = \"0.1.0\"\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/base.rs", "pub trait Base {\n    type Item;\n}\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/lib.rs", "pub mod base;\nuse crate::base::Base;\npub trait Derived: Base {\n    fn get(&self) -> Self::Item;\n}\n") catch { _ => {} }
+
+        let rep = run_workspace("${in_dir}/Cargo.toml", out_dir, WorkspaceOptions {
+            namespace_name: "stcrate",
+            check: true,
+        }) catch { _ => { assert false; return } }
+        let lib_blood = std.sys.Fs.read_text("${out_dir}/src/lib.blood") catch { _ => "" }
+        assert lib_blood.contains("trait Derived<Item>")
+        assert rep.check_ok
+    }
+}
