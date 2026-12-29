@@ -2817,3 +2817,49 @@ test "iter wave5b infer placeholder omission and two-pointer while let vec iter"
     assert(!wl_code.contains(".next()"))
     assert(!wl_code.contains(".next_back()"))
 }
+
+test "macro_expand wave6b tuple let desugar and single-use literal inline" {
+    let msrc = """
+    macro_rules! tc {
+        ($$($$name:ident: $$tc:expr,)*) => {
+            $$(
+                fn $$name() {
+                    let (a, b, exp) = $$tc;
+                    assert_eq!(f(a, b), exp);
+                }
+            )*
+        };
+    }
+    """
+    let sp = Span { start: 0, end: msrc.len().to_u32() }
+    let def_opt = parse_macro_rules_def(msrc, sp, "t", true)
+    assert(def_opt is .Some(_))
+    if def_opt is .Some(mdef) {
+        let exp_opt = expand_macro_call(mdef, "(c1: (\"hi\", 13, vec![0, 2]),)")
+        assert(exp_opt is .Some(_))
+        if exp_opt is .Some(exp) {
+            assert(!exp.contains("let (a, b, exp)"))
+            assert(!exp.contains("let(a, b, exp)"))
+            assert(exp.contains("assert_eq!(f(\"hi\", 13), vec![0, 2])"))
+        }
+    }
+    // Verify swap `let (a, b) = (b, a);` is NOT desugared
+    let sw_src = """
+    macro_rules! sw {
+        ($$x:ident, $$y:ident) => {
+            let ($$x, $$y) = ($$y, $$x);
+        };
+    }
+    """
+    let sw_sp = Span { start: 0, end: sw_src.len().to_u32() }
+    let sw_opt = parse_macro_rules_def(sw_src, sw_sp, "t", true)
+    assert(sw_opt is .Some(_))
+    if sw_opt is .Some(sdef) {
+        let sex = expand_macro_call(sdef, "(p, q)")
+        assert(sex is .Some(_))
+        if sex is .Some(se) {
+            let compact = se.replace(" ", "")
+            assert(compact.contains("let(p,q)=(q,p)"))
+        }
+    }
+}
