@@ -6364,3 +6364,45 @@ test "e2e blood test wave 49a union_find move from_iter range collect and bfs in
         test_emitted_pkg("wave49a_uf_and_bfs", src)?
     }
 }
+
+test "emit wave 50a find map option insert some none and where default bound" {
+    let src = """
+    use std::collections::BTreeMap;
+
+    pub struct Holder<K, V>
+    where
+        K: Default + Eq + Hash,
+        V: Default,
+    {
+        pub k: K,
+        pub v: V,
+    }
+
+    impl<K, V> Holder<K, V>
+    where
+        K: Default + Eq + Hash,
+        V: Default,
+    {
+        pub fn mk() -> Self {
+            Self { k: K::default(), v: V::default() }
+        }
+    }
+
+    pub fn find_then_map(xs: &[i64], target: i64) -> Option<i64> {
+        xs.iter().find(|x| **x == target).map(|x| x + 1)
+    }
+
+    pub fn seed_dists() -> BTreeMap<u32, Option<(u32, u32)>> {
+        let mut d = BTreeMap::new();
+        d.insert(0, None);
+        d.insert(1, Some((0, 2)));
+        d
+    }
+    """
+    let out = transpile_source(src, TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("Holder.mk<K: Default + Eq + Hash, V: Default>()")
+    assert out.code.contains("is .Some(x)")
+    assert out.code.contains("d.insert(0, Option.None)")
+    assert out.code.contains("d.insert(1, Option.Some((0, 2)))")
+}

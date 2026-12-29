@@ -3790,7 +3790,7 @@ priv fn emit_merged_generics(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, owner
             let seen_vp = Set.new<str>()
             for bp in qbound.split("+") {
                 let bt = bp.trim()
-                if is_clean_blood_trait_bound(bt) && !seen_vp.contains(bt) {
+                if (bt == "Default" || is_clean_blood_trait_bound(bt)) && !seen_vp.contains(bt) {
                     let _ = seen_vp.insert(bt.clone())
                     valid_parts.push(bt.clone())
                     let bbase = strip_generic_args(bt)

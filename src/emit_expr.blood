@@ -4769,7 +4769,10 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                     }
                 }
                 let rty = infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, receiver)
-                let is_opt_get = rty.is_empty() && receiver != NO_ID && receiver.to_u64() < ast.exprs.len() && ast.exprs[receiver.to_u64()].kind is .MethodCall { method: gm_op, .. } && (span_str(ast.src, gm_op) == "get" || span_str(ast.src, gm_op) == "get_view" || span_str(ast.src, gm_op) == "get_cloned")
+                let is_opt_get = rty.is_empty() && receiver != NO_ID && receiver.to_u64() < ast.exprs.len() && ast.exprs[receiver.to_u64()].kind is .MethodCall { method: gm_op, .. } && {
+                    let gmn = span_str(ast.src, gm_op)
+                    gmn == "get" || gmn == "get_view" || gmn == "get_cloned" || gmn == "find" || gmn == "find_map" || gmn == "position" || gmn == "first" || gmn == "last" || gmn == "pop" || gmn == "next"
+                }
                 if rty.starts_with("Option<") || is_opt_get {
                     let aid = ast.id_pool[args.start.to_u64()]
                     if aid != NO_ID && aid.to_u64() < ast.exprs.len() {
@@ -5942,7 +5945,19 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                         }
                     }
                     ctx.out.push_str(", ")
+                    let vibuf = std.bytes.Bytes.with_capacity(32)
+                    let saved_vi = std.mem.replace(mut ctx.out, vibuf)
                     emit_expr(mut ctx, ast, sema, v_id)
+                    let rendered_vi = std.mem.replace(mut ctx.out, saved_vi).to_str() catch { std.Malformed => "" }
+                    let rvi_trim = rendered_vi.trim()
+                    if rvi_trim == ".None" {
+                        ctx.out.push_str("Option.None")
+                    } else if rvi_trim.starts_with(".Some(") {
+                        ctx.out.push_str("Option")
+                        ctx.out.push_str(rvi_trim)
+                    } else {
+                        ctx.out.push_str(rendered_vi)
+                    }
                     if v_id != NO_ID && v_id.to_u64() < ast.exprs.len() {
                         if ast.exprs[v_id.to_u64()].kind is .Path { path: vp, turbofish: _ } {
                             let vr = span_str(ast.src, vp)
