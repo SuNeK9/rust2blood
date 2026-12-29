@@ -153,6 +153,133 @@ priv fn ws_extract_cfg_feature_name(line: str) -> str {
     fv.trim()
 }
 
+pub fn ws_parse_dev_deps(cargo_toml: str) -> Set<str> {
+    let deps = Set.new<str>()
+    let section = ""
+    let lines = cargo_toml.lines()
+    for line in lines {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        if t.starts_with("[") && t.ends_with("]") {
+            section = t.clone()
+            continue
+        }
+        if section != "[dev-dependencies]" { continue }
+        let eq = t.find("=") catch { NotFound { .. } => continue }
+        let lhs_v: view str = t[0..eq]
+        let raw = lhs_v.trim()
+        let dot = raw.find(".") catch { NotFound { .. } => raw.len() }
+        let nm_v: view str = raw[0..dot]
+        let nm = nm_v.trim().replace("-", "_")
+        if !nm.is_empty() {
+            let _ = deps.insert(nm)
+        }
+    }
+    deps
+}
+
+priv fn ws_line_refs_dep(line: str, dep: str) -> bool {
+    if !line.contains(dep) {
+        return false
+    }
+    if line.contains("${dep}::") || line.contains("${dep}!") || line.contains("extern crate ${dep}") {
+        return true
+    }
+    false
+}
+
+pub fn ws_strip_unavailable_dev_dep_blocks(src: str, missing_dev_deps: Set<str>) -> str {
+    if missing_dev_deps.is_empty() {
+        return src.clone()
+    }
+    let hit_any = false
+    for d in missing_dev_deps.items_view() {
+        if src.contains(d) {
+            hit_any = true
+            break
+        }
+    }
+    if !hit_any {
+        return src.clone()
+    }
+    let lines = src.lines()
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let i: u64 = 0
+    while i < lines.len() {
+        let trim = lines[i].trim()
+        // Drop `#[cfg(test)]` `extern crate <missing_dev_dep>;` declarations.
+        if trim == "#[cfg(test)]" {
+            let j = i + 1
+            while j < lines.len() {
+                let tj = lines[j].trim()
+                if tj.is_empty() || tj.starts_with("#[") || tj.starts_with("//") {
+                    j += 1
+                    continue
+                }
+                break
+            }
+            if j < lines.len() {
+                let head = lines[j].trim()
+                let is_missing_extern = false
+                if head.starts_with("extern crate ") {
+                    for d in missing_dev_deps.items_view() {
+                        if ws_line_refs_dep(head, d) {
+                            is_missing_extern = true
+                            break
+                        }
+                    }
+                }
+                if is_missing_extern {
+                    i = j + 1
+                    continue
+                }
+            }
+        }
+        // Drop `<missing_dev_dep>::<macro>! { ... }` / `<missing_dev_dep>! { ... }` blocks and `use <missing_dev_dep>::...;`.
+        let matched_dep = false
+        if !trim.starts_with("//") {
+            if trim.starts_with("use ") && trim.ends_with(";") {
+                for d in missing_dev_deps.items_view() {
+                    if trim.starts_with("use ${d}::") || trim.starts_with("use ${d};") {
+                        matched_dep = true
+                        break
+                    }
+                }
+                if matched_dep {
+                    i += 1
+                    continue
+                }
+            }
+            for d in missing_dev_deps.items_view() {
+                if trim.starts_with("${d}::") || trim.starts_with("${d}!") {
+                    if trim.contains("! {") || trim.contains("!{") {
+                        matched_dep = true
+                        break
+                    }
+                }
+            }
+            if matched_dep {
+                let depth: i64 = 0
+                let saw_brace = false
+                let k = i
+                while k < lines.len() {
+                    let d = ws_brace_delta(lines[k])
+                    if lines[k].contains("{") { saw_brace = true }
+                    depth += d
+                    k += 1
+                    if saw_brace && depth <= 0 { break }
+                }
+                i = k
+                continue
+            }
+        }
+        out.push_str(lines[i])
+        out.push_byte('\n')
+        i += 1
+    }
+    ws_bytes_str(move out)
+}
+
 pub fn ws_parse_unavailable_features(cargo_toml: str, avail_deps: Set<str>) -> Set<str> {
     let missing = Set.new<str>()
     let optional_deps = Set.new<str>()
@@ -2581,6 +2708,7 @@ priv fn run_single_crate_into(
     file_prefix: str,
 ) -> (u64, u64, u64) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let disabled_feats = Set.new<str>()
+    let missing_dev_deps = Set.new<str>()
     let cargo_path = if input_path.ends_with("Cargo.toml") {
         input_path.clone()
     } else {
@@ -2593,6 +2721,12 @@ priv fn run_single_crate_into(
         }
         let ctxt = std.sys.Fs.read_text(cargo_path)?
         disabled_feats = ws_parse_unavailable_features(ctxt, avail)
+        let raw_devs = ws_parse_dev_deps(ctxt)
+        for dv in raw_devs.items_view() {
+            if !avail.contains(dv) {
+                let _ = missing_dev_deps.insert(dv.clone())
+            }
+        }
     }
     let (src_root, rel_files) = ws_discover_rs_files_ex(input_path, disabled_feats)?
     let out_src = std.path.join(out_dir, "src")
@@ -2654,7 +2788,7 @@ priv fn run_single_crate_into(
         let raw_unit = ws_strip_rs_ext(rel.replace("/", "_"))
         let unit = ws_sanitize_unit_name(raw_unit)
         let raw_src = std.sys.Fs.read_text(abs)?
-        let src = ws_strip_no_std_cfg_std_io(ws_strip_disabled_features(ws_unwrap_cfg_if_fallback(raw_src), disabled_feats), is_no_std_crate)
+        let src = ws_strip_unavailable_dev_dep_blocks(ws_strip_no_std_cfg_std_io(ws_strip_disabled_features(ws_unwrap_cfg_if_fallback(raw_src), disabled_feats), is_no_std_crate), missing_dev_deps)
         let ast = parse_rust(move src)
         let sema = analyze_ast(ast)
         let sl: u64 = 0
@@ -2923,10 +3057,17 @@ pub fn run_workspace(
         for i in 0..members.len() {
             let mabs = member_abs_paths[i]
             let m_disabled_feats = Set.new<str>()
+            let m_missing_devs = Set.new<str>()
             let mcargo = std.path.join(mabs, "Cargo.toml")
             if std.sys.Fs.exists(mcargo)? {
                 let ctxt = std.sys.Fs.read_text(mcargo)?
                 m_disabled_feats = ws_parse_unavailable_features(ctxt, member_set)
+                let raw_devs = ws_parse_dev_deps(ctxt)
+                for dv in raw_devs.items_view() {
+                    if !member_set.contains(dv) {
+                        let _ = m_missing_devs.insert(dv.clone())
+                    }
+                }
             }
             let (msrc_root, mrels) = ws_discover_rs_files_ex(mabs, m_disabled_feats)?
             let m_no_std = false
@@ -2944,7 +3085,7 @@ pub fn run_workspace(
                     continue
                 }
                 let raw_fsrc = std.sys.Fs.read_text(std.path.join(msrc_root, rel))?
-                let fsrc = ws_strip_no_std_cfg_std_io(ws_strip_disabled_features(ws_unwrap_cfg_if_fallback(raw_fsrc), m_disabled_feats), m_no_std)
+                let fsrc = ws_strip_unavailable_dev_dep_blocks(ws_strip_no_std_cfg_std_io(ws_strip_disabled_features(ws_unwrap_cfg_if_fallback(raw_fsrc), m_disabled_feats), m_no_std), m_missing_devs)
                 total_src_bytes += fsrc.len()
                 let raw_unit = ws_strip_rs_ext(rel.replace("/", "_"))
                 let unit = ws_sanitize_unit_name(raw_unit)

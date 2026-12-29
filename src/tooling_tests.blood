@@ -2043,3 +2043,69 @@ test "workspace parses unavailable Cargo dep features and strips gated mods" {
     assert !stripped.contains("pub mod frame;")
     assert !stripped.contains("mod serde;")
 }
+
+test "workspace strips unavailable dev-dependency test macros and extern crates" {
+    let cargo = """
+    [package]
+    name = "demo"
+    [dev-dependencies]
+    quickcheck = "1.0"
+    more-asserts = "0.3"
+    proptest = "1.0"
+    """
+    let devs = ws_parse_dev_deps(cargo)
+    assert devs.contains("quickcheck")
+    assert devs.contains("more_asserts")
+    assert devs.contains("proptest")
+    let src = """
+    #[cfg(test)]
+    #[macro_use]
+    extern crate more_asserts;
+    pub fn keep_fn() -> u32 { 7 }
+    #[cfg(test)]
+    mod tests {
+        use proptest::prelude::*;
+        #[test]
+        fn pure_test() {
+            assert_eq!(keep_fn(), 7);
+        }
+        quickcheck::quickcheck! {
+            fn prop(xs: Vec<u8>) -> bool { true }
+        }
+        proptest! {
+            #[test]
+            fn prop2(x in 0..10u32) {
+                let _ = x;
+            }
+        }
+    }
+    """
+    let out = ws_strip_unavailable_dev_dep_blocks(src, devs)
+    assert out.contains("pub fn keep_fn()")
+    assert out.contains("fn pure_test()")
+    assert !out.contains("more_asserts")
+    assert !out.contains("quickcheck::quickcheck!")
+    assert !out.contains("proptest!")
+}
+
+test "e2e wave 10c combined no_std cfg_if optional feature assoc const and dev dep crate" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave10c_combined"
+        let in_dir = "${base}/crate"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all("${in_dir}/src/backend") catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[package]\nname = \"combo\"\nversion = \"0.1.0\"\n[features]\ndefault = [\"std\", \"extra\"]\nextra = [\"dep:missing-ext\"]\nstd = []\n[dependencies]\nmissing-ext = { version = \"1.0\", optional = true }\n[dev-dependencies]\nquickcheck = \"1.0\"\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/lib.rs", "#![cfg_attr(not(feature = \"std\"), no_std)]\n#[cfg(feature = \"std\")]\nuse std::io::{self, BufRead};\n#[cfg(feature = \"extra\")]\npub mod extra;\npub mod backend;\npub const u64_MAX_LIM: u64 = 64;\npub fn cap() -> u64 { u128::MAX_LIM }\n#[cfg(feature = \"std\")]\npub fn read_all<R: BufRead>(_r: R) -> io::Result<u32> { Ok(0) }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn ok_cap() { assert_eq!(cap(), 64); }\n    quickcheck::quickcheck! {\n        fn qc_prop(x: u32) -> bool { x == x }\n    }\n}\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/backend/mod.rs", "cfg_if::cfg_if! {\n    if #[cfg(target_arch = \"aarch64\")] {\n        mod neon;\n    } else {\n        pub fn algo(x: u32) -> u32 { x + 1 }\n    }\n}\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/backend/neon.rs", "pub fn broken_simd() { core::arch::aarch64::nope(); }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/extra.rs", "pub fn uses_ext() -> u32 { missing_ext::run() }\n") catch { _ => {} }
+
+        let rep = run_workspace("${in_dir}/Cargo.toml", out_dir, WorkspaceOptions {
+            namespace_name: "combo",
+            check: true,
+            emit_tests: true,
+        }) catch { _ => { assert false; return } }
+        assert rep.total_files == 2
+        assert rep.check_ok
+    }
+}
