@@ -46,6 +46,7 @@ priv enum IterSrcKind {
     SetItems
     OptionItem
     ResultItem
+    CustomIter
     Drain { range: u32 }
     Splice { range: u32, rep: u32 }
     ChunkBy { pred: u32 }
@@ -578,7 +579,25 @@ pub fn try_emit_iter_chain_typed(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, e
             return false
         }
     }
-    let (found_source, source_expr, src_kind, stages) = collect_iter_chain(ast, receiver)
+    let (found_source, source_expr, src_kind, stages, tail_expr) = collect_iter_chain(ast, receiver)
+    if !found_source && tail_expr != NO_ID && expr_is_custom_iter(ast, sema, ctx.locals, tail_expr) {
+        found_source = true
+        source_expr = tail_expr
+        src_kind = .CustomIter
+    } else if found_source && (src_kind is .Normal) && source_expr != NO_ID && expr_is_custom_iter(ast, sema, ctx.locals, source_expr) {
+        let upgrade_ci = true
+        if tail_expr != NO_ID && tail_expr.to_u64() < ast.exprs.len() {
+            if ast.exprs[tail_expr.to_u64()].kind is .MethodCall { receiver: _, method: tm, turbofish: _, args: ta } {
+                let tmn = span_str(ast.src, tm)
+                if (tmn == "iter" || tmn == "iter_mut") && ta.len == 0 {
+                    upgrade_ci = false
+                }
+            }
+        }
+        if upgrade_ci {
+            src_kind = .CustomIter
+        }
+    }
     if (!found_source || source_expr == NO_ID) && (term == "rfold" || term == "fold") {
         let rty = infer_expr_type(ast, sema, ctx.locals, receiver)
         let is_seq = rty.starts_with("Vec<") || rty.starts_with("[") || rty == "Vec"
@@ -636,7 +655,25 @@ pub fn try_emit_iter_let_init(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr
     if try_emit_iter_chain_typed(mut ctx, ast, sema, expr_id, target_ty) {
         return true
     }
-    let (found_source, source_expr, src_kind, stages) = collect_iter_chain(ast, expr_id)
+    let (found_source, source_expr, src_kind, stages, tail_expr) = collect_iter_chain(ast, expr_id)
+    if !found_source && tail_expr != NO_ID && expr_is_custom_iter(ast, sema, ctx.locals, tail_expr) {
+        found_source = true
+        source_expr = tail_expr
+        src_kind = .CustomIter
+    } else if found_source && (src_kind is .Normal) && source_expr != NO_ID && expr_is_custom_iter(ast, sema, ctx.locals, source_expr) {
+        let upgrade_ci = true
+        if tail_expr != NO_ID && tail_expr.to_u64() < ast.exprs.len() {
+            if ast.exprs[tail_expr.to_u64()].kind is .MethodCall { receiver: _, method: tm, turbofish: _, args: ta } {
+                let tmn = span_str(ast.src, tm)
+                if (tmn == "iter" || tmn == "iter_mut") && ta.len == 0 {
+                    upgrade_ci = false
+                }
+            }
+        }
+        if upgrade_ci {
+            src_kind = .CustomIter
+        }
+    }
     if !found_source || source_expr == NO_ID || stages.is_empty() {
         return false
     }
@@ -662,7 +699,7 @@ pub fn try_emit_iter_let_init(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr
     true
 }
 
-priv fn collect_iter_chain(ast: Ast, start_expr: u32) -> (bool, u32, IterSrcKind, Vec<IterStageKind>) {
+priv fn collect_iter_chain(ast: Ast, start_expr: u32) -> (bool, u32, IterSrcKind, Vec<IterStageKind>, u32) {
     let stages_rev: Vec<IterStageKind> = []
     let cur = start_expr
     let found_source = false
@@ -881,7 +918,7 @@ priv fn collect_iter_chain(ast: Ast, start_expr: u32) -> (bool, u32, IterSrcKind
         i -= 1
         stages.push(stages_rev[i])
     }
-    (found_source, source_expr, src_kind, stages)
+    (found_source, source_expr, src_kind, stages, cur)
 }
 
 priv fn int_lit_is_unsuffixed(ast: Ast, expr_id: u32) -> (bool, bool) {
@@ -1317,6 +1354,82 @@ priv fn expr_is_custom_iter(ast: Ast, sema: SemaResult, locals: Map<str, str>, e
                     }
                 }
             }
+        }
+    }
+    false
+}
+
+priv fn custom_iter_item_ty(ast: Ast, sema: SemaResult, locals: Map<str, str>, expr_id: u32) -> str {
+    let ty = strip_generic_args(infer_expr_type(ast, sema, locals, expr_id))
+    if !ty.is_empty() {
+        if sema.method_sigs.get_view("${ty}.next") is .Some(msig) {
+            let inner = unwrap_result_or_option_inner(msig.ret_type)
+            if !inner.is_empty() && !has_infer_placeholder(inner) {
+                return inner
+            }
+        }
+    }
+    let e = unwrap_parens_id(ast, expr_id)
+    if e != NO_ID && e.to_u64() < ast.exprs.len() {
+        if ast.exprs[e.to_u64()].kind is .Call { callee, args: _ } {
+            if callee != NO_ID && callee.to_u64() < ast.exprs.len() && ast.exprs[callee.to_u64()].kind is .Path { path, turbofish: _ } {
+                let full = span_str(ast.src, path)
+                if full.contains("::") {
+                    let owner = strip_generic_args(escape_blood_ident(last_path_segment(strip_path_prefix(full))))
+                    if !owner.is_empty() {
+                        if sema.method_sigs.get_view("${owner}.next") is .Some(msig) {
+                            let inner = unwrap_result_or_option_inner(msig.ret_type)
+                            if !inner.is_empty() && !has_infer_placeholder(inner) {
+                                return inner
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn is_custom_iter_call(ast: Ast, sema: SemaResult, locals: Map<str, str>, expr_id: u32) -> (bool, u32) {
+    let cur = unwrap_parens_id(ast, expr_id)
+    for _ in 0..8 {
+        cur = unwrap_parens_id(ast, cur)
+        if cur == NO_ID || cur.to_u64() >= ast.exprs.len() {
+            return (false, NO_ID)
+        }
+        if ast.exprs[cur.to_u64()].kind is .MethodCall { receiver, method, turbofish: _, args } {
+            let m = span_str(ast.src, method)
+            if (m == "into_iter" || m == "by_ref" || m == "fuse") && args.len == 0 {
+                cur = receiver
+                continue
+            }
+        }
+        break
+    }
+    if expr_is_custom_iter(ast, sema, locals, cur) {
+        return (true, cur)
+    }
+    (false, NO_ID)
+}
+
+priv fn is_direct_iter_place(ast: Ast, locals: Map<str, str>, expr_id: u32) -> bool {
+    let cur = unwrap_parens_id(ast, expr_id)
+    for _ in 0..4 {
+        cur = unwrap_parens_id(ast, cur)
+        if cur == NO_ID || cur.to_u64() >= ast.exprs.len() {
+            return false
+        }
+        match ast.exprs[cur.to_u64()].kind {
+            .Path { path, turbofish: _ } => {
+                let name = span_str(ast.src, path)
+                return !name.contains("::") && locals.contains_str(name)
+            }
+            .Field { target, field: _ } => {
+                cur = target
+                continue
+            }
+            _ => return false
         }
     }
     false
@@ -2260,6 +2373,21 @@ priv fn emit_for_chain_push(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chv: s
             ctx.push_line("if ${frv} is .Ok(${fx}) { ${chv}.push(${fx}) }")
             return
         }
+        .CustomIter => {
+            let fcit = ctx.fresh_tmp("fcit")
+            let direct = is_direct_iter_place(ast, ctx.locals, ex)
+            if !direct {
+                ctx.write_indent()
+                ctx.out.push_str("let ${fcit} = ")
+                emit_expr(mut ctx, ast, sema, ex)
+                ctx.out.push_byte('\n')
+            }
+            ctx.write_indent()
+            ctx.out.push_str("while ")
+            if direct { emit_expr(mut ctx, ast, sema, ex) } else { ctx.out.push_str(fcit) }
+            ctx.out.push_str(".next() is .Some(${fx}) { ${chv}.push(${fx}) }\n")
+            return
+        }
         _ => {}
     }
     let e = unwrap_parens_id(ast, ex)
@@ -2311,6 +2439,10 @@ priv fn emit_for_chain_push(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chv: s
                         emit_for_chain_push(mut ctx, ast, sema, chv, receiver, .ResultItem)
                         return
                     }
+                    if m == "into_iter" && expr_is_custom_iter(ast, sema, ctx.locals, receiver) {
+                        emit_for_chain_push(mut ctx, ast, sema, chv, receiver, .CustomIter)
+                        return
+                    }
                     let (inner_src, is_bytes) = unwrap_as_bytes_receiver(ast, receiver)
                     if is_bytes {
                         emit_for_chain_push(mut ctx, ast, sema, chv, inner_src, .Bytes)
@@ -2320,6 +2452,11 @@ priv fn emit_for_chain_push(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chv: s
             }
             _ => {}
         }
+    }
+    let (is_ci, ci_src) = is_custom_iter_call(ast, sema, ctx.locals, ex)
+    if is_ci {
+        emit_for_chain_push(mut ctx, ast, sema, chv, ci_src, .CustomIter)
+        return
     }
     ctx.write_indent()
     ctx.out.push_str("for ${fx} in ")
@@ -2753,6 +2890,12 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                     matched_any = true
                     break
                 }
+                if m == "into_iter" && expr_is_custom_iter(ast, sema, ctx.locals, receiver) {
+                    src_kind = .CustomIter
+                    src_expr = receiver
+                    matched_any = true
+                    break
+                }
                 let (inner_src, is_bytes) = unwrap_as_bytes_receiver(ast, receiver)
                 src_kind = if is_bytes { .Bytes } else { .Normal }
                 src_expr = inner_src
@@ -2768,6 +2911,9 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
             if is_si {
                 src_kind = sk
                 src_expr = sexp
+            } else if expr_is_custom_iter(ast, sema, ctx.locals, cur) {
+                src_kind = .CustomIter
+                src_expr = cur
             } else {
                 src_expr = cur
             }
@@ -2791,6 +2937,10 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                 matched_any = true
             } else if expr_is_result(ast, sema, ctx.locals, cur) {
                 src_kind = .ResultItem
+                src_expr = cur
+                matched_any = true
+            } else if expr_is_custom_iter(ast, sema, ctx.locals, cur) {
+                src_kind = .CustomIter
                 src_expr = cur
                 matched_any = true
             }
@@ -3337,7 +3487,7 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
         }
     }
 
-    let wrap_block = has_enum || has_rev || has_take || has_skip || has_step || has_chain || has_cycle || has_flat_map || has_zip || has_pred || src_is_range || (src_kind is .Chunks { .. }) || (src_kind is .RChunks { .. }) || (src_kind is .Windows { .. }) || (src_kind is .CharIndices) || (src_kind is .SplitWhitespace) || (src_kind is .SplitInclusive { .. }) || (src_kind is .SplitTerminator { .. }) || (src_kind is .SplitN { .. }) || (src_kind is .RSplit { .. }) || (src_kind is .RSplitN { .. }) || (src_kind is .Once { .. }) || (src_kind is .Repeat { .. }) || (src_kind is .Successors { .. }) || (src_kind is .RepeatWith { .. }) || (src_kind is .FromFn { .. })
+    let wrap_block = has_enum || has_rev || has_take || has_skip || has_step || has_chain || has_cycle || has_flat_map || has_zip || has_pred || src_is_range || (src_kind is .CustomIter) || (src_kind is .Chunks { .. }) || (src_kind is .RChunks { .. }) || (src_kind is .Windows { .. }) || (src_kind is .CharIndices) || (src_kind is .SplitWhitespace) || (src_kind is .SplitInclusive { .. }) || (src_kind is .SplitTerminator { .. }) || (src_kind is .SplitN { .. }) || (src_kind is .RSplit { .. }) || (src_kind is .RSplitN { .. }) || (src_kind is .Once { .. }) || (src_kind is .Repeat { .. }) || (src_kind is .Successors { .. }) || (src_kind is .RepeatWith { .. }) || (src_kind is .FromFn { .. })
     if wrap_block {
         ctx.out.push_str("{\n")
         ctx.indent += 1
@@ -4211,6 +4361,40 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
             ctx.push_line("${frd} = true")
             ctx.push_line("let ${elem} = match ${frv} { .Ok(_frv) => _frv, .Err(_) => break }")
         }
+        .CustomIter => {
+            let fcit = ctx.fresh_tmp("fcit")
+            let fciv = ctx.fresh_tmp("fciv")
+            let direct = is_direct_iter_place(ast, ctx.locals, src_expr)
+            if !direct {
+                if wrap_block { ctx.write_indent() }
+                ctx.out.push_str("let ${fcit} = ")
+                emit_expr(mut ctx, ast, sema, src_expr)
+                ctx.out.push_byte('\n')
+            }
+            if has_rev {
+                let fcirv = ctx.fresh_tmp("fcirv")
+                let ci_el = custom_iter_item_ty(ast, sema, ctx.locals, src_expr)
+                let rv_annot = if !ci_el.is_empty() && !has_infer_placeholder(ci_el) { ": Vec<${ci_el}>" } else { "" }
+                ctx.push_line("let ${fcirv}${rv_annot} = []")
+                ctx.write_indent()
+                ctx.out.push_str("while ")
+                if direct { emit_expr(mut ctx, ast, sema, src_expr) } else { ctx.out.push_str(fcit) }
+                ctx.out.push_str(".next() is .Some(${fciv}) { ${fcirv}.push(${fciv}) }\n")
+                let fri = ctx.fresh_tmp("fri")
+                ctx.push_line("let ${fri}: u64 = ${fcirv}.len()")
+                ctx.push_line("while ${fri} > 0 {")
+                ctx.indent += 1
+                ctx.push_line("${fri} -= 1")
+                ctx.push_line("let ${elem} = ${fcirv}[${fri}]")
+            } else {
+                ctx.push_line("loop {")
+                ctx.indent += 1
+                ctx.write_indent()
+                ctx.out.push_str("let ${elem} = match ")
+                if direct { emit_expr(mut ctx, ast, sema, src_expr) } else { ctx.out.push_str(fcit) }
+                ctx.out.push_str(".next() { .Some(${fciv}) => ${fciv}, .None => break }\n")
+            }
+        }
         .Drain { range } => {
             emit_drain_loop(mut ctx, ast, sema, src_expr, range, elem, "", wrap_block)
         }
@@ -5062,6 +5246,9 @@ priv fn infer_chain_elem_ty_upto(ast: Ast, sema: SemaResult, locals: Map<str, st
         }
         .OptionItem | .ResultItem => {
             unwrap_result_or_option_inner(infer_expr_type(ast, sema, locals, chain.source))
+        }
+        .CustomIter => {
+            custom_iter_item_ty(ast, sema, locals, chain.source)
         }
         .MapKeys { ordered: _ } | .MapValues { ordered: _ } | .MapEntries => {
             let mty = infer_expr_type(ast, sema, locals, chain.source)
@@ -6222,6 +6409,9 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
     let zip_end_vars: Vec<str> = []
     let zip_is_range: Vec<bool> = []
     let zip_is_incl: Vec<bool> = []
+    let zip_is_iter: Vec<bool> = []
+    let zip_iter_direct: Vec<bool> = []
+    let zip_iter_src: Vec<u32> = []
     for st in chain.stages {
         if st is .Zip { other } {
             let zv = ctx.fresh_tmp("zsrc")
@@ -6242,6 +6432,9 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                 zip_end_vars.push(zev)
                 zip_is_range.push(true)
                 zip_is_incl.push(inclusive)
+                zip_is_iter.push(false)
+                zip_iter_direct.push(false)
+                zip_iter_src.push(NO_ID)
             } else {
                 let is_other_chars = false
                 let char_recv = NO_ID
@@ -6253,24 +6446,38 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                         }
                     }
                 }
+                let (is_cust_it, ci_src) = if !is_other_chars { is_custom_iter_call(ast, sema, ctx.locals, o_id) } else { (false, NO_ID) }
+                let direct_ci = is_cust_it && is_direct_iter_place(ast, ctx.locals, ci_src)
                 if is_other_chars {
                     ctx.push_line("let ${zv}: Vec<u32> = []")
                     ctx.write_indent()
                     ctx.out.push_str("for _zch in ")
                     emit_expr(mut ctx, ast, sema, char_recv)
                     ctx.out.push_str(".chars() { let _zchv: u32 = _zch; ${zv}.push(_zchv) }\n")
+                } else if is_cust_it {
+                    if !direct_ci {
+                        ctx.write_indent()
+                        ctx.out.push_str("let ${zv} = ")
+                        emit_expr(mut ctx, ast, sema, ci_src)
+                        ctx.out.push_byte('\n')
+                    }
                 } else {
                     ctx.write_indent()
                     ctx.out.push_str("let ${zv} = ")
                     emit_iter_source_expr(mut ctx, ast, sema, other)
                     ctx.out.push_byte('\n')
                 }
-                ctx.push_line("let ${ziv}: u64 = 0")
+                if !is_cust_it {
+                    ctx.push_line("let ${ziv}: u64 = 0")
+                }
                 zip_vars.push(zv)
                 zip_idx_vars.push(ziv)
                 zip_end_vars.push(zev)
                 zip_is_range.push(false)
                 zip_is_incl.push(false)
+                zip_is_iter.push(is_cust_it)
+                zip_iter_direct.push(direct_ci)
+                zip_iter_src.push(ci_src)
             }
         }
     }
@@ -6280,7 +6487,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
     let nested_short_circuit = has_nested_loop && (has_take || collect_is_fallible_opt || collect_is_fallible_res || chain.terminal == "any" || chain.terminal == "all" || chain.terminal == "find" || chain.terminal == "rfind" || chain.terminal == "position" || chain.terminal == "nth" || chain.terminal == "nth_back" || chain.terminal == "try_fold" || chain.terminal == "try_rfold" || chain.terminal == "try_reduce" || chain.terminal == "try_for_each" || chain.terminal == "find_map" || chain.terminal == "eq" || chain.terminal == "eq_by" || chain.terminal == "ne" || chain.terminal == "cmp" || chain.terminal == "cmp_by" || chain.terminal == "lt" || chain.terminal == "le" || chain.terminal == "gt" || chain.terminal == "ge" || chain.terminal == "partial_cmp" || chain.terminal == "is_sorted" || chain.terminal == "is_sorted_by" || chain.terminal == "is_sorted_by_key")
     let handled_take_rev = has_rev && take_before_rev && !has_skip && !has_filter_like && !has_step && !has_chain && zip_count == 0
     let handled_skip_rev = has_rev && skip_before_rev && !has_take && !has_filter_like && !has_step && !has_chain && zip_count == 0
-    let zip_rev_mode = has_rev && zip_count == 1 && zip_vars.len() == 1 && !zip_is_range[0] && !has_filter_like && !has_skip && !has_take && !has_step && !has_chain && !src_is_range && (chain.src_kind is .Normal)
+    let zip_rev_mode = has_rev && zip_count == 1 && zip_vars.len() == 1 && !zip_is_range[0] && !zip_is_iter[0] && !has_filter_like && !has_skip && !has_take && !has_step && !has_chain && !src_is_range && (chain.src_kind is .Normal)
     let nested_done_var = ctx.fresh_tmp("ndone")
     let brk_stmt = if nested_short_circuit { "${nested_done_var} = true; break" } else { "break" }
     if nested_short_circuit {
@@ -6357,6 +6564,20 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             emit_expr(mut ctx, ast, sema, chain.source)
             ctx.out.push_byte('\n')
             ctx.push_line("if ${cxr} is .Ok(_cx) { ${cv}.push(_cx) }")
+        } else if chain.src_kind is .CustomIter {
+            let cxit = ctx.fresh_tmp("cxit")
+            let cxe = ctx.fresh_tmp("cx")
+            let direct_cx = is_direct_iter_place(ast, ctx.locals, chain.source)
+            if !direct_cx {
+                ctx.write_indent()
+                ctx.out.push_str("let ${cxit} = ")
+                emit_expr(mut ctx, ast, sema, chain.source)
+                ctx.out.push_byte('\n')
+            }
+            ctx.write_indent()
+            ctx.out.push_str("while ")
+            if direct_cx { emit_expr(mut ctx, ast, sema, chain.source) } else { ctx.out.push_str(cxit) }
+            ctx.out.push_str(".next() is .Some(${cxe}) { ${cv}.push(${cxe}) }\n")
         } else {
             ctx.write_indent()
             ctx.out.push_str("for _cx in ")
@@ -6383,6 +6604,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         }
         let (other_is_opt, other_opt_src) = is_option_iter_call(ast, sema, ctx.locals, chain_other_id)
         let (other_is_res, other_res_src) = is_result_iter_call(ast, sema, ctx.locals, chain_other_id)
+        let (other_is_ci, other_ci_src) = is_custom_iter_call(ast, sema, ctx.locals, chain_other_id)
         if other_is_opt {
             let cyo = ctx.fresh_tmp("cyopt")
             ctx.write_indent()
@@ -6397,6 +6619,20 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             emit_expr(mut ctx, ast, sema, other_res_src)
             ctx.out.push_byte('\n')
             ctx.push_line("if ${cyr} is .Ok(_cy) { ${cv}.push(_cy) }")
+        } else if other_is_ci {
+            let cyit = ctx.fresh_tmp("cyit")
+            let cye = ctx.fresh_tmp("cy")
+            let direct_cy = is_direct_iter_place(ast, ctx.locals, other_ci_src)
+            if !direct_cy {
+                ctx.write_indent()
+                ctx.out.push_str("let ${cyit} = ")
+                emit_expr(mut ctx, ast, sema, other_ci_src)
+                ctx.out.push_byte('\n')
+            }
+            ctx.write_indent()
+            ctx.out.push_str("while ")
+            if direct_cy { emit_expr(mut ctx, ast, sema, other_ci_src) } else { ctx.out.push_str(cyit) }
+            ctx.out.push_str(".next() is .Some(${cye}) { ${cv}.push(${cye}) }\n")
         } else {
             ctx.write_indent()
             ctx.out.push_str("for _cy in ")
@@ -6495,6 +6731,44 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             ctx.out.push_str("()")
         }
         ctx.out.push_byte('\n')
+    } else if chain.src_kind is .CustomIter {
+        let cit_v = ctx.fresh_tmp("cit")
+        let civ = ctx.fresh_tmp("civ")
+        let direct = is_direct_iter_place(ast, ctx.locals, chain.source)
+        if !direct {
+            ctx.write_indent()
+            ctx.out.push_str("let ${cit_v} = ")
+            emit_expr(mut ctx, ast, sema, chain.source)
+            ctx.out.push_byte('\n')
+        }
+        if has_rev {
+            let cirv = ctx.fresh_tmp("cirv")
+            let ci_el = custom_iter_item_ty(ast, sema, ctx.locals, chain.source)
+            let rv_annot = if !ci_el.is_empty() && !has_infer_placeholder(ci_el) { ": Vec<${ci_el}>" } else { "" }
+            ctx.push_line("let ${cirv}${rv_annot} = []")
+            ctx.write_indent()
+            ctx.out.push_str("while ")
+            if direct { emit_expr(mut ctx, ast, sema, chain.source) } else { ctx.out.push_str(cit_v) }
+            ctx.out.push_str(".next() is .Some(${civ}) { ${cirv}.push(${civ}) }\n")
+            ctx.push_line("let _ri = ${cirv}.len()")
+            ctx.push_line("while _ri > 0 {")
+            ctx.indent += 1
+            ctx.push_line("_ri -= 1")
+            ctx.push_line("let ${elem} = ${cirv}[_ri]")
+        } else {
+            ctx.push_line("loop {")
+            ctx.indent += 1
+            if has_take && !has_filter_like && !has_skip && zip_count == 0 {
+                ctx.write_indent()
+                ctx.out.push_str("if ${taken_var} >= ")
+                emit_expr(mut ctx, ast, sema, take_expr)
+                ctx.out.push_str(" { break }\n")
+            }
+            ctx.write_indent()
+            ctx.out.push_str("let ${elem} = match ")
+            if direct { emit_expr(mut ctx, ast, sema, chain.source) } else { ctx.out.push_str(cit_v) }
+            ctx.out.push_str(".next() { .Some(${civ}) => ${civ}, .None => break }\n")
+        }
     } else if chain.src_kind is .FromFn { gen_fn } {
         let fopt = ctx.fresh_tmp("ffn")
         let fval = ctx.fresh_tmp("ffnv")
@@ -7543,6 +7817,16 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                         ctx.push_line("${ziv} += 1")
                     } else if zip_rev_mode {
                         ctx.push_line("let ${zel} = ${zv}[_ri]")
+                    } else if zip_is_iter[zip_pos] {
+                        let ziv_el = ctx.fresh_tmp("ziv")
+                        ctx.write_indent()
+                        ctx.out.push_str("let ${zel} = match ")
+                        if zip_iter_direct[zip_pos] {
+                            emit_expr(mut ctx, ast, sema, zip_iter_src[zip_pos])
+                        } else {
+                            ctx.out.push_str(zv)
+                        }
+                        ctx.out.push_str(".next() { .Some(${ziv_el}) => ${ziv_el}, .None => break }\n")
                     } else {
                         ctx.push_line("if ${ziv} >= ${zv}.len() { break }")
                         ctx.push_line("let ${zel} = ${zv}[${ziv}]")
@@ -12417,5 +12701,118 @@ test "iter wave72d chunks_mut zip enum custom iterator next e2e" {
     assert(out.code.contains(".next()"))
     provide { std.sys.Host } {
         check_iter_e2e("wave72d_cmut_zip_enum_iter", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave73d custom iter primary source for and fused chains e2e" {
+    let src = """
+    pub struct RangeIter {
+        pub cur: i64,
+        pub end: i64,
+    }
+
+    impl RangeIter {
+        pub fn new(start: i64, end: i64) -> RangeIter {
+            RangeIter { cur: start, end }
+        }
+    }
+
+    impl Iterator for RangeIter {
+        type Item = i64;
+        fn next(&mut self) -> Option<i64> {
+            if self.cur >= self.end {
+                None
+            } else {
+                let v = self.cur;
+                self.cur += 1;
+                Some(v)
+            }
+        }
+    }
+
+    pub fn custom_iter_for_sum() -> (i64, i64, i64) {
+        let mut s1: i64 = 0;
+        for x in RangeIter::new(1, 5) {
+            s1 += x;
+        }
+        let mut s2: i64 = 0;
+        for (i, x) in RangeIter::new(10, 13).enumerate() {
+            s2 += (i as i64) * 100 + x;
+        }
+        let mut s3: i64 = 0;
+        for x in RangeIter::new(0, 10).take(6).filter(|v| *v % 2 == 0) {
+            s3 += x;
+        }
+        (s1, s2, s3)
+    }
+
+    pub fn custom_iter_fused_collect() -> Vec<i64> {
+        RangeIter::new(1, 10)
+            .map(|x| x * 3)
+            .filter(|x| *x % 2 == 0)
+            .take(3)
+            .collect::<Vec<_>>()
+    }
+
+    pub fn custom_iter_terminals() -> (i64, usize, i64, bool, bool, Option<i64>) {
+        let sum_v: i64 = RangeIter::new(1, 6).sum();
+        let cnt_v: usize = RangeIter::new(1, 6).filter(|x| *x > 2).count();
+        let fold_v: i64 = RangeIter::new(1, 5).fold(0i64, |acc, x| acc + x * x);
+        let any_v: bool = RangeIter::new(1, 5).any(|x| x == 3);
+        let all_v: bool = RangeIter::new(1, 5).all(|x| x > 0);
+        let find_v: Option<i64> = RangeIter::new(1, 10).find(|x| x * x > 10);
+        (sum_v, cnt_v, fold_v, any_v, all_v, find_v)
+    }
+
+    pub fn custom_iter_zip_chain() -> (Vec<(i64, i64)>, Vec<(i64, i64)>, Vec<i64>, Vec<i64>, Vec<i64>) {
+        let xs = [10i64, 20, 30];
+        let z1: Vec<(i64, i64)> = RangeIter::new(1, 5).zip(xs.iter().copied()).collect();
+        let z2: Vec<(i64, i64)> = xs.iter().copied().zip(RangeIter::new(100, 105)).collect();
+        let c1: Vec<i64> = RangeIter::new(1, 3).chain(xs.iter().copied()).collect();
+        let c2: Vec<i64> = xs.iter().copied().chain(RangeIter::new(7, 9)).collect();
+        let c3: Vec<i64> = RangeIter::new(1, 3).chain(RangeIter::new(5, 7)).collect();
+        (z1, z2, c1, c2, c3)
+    }
+
+    pub fn custom_iter_local_state() -> (Vec<i64>, Vec<i64>, i64, Vec<i64>) {
+        let mut it = RangeIter::new(1, 6);
+        let first_two: Vec<i64> = it.by_ref().take(2).collect();
+        let rest: Vec<i64> = it.collect();
+        let into_s: i64 = RangeIter::new(1, 4).into_iter().map(|x| x * 10).sum();
+        let rev_v: Vec<i64> = RangeIter::new(1, 4).rev().collect();
+        (first_two, rest, into_s, rev_v)
+    }
+
+    #[test]
+    fn test_wave73d_runtime() {
+        let (s1, s2, s3) = custom_iter_for_sum();
+        assert_eq!(s1, 10);
+        assert_eq!(s2, 333);
+        assert_eq!(s3, 6);
+        assert_eq!(custom_iter_fused_collect(), vec![6, 12, 18]);
+        let (sum_v, cnt_v, fold_v, any_v, all_v, find_v) = custom_iter_terminals();
+        assert_eq!(sum_v, 15);
+        assert_eq!(cnt_v, 3);
+        assert_eq!(fold_v, 30);
+        assert!(any_v);
+        assert!(all_v);
+        assert_eq!(find_v, Some(4));
+        let (z1, z2, c1, c2, c3) = custom_iter_zip_chain();
+        assert_eq!(z1, vec![(1, 10), (2, 20), (3, 30)]);
+        assert_eq!(z2, vec![(10, 100), (20, 101), (30, 102)]);
+        assert_eq!(c1, vec![1, 2, 10, 20, 30]);
+        assert_eq!(c2, vec![10, 20, 30, 7, 8]);
+        assert_eq!(c3, vec![1, 2, 5, 6]);
+        let (first_two, rest, into_s, rev_v) = custom_iter_local_state();
+        assert_eq!(first_two, vec![1, 2]);
+        assert_eq!(rest, vec![3, 4, 5]);
+        assert_eq!(into_s, 60);
+        assert_eq!(rev_v, vec![3, 2, 1]);
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(out.code.contains(".next()"))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave73d_custom_iter_primary", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }
