@@ -6732,3 +6732,50 @@ test "emit and e2e blood test wave 55a array default wrapping_neg ordering cast 
         check_emitted_pkg("wave55a_array_default_subtle", src)?
     }
 }
+
+test "emit and e2e blood check wave 56a const generic impl strip self mut clone and unwrap_u8 neg" {
+    let src = """
+    pub struct Builder {
+        pub vals: Vec<u8>,
+        pub flag: bool,
+    }
+
+    impl Builder {
+        pub fn with_flag(&mut self, f: bool) -> Builder {
+            self.flag = f;
+            Builder { vals: self.vals.clone(), flag: self.flag }
+        }
+    }
+
+    pub struct Boxed<const N: usize> {
+        pub data: Vec<u8>,
+    }
+
+    impl<const N: usize> Boxed<N> {
+        pub fn make(d: &[u8]) -> Self {
+            Self { data: d.to_vec() }
+        }
+        pub fn len(&self) -> usize {
+            self.data.len()
+        }
+    }
+
+    #[derive(Copy, Clone)]
+    pub struct C(u8);
+    impl C {
+        pub fn unwrap_u8(&self) -> u8 { self.0 }
+    }
+
+    pub fn neg_mask(choice: C) -> u8 {
+        (-(choice.unwrap_u8() as i8)) as u8
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("pub fn Boxed.make(")
+    assert !out.code.contains("Boxed<N>")
+    assert out.code.contains("std.u8.wrapping_neg(")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave56a_const_gen_impl_unwrap_u8_neg", src)?
+    }
+}

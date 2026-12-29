@@ -3096,6 +3096,26 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
         "Unknown"
     }
     let target_ty = strip_lifetimes_in_bound(raw_target_ty).replace("<impl ", "<").replace(", impl ", ", ").replace("<dyn ", "<").replace(", dyn ", ", ")
+    let target_has_const_g = false
+    let target_all_const_g = imp.generics.len > 0
+    for cgi_t in 0..imp.generics.len {
+        let cgidx_t = (imp.generics.start + cgi_t).to_u64()
+        if cgidx_t < ast.id_pool.len() {
+            let cgid_t = ast.id_pool[cgidx_t]
+            if cgid_t.to_u64() < ast.generic_params.len() {
+                if ast.generic_params[cgid_t.to_u64()].is_const {
+                    target_has_const_g = true
+                } else {
+                    target_all_const_g = false
+                }
+            }
+        }
+    }
+    if target_all_const_g && target_ty.contains("<") {
+        target_ty = strip_generic_args(target_ty)
+    } else if target_has_const_g && target_ty.contains("<") {
+        target_ty = strip_const_generic_args(target_ty)
+    }
     let target_base = strip_generic_args(target_ty)
     if !target_base.is_empty() && !sema.structs.contains_str(target_base) && !sema.enums.contains_str(target_base) {
         let alias_head = resolve_alias_base(ctx, target_base)

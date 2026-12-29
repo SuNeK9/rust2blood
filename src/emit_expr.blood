@@ -74,7 +74,8 @@ pub fn emit_block_contents(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id
                     }
                     if ast.exprs[tail.to_u64()].kind is .Path { path: tp, .. } {
                         let tpr = span_str(ast.src, tp)
-                        if !tpr.contains("::") && ctx.mut_noncopy_params.contains(tpr) {
+                        let tpr_self_mut = tpr == "self" && ctx.mut_vars.contains("self") && !ctx.current_fn_ret.is_empty() && !is_copy_type(sema, ctx.current_fn_ret)
+                        if !tpr.contains("::") && (ctx.mut_noncopy_params.contains(tpr) || tpr_self_mut) {
                             ctx.out.push_str(".clone()")
                         }
                     } else if ast.exprs[tail.to_u64()].kind is .Index { .. } && ctx.current_fn_ret.starts_with("Vec<") {
@@ -2735,11 +2736,23 @@ priv fn emit_unary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: UnOp, opera
         .Neg => {
             let neg_ty = infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, operand)
             let neg_u = unwrap_parens_id(ast, operand)
-            if neg_ty.is_empty() && neg_u != NO_ID && neg_u.to_u64() < ast.exprs.len() {
+            while neg_u != NO_ID && neg_u.to_u64() < ast.exprs.len() {
+                match ast.exprs[neg_u.to_u64()].kind {
+                    .Cast { expr: ce_n, .. } => { neg_u = unwrap_parens_id(ast, ce_n) }
+                    .Paren { inner: pi_n } => { neg_u = unwrap_parens_id(ast, pi_n) }
+                    _ => break
+                }
+            }
+            if neg_u != NO_ID && neg_u.to_u64() < ast.exprs.len() {
                 if ast.exprs[neg_u.to_u64()].kind is .MethodCall { receiver: nr, method: nm, .. } {
-                    let nr_ty = strip_generic_args(infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, nr))
-                    if !nr_ty.is_empty() && sema.method_sigs.get_view("${nr_ty}.${span_str(ast.src, nm)}") is .Some(msig_n) {
-                        neg_ty = msig_n.ret_type.clone()
+                    let nmr_n = span_str(ast.src, nm)
+                    if nmr_n == "unwrap_u8" {
+                        neg_ty = "u8"
+                    } else if neg_ty.is_empty() || neg_ty == "i64" {
+                        let nr_ty = strip_generic_args(infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, nr))
+                        if !nr_ty.is_empty() && sema.method_sigs.get_view("${nr_ty}.${nmr_n}") is .Some(msig_n) {
+                            neg_ty = msig_n.ret_type.clone()
+                        }
                     }
                 }
             }
@@ -2747,7 +2760,7 @@ priv fn emit_unary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: UnOp, opera
                 ctx.out.push_str("std.")
                 ctx.out.push_str(neg_ty)
                 ctx.out.push_str(".wrapping_neg(")
-                emit_expr(mut ctx, ast, sema, operand)
+                emit_expr(mut ctx, ast, sema, neg_u)
                 ctx.out.push_byte(')')
             } else {
                 ctx.out.push_byte('-')
@@ -3125,6 +3138,22 @@ priv fn emit_cast(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32, ty
         }
     }
     let eff_cast_id = unwrap_parens_id(ast, expr_id)
+    if target_ty == "u8" && eff_cast_id != NO_ID && eff_cast_id.to_u64() < ast.exprs.len() {
+        if ast.exprs[eff_cast_id.to_u64()].kind is .Unary { op: .Neg, operand: un_op } {
+            let un_i = unwrap_parens_id(ast, un_op)
+            while un_i != NO_ID && un_i.to_u64() < ast.exprs.len() {
+                match ast.exprs[un_i.to_u64()].kind {
+                    .Cast { expr: ce_u, .. } => { un_i = unwrap_parens_id(ast, ce_u) }
+                    .Paren { inner: pi_u } => { un_i = unwrap_parens_id(ast, pi_u) }
+                    _ => break
+                }
+            }
+            if un_i != NO_ID && un_i.to_u64() < ast.exprs.len() && ast.exprs[un_i.to_u64()].kind is .MethodCall { method: um_n, .. } && span_str(ast.src, um_n) == "unwrap_u8" {
+                emit_expr(mut ctx, ast, sema, expr_id)
+                return
+            }
+        }
+    }
     if src_ty.is_empty() && eff_cast_id != NO_ID && eff_cast_id.to_u64() < ast.exprs.len() {
         match ast.exprs[eff_cast_id.to_u64()].kind {
             .Call { callee: cc, .. } => {
