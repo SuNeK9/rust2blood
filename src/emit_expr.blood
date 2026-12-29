@@ -1012,6 +1012,16 @@ pub fn emit_expr(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32) {
             let fraw = span_str(ast.src, field)
             if is_all_digits(fraw) {
                 let tty = infer_expr_type(ast, sema, ctx.locals, target)
+                if tty.is_empty() && target != NO_ID && target.to_u64() < ast.exprs.len() {
+                    if ast.exprs[target.to_u64()].kind is .Call { callee: fcal, .. } {
+                        if fcal != NO_ID && fcal.to_u64() < ast.exprs.len() && ast.exprs[fcal.to_u64()].kind is .Path { path: fp, .. } {
+                            let fpn = strip_raw_ident(last_path_segment(span_str(ast.src, fp)))
+                            if ctx.ext_fn_ret_types.get_view(fpn) is .Some(frt) {
+                                tty = frt.to_owned()
+                            }
+                        }
+                    }
+                }
                 if !tty.starts_with("(") {
                     ctx.out.push_byte('f')
                 }
@@ -2001,7 +2011,7 @@ priv fn emit_unary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: UnOp, opera
                     }
                 }
             }
-            let is_int_not = is_int_blood_type(oty)
+            let is_int_not = is_int_blood_type(oty) || (oty.is_empty() && ctx.bitwise_int_ctx)
             ctx.out.push_byte(if is_int_not { '~' } else { '!' })
             emit_expr(mut ctx, ast, sema, operand)
         }
@@ -2160,9 +2170,18 @@ priv fn emit_binary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: BinOp, lhs
             ctx.out.push_byte('}')
             return
     }
+    let saved_bw = ctx.bitwise_int_ctx
+    let is_bw_op = op is .BitAnd || op is .BitOr || op is .BitXor
+    if is_bw_op && !saved_bw {
+        let blt = infer_expr_type(ast, sema, ctx.locals, lhs)
+        let brt = infer_expr_type(ast, sema, ctx.locals, rhs)
+        if is_int_blood_type(blt) || is_int_blood_type(brt) {
+            ctx.bitwise_int_ctx = true
+        }
+    }
     emit_expr(mut ctx, ast, sema, lhs)
     ctx.out.push_str(op_str)
-    if (op is .Shl || op is .Shr) && !is_untyped_int_expr(ast, rhs) {
+    if (op is .Shl || op is .Shr || op is .ShlAssign || op is .ShrAssign) && !is_untyped_int_expr(ast, rhs) {
         let lty = infer_expr_type(ast, sema, ctx.locals, lhs)
         let rty = infer_expr_type(ast, sema, ctx.locals, rhs)
         if is_int_blood_type(lty) && is_int_blood_type(rty) && lty != rty {
@@ -2171,10 +2190,12 @@ priv fn emit_binary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: BinOp, lhs
             ctx.out.push_str(").to_")
             ctx.out.push_str(lty)
             ctx.out.push_str("()")
+            ctx.bitwise_int_ctx = saved_bw
             return
         }
     }
     emit_expr(mut ctx, ast, sema, rhs)
+    ctx.bitwise_int_ctx = saved_bw
 }
 
 priv fn emit_cast(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32, ty_id: u32) {
@@ -3385,6 +3406,11 @@ priv fn emit_arg_list(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, args: IdRang
                 }
             }
         }
+        if needs_mut && aid != NO_ID && aid.to_u64() < ast.exprs.len() {
+            if ast.exprs[aid.to_u64()].kind is .Closure { .. } {
+                needs_mut = false
+            }
+        }
         if needs_mut {
             ctx.out.push_str("mut ")
         }
@@ -3571,11 +3597,11 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                 emit_expr(mut ctx, ast, sema, receiver)
                 ctx.out.push_str(" { .Ok(")
                 ctx.out.push_str(mv)
-                ctx.out.push_str(") => .Ok(")
+                ctx.out.push_str(") => Result.Ok(")
                 ctx.out.push_str(mv)
                 ctx.out.push_str("), .Err(")
                 ctx.out.push_str(bind)
-                ctx.out.push_str(") => .Err(")
+                ctx.out.push_str(") => Result.Err(")
                 if b != NO_ID {
                     emit_expr(mut ctx, ast, sema, b)
                 } else {
@@ -4194,6 +4220,18 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                         ctx.out.push_str(".clone()")
                     }
                     return
+                }
+                if extract_generic_arg(ctx.current_fn_ret, "Option<") is .Some(oe) {
+                    let oeb = oe.trim()
+                    if is_int_blood_type(rty) && is_int_blood_type(oeb) {
+                        emit_expr(mut ctx, ast, sema, receiver)
+                        if rty != oeb {
+                            ctx.out.push_str(".to_")
+                            ctx.out.push_str(oeb)
+                            ctx.out.push_str("()")
+                        }
+                        return
+                    }
                 }
                 let ret_elem = if extract_generic_arg(ctx.current_fn_ret, "Vec<") is .Some(ve) {
                     strip_generic_args(ve)
@@ -5395,6 +5433,11 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                         }
                     }
                 }
+            }
+        }
+        if needs_mut && aid != NO_ID && aid.to_u64() < ast.exprs.len() {
+            if ast.exprs[aid.to_u64()].kind is .Closure { .. } {
+                needs_mut = false
             }
         }
         if needs_mut {

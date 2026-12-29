@@ -4983,3 +4983,51 @@ test "emit and e2e blood check wave 21a cmp ordering try_from parens and array f
         check_emitted_pkg("wave21a_cmp_ordering_try_from_parens", src)?
     }
 }
+
+test "emit wave 22a bitwise int not fn_ret_types map_err shl_assign fnmut" {
+    let src = """
+    pub fn mask_ext(x: u16) -> u16 {
+        x & !EXT_MASK_A & !EXT_MASK_B
+    }
+
+    pub fn is_zero_w(c: char) -> bool {
+        lookup_width(c).0 == 0
+    }
+
+    pub fn opt_w(x: u8) -> Option<usize> {
+        Some(x.into())
+    }
+
+    pub fn map_e(r: Result<u32, u32>, i: u32) -> Result<u32, u32> {
+        let _ = r.map_err(|e| e + i)?;
+        Ok(0)
+    }
+
+    pub fn shl_a(mut m: i64, n: usize) -> i64 {
+        m <<= n;
+        m
+    }
+
+    pub fn run_cb<F: FnMut(usize)>(n: usize, mut f: F) {
+        f(n);
+    }
+
+    pub fn use_cb(n: usize) {
+        run_cb(n, |i| { let _ = i; });
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {
+        fn_ret_types: ["lookup_width=(u8, WidthInfo)"]
+    })
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("~EXT_MASK_A")
+    assert out.code.contains("~EXT_MASK_B")
+    assert out.code.contains("lookup_width(c).0")
+    assert out.code.contains("x.to_u64()")
+    assert out.code.contains("Result.Ok(")
+    assert out.code.contains("Result.Err(")
+    assert out.code.contains("m <<= (n).to_i64()")
+    assert !out.code.contains("mut f: (u64) -> ()")
+    assert !out.code.contains("mut { i =>")
+}

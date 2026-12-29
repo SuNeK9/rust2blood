@@ -136,6 +136,7 @@ pub struct EmitCtx {
     pub in_test_fn: bool
     pub root_fn_ret_types: Map<str, str>
     pub ext_fn_ret_types: Map<str, str>
+    pub bitwise_int_ctx: bool
     pub local_closures: Map<str, u32>
     pub trait_supers_map: Map<str, Vec<str>>
     pub mut_slice_aliases: Map<str, (str, str)>
@@ -515,6 +516,7 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         in_test_fn: false
         root_fn_ret_types: Map.new<str, str>()
         ext_fn_ret_types: ext_rets
+        bitwise_int_ctx: false
         local_closures: Map.new<str, u32>()
         trait_supers_map: Map.new<str, Vec<str>>()
         mut_slice_aliases: Map.new<str, (str, str)>()
@@ -2800,14 +2802,15 @@ priv fn emit_param_list(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, params: Id
                         ctx.destructured_params.push((pname.clone(), p.pat))
                     }
                 }
-                if is_param_mut(ast, p) && !ctx.shadowed_slice_params.contains(raw) {
-                    ctx.out.push_str("mut ")
-                    ctx.mut_vars.insert(raw.clone())
-                }
                 let bty = if p.ty != NO_ID {
                     map_rust_type(ast, sema, p.ty)
                 } else {
                     "i64"
+                }
+                let is_fn_bound_param = ctx.fn_bound_substs.contains_str(bty)
+                if is_param_mut(ast, p) && !ctx.shadowed_slice_params.contains(raw) && !is_fn_bound_param {
+                    ctx.out.push_str("mut ")
+                    ctx.mut_vars.insert(raw.clone())
                 }
                 let mapped_bty: str = if ctx.fn_bound_substs.get_view(bty) is .Some(fn_sig) {
                     fn_sig.to_owned()
