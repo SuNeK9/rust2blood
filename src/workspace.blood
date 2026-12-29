@@ -378,12 +378,66 @@ pub fn ws_strip_unavailable_dev_dep_blocks(src: str, missing_dev_deps: Set<str>)
                 }
             }
         }
+        // Drop `#[test]` functions whose body directly calls an unavailable `[dev-dependencies]` crate
+        // (e.g. `sha1-smol` `spray_and_pray` calling `rand::thread_rng()` / `openssl::...`).
+        if trim == "#[test]" {
+            let j = i + 1
+            while j < lines.len() {
+                let tj = lines[j].trim()
+                if tj.is_empty() || tj.starts_with("#[") || tj.starts_with("//") {
+                    j += 1
+                    continue
+                }
+                break
+            }
+            if j < lines.len() && lines[j].trim().contains("fn ") {
+                let depth: i64 = 0
+                let saw_brace = false
+                let k = j
+                let refs_missing = false
+                while k < lines.len() {
+                    let lk = lines[k]
+                    let tl = lk.trim()
+                    if !tl.starts_with("//") {
+                        for d in missing_dev_deps.items_view() {
+                            if tl.contains("${d}::") {
+                                refs_missing = true
+                                break
+                            }
+                        }
+                    }
+                    let dl = ws_brace_delta(lk)
+                    if lk.contains("{") { saw_brace = true }
+                    depth += dl
+                    k += 1
+                    if saw_brace && depth <= 0 { break }
+                }
+                if refs_missing {
+                    i = k
+                    continue
+                }
+            }
+        }
+        // Drop bare `extern crate <missing_dev_dep>;` inside `#[cfg(test)]` modules.
+        if trim.starts_with("extern crate ") && trim.ends_with(";") {
+            let is_miss = false
+            for d in missing_dev_deps.items_view() {
+                if ws_line_refs_dep(trim, d) {
+                    is_miss = true
+                    break
+                }
+            }
+            if is_miss {
+                i += 1
+                continue
+            }
+        }
         // Drop `<missing_dev_dep>::<macro>! { ... }` / `<missing_dev_dep>! { ... }` blocks and `use <missing_dev_dep>::...;`.
         let matched_dep = false
         if !trim.starts_with("//") {
             if trim.starts_with("use ") && trim.ends_with(";") {
                 for d in missing_dev_deps.items_view() {
-                    if trim.starts_with("use ${d}::") || trim.starts_with("use ${d};") {
+                    if trim.starts_with("use ${d}::") || trim.starts_with("use ${d};") || trim.starts_with("use self::${d}::") {
                         matched_dep = true
                         break
                     }

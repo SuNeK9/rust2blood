@@ -263,6 +263,13 @@ pub fn sample_literal_for(ty: str, index: u64, edges: bool, mut rng: Rng) -> str
     "${n}${ty}"
 }
 
+priv fn verify_result_suffixes_for(result_ty: str, orig_ret: str) -> (str, str) {
+    if orig_ret == "char" {
+        return (" as u32", "")
+    }
+    verify_result_suffixes(result_ty)
+}
+
 priv fn verify_result_suffixes(result_ty: str) -> (str, str) {
     if result_ty == "str" {
         return (".to_string()", "")
@@ -344,7 +351,7 @@ priv fn emit_verify_main_body(
     out.push_str("fn main() {\n")
     for i in 0..fns.len() {
         let f = fns[i]
-        let (orig_suffix, bind_suffix) = verify_result_suffixes(f.result)
+        let (orig_suffix, bind_suffix) = verify_result_suffixes_for(f.result, f.orig_ret)
         let is_batch = verify_contains_str(batch_fns, f.name)
         let vectors: Vec<str> = []
         let has_mut_slice = false
@@ -491,6 +498,31 @@ priv fn emit_verify_main_body(
                     bind_args.push_str("(")
                     bind_args.push_str(ch_lit)
                     bind_args.push_str(" as u32)")
+                    continue
+                }
+                if is_abi_option(aty) {
+                    let inner = abi_option_inner(aty)
+                    if s % 3 == 0 {
+                        orig_args.push_str("None")
+                        bind_args.push_str("None")
+                    } else {
+                        let iv = sample_literal_for(inner, s, false, mut rng)
+                        if osz == "opt_usize" || osz == "opt_isize" {
+                            let target = if osz == "opt_usize" { "usize" } else { "isize" }
+                            orig_args.push_str("Some((")
+                            orig_args.push_str(iv.clone())
+                            orig_args.push_str(") as ")
+                            orig_args.push_str(target)
+                            orig_args.push_byte(')')
+                        } else {
+                            orig_args.push_str("Some(")
+                            orig_args.push_str(iv.clone())
+                            orig_args.push_byte(')')
+                        }
+                        bind_args.push_str("Some(")
+                        bind_args.push_str(iv)
+                        bind_args.push_byte(')')
+                    }
                     continue
                 }
                 if osz == "vec" {

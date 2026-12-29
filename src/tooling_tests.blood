@@ -2787,3 +2787,41 @@ test "wave 39b implicit optional-dep features and cli --features --no-default-fe
     assert dis.contains("std")
     assert dis.contains("serde")
 }
+
+test "e2e wave 40b bridge verify option params char return and dev-dep test strip" {
+    let devs = Set.new<str>()
+    let _ = devs.insert("rand")
+    let _ = devs.insert("openssl")
+    let sha_test = "#[cfg(test)]\nmod tests {\n    extern crate rand;\n    #[test]\n    fn ok_t() { assert_eq!(1, 1); }\n    #[test]\n    fn bad_t() {\n        use self::rand::Rng;\n        let _ = rand::thread_rng();\n    }\n}\n"
+    let stripped = ws_strip_unavailable_dev_dep_blocks(sha_test, devs)
+    assert stripped.contains("ok_t")
+    assert !stripped.contains("bad_t")
+    assert !stripped.contains("extern crate rand")
+
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave40b_opt_char_verify"
+        let src_path = "${base}/opt_char.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        pub fn unwrap_or_add(a: Option<i32>, b: i32) -> i32 {
+            match a {
+                Some(v) => v.wrapping_add(b),
+                None => b,
+            }
+        }
+        pub fn opt_usize_or(a: Option<usize>, fallback: usize) -> usize {
+            match a {
+                Some(v) => v,
+                None => fallback,
+            }
+        }
+        pub fn next_ascii(c: char) -> char {
+            if c == 'z' { 'a' } else { 'Z' }
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir, "--verify", "--count", "6", "--namespace", "optchar"])
+        assert rc == 0
+    }
+}

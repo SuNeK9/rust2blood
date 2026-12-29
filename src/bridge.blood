@@ -20,6 +20,7 @@ pub struct BridgeFn {
     pub args: Vec<BridgeArg>
     pub result: str
     pub has_needs: bool
+    pub orig_ret: str = ""
 }
 
 pub struct BridgeConfig {
@@ -212,6 +213,9 @@ pub fn parse_abi_return_type(raw: str) -> str {
     let norm = normalize_spaces(raw)
     if norm == "str" || norm == "&'static str" || norm == "&str" || norm == "String" {
         return "str"
+    }
+    if norm == "char" {
+        return "u32"
     }
     let sc = normalize_abi_scalar_or_size(norm)
     if sc.len() > 0 {
@@ -602,6 +606,13 @@ pub fn rust_to_abi_type(raw: str) -> str {
         "str"
     } else if norm == "char" {
         "u32"
+    } else if norm.starts_with("Option<") && norm.ends_with(">") && norm.len() > 8 {
+        let ev: view str = norm[7..(norm.len() - 1)]
+        let elem = normalize_abi_scalar_or_size(ev.to_owned())
+        if elem.len() > 0 {
+            return "Option<${elem}>"
+        }
+        return ""
     } else if norm.starts_with("Vec<") && norm.ends_with(">") && norm.len() > 5 {
         let ev: view str = norm[4..(norm.len() - 1)]
         let elem = ev.trim()
@@ -674,6 +685,12 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str) -> BridgeArg f
             orig_size = "isize"
         } else if rnorm == "char" {
             orig_size = "char"
+        } else if rnorm.starts_with("Option<") && rnorm.ends_with(">") && rnorm.len() > 8 {
+            let ev: view str = rnorm[7..(rnorm.len() - 1)]
+            let elem = ev.trim()
+            if elem == "usize" { orig_size = "opt_usize" }
+            else if elem == "isize" { orig_size = "opt_isize" }
+            else { orig_size = "opt" }
         } else if rnorm.starts_with("Vec<") && rnorm.ends_with(">") && rnorm.len() > 5 {
             let ev: view str = rnorm[4..(rnorm.len() - 1)]
             let elem = ev.trim()
@@ -697,7 +714,7 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str) -> BridgeArg f
             ty = norm
         }
     }
-    if !is_abi_scalar(ty) && !is_abi_slice(ty) {
+    if !is_abi_scalar(ty) && !is_abi_slice(ty) && !(is_abi_option(ty) && is_abi_scalar(abi_option_inner(ty))) {
         fail BridgeError { message: "${fn_name}.${field}: unsupported ABI type" }
     }
     BridgeArg { name: field, ty: ty, is_mut: is_mut, orig_size: orig_size }
@@ -758,6 +775,7 @@ priv fn parse_pub_fn_line(line: str, is_rust: bool) -> Option<BridgeFn> fails { 
     if ret_raw.contains("fails") {
         return .None
     }
+    let orig_ret = if normalize_spaces(ret_raw) == "char" { "char" } else { "" }
     let ret_ty = parse_abi_return_type(ret_raw)
     if ret_ty.len() == 0 {
         return .None
@@ -789,7 +807,7 @@ priv fn parse_pub_fn_line(line: str, is_rust: bool) -> Option<BridgeFn> fails { 
             }
         }
     }
-    .Some(BridgeFn { name: fn_name, args: move args, result: ret_ty, has_needs: has_needs })
+    .Some(BridgeFn { name: fn_name, args: move args, result: ret_ty, has_needs: has_needs, orig_ret: orig_ret })
 }
 
 pub fn parse_bridge_signatures(src: str, is_rust: bool) -> Vec<BridgeFn> fails { BridgeError } {
@@ -906,6 +924,16 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
         }
         let arg = f.args[i]
         let is_mut_slice = is_abi_mut_slice(arg.ty)
+        if is_export && is_abi_option(arg.ty) {
+            let inner = abi_option_inner(arg.ty)
+            out.push_byte('x')
+            out.push_u64(i)
+            out.push_str("_has: u8, x")
+            out.push_u64(i)
+            out.push_str("_val: ")
+            out.push_str(inner)
+            continue
+        }
         if is_mut_slice {
             out.push_str("mut ")
         }
@@ -980,6 +1008,12 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
                 call_buf.push_str("(std.text.from_utf8_slice(x")
                 call_buf.push_u64(i)
                 call_buf.push_str(") catch { std.Malformed { .. } => \"\" })")
+            } else if is_abi_option(f.args[i].ty) {
+                call_buf.push_str("(if x")
+                call_buf.push_u64(i)
+                call_buf.push_str("_has != 0 { Option.Some(x")
+                call_buf.push_u64(i)
+                call_buf.push_str("_val) } else { Option.None })")
             } else if f.args[i].orig_size.starts_with("vec") {
                 call_buf.push_byte('x')
                 call_buf.push_u64(i)
@@ -1123,6 +1157,15 @@ priv fn push_c_proto(mut out: std.bytes.Bytes, f: BridgeFn) {
                 out.push_str("_ptr, size_t x")
                 out.push_u64(j)
                 out.push_str("_len")
+            } else if is_abi_option(ty) {
+                let inner = abi_option_inner(ty)
+                out.push_str("uint8_t x")
+                out.push_u64(j)
+                out.push_str("_has, ")
+                out.push_str(abi_to_c_type(inner))
+                out.push_str(" x")
+                out.push_u64(j)
+                out.push_str("_val")
             } else {
                 out.push_str(abi_to_c_type(ty))
                 out.push_str(" x")
@@ -1285,6 +1328,19 @@ priv fn gen_bindings_rs(fns: Vec<BridgeFn>, batch_fns: Vec<str>) -> str {
                 }
                 call_args.push_u64(j)
                 call_args.push_str(".len()")
+            } else if is_abi_option(ty) {
+                let inner = abi_option_inner(ty)
+                externs.push_byte('x')
+                externs.push_u64(j)
+                externs.push_str("_has: u8, x")
+                externs.push_u64(j)
+                externs.push_str("_val: ")
+                externs.push_str(inner)
+                call_args.push_str("(if x")
+                call_args.push_u64(j)
+                call_args.push_str(".is_some() { 1u8 } else { 0u8 }), x")
+                call_args.push_u64(j)
+                call_args.push_str(".unwrap_or_default()")
             } else {
                 externs.push_byte('x')
                 externs.push_u64(j)
@@ -1527,7 +1583,21 @@ priv fn gen_bindings_py(fns: Vec<BridgeFn>) -> str {
             let ty = f.args[j].ty
             methods.push_str(", x")
             methods.push_u64(j)
-            if is_abi_slice(ty) {
+            if is_abi_option(ty) {
+                let inner = abi_option_inner(ty)
+                let ct = abi_to_ctypes(inner)
+                init.push_str("c.c_uint8, c.")
+                init.push_str(ct)
+                pcall.push_str("0 if x")
+                pcall.push_u64(j)
+                pcall.push_str(" is None else 1, _scalar(c.")
+                pcall.push_str(ct)
+                pcall.push_str(", 0 if x")
+                pcall.push_u64(j)
+                pcall.push_str(" is None else x")
+                pcall.push_u64(j)
+                pcall.push_byte(')')
+            } else if is_abi_slice(ty) {
                 let is_m = is_abi_mut_slice(ty)
                 let elem = abi_slice_elem(ty)
                 if is_m {
