@@ -6126,3 +6126,56 @@ test "e2e blood test wave 45a local struct enum hoist while let slice rest diges
         test_emitted_pkg("wave45a_local_hoist_slice_while", src)?
     }
 }
+
+test "emit wave 46a cross-file field noncopy consumers impl where bounds and bfs into" {
+    let src = """
+    pub struct Node(pub u32);
+    pub struct Edge(pub u32, pub u32);
+    pub struct Graph {
+        edges: Vec<Edge>,
+    }
+    impl From<u32> for Node {
+        fn from(v: u32) -> Self { Node(v) }
+    }
+    impl Node {
+        pub fn neighbors(&self, graph: &Graph) -> Vec<Node> {
+            graph.edges.iter().filter(|e| e.0 == self.0).map(|e| e.1.into()).collect()
+        }
+    }
+
+    pub struct Bag<T> {
+        items: Vec<T>,
+    }
+    impl<T> Bag<T>
+    where
+        T: Eq + Hash,
+    {
+        pub fn has(&self, x: T) -> bool {
+            self.items.contains(&x)
+        }
+    }
+
+    #[derive(Copy, Clone)]
+    pub struct Input {
+        inner: ExtSlice,
+    }
+
+    pub fn rot_ext(x: ExtQuad) -> u32 {
+        let ExtQuad(a, b, c, d) = x;
+        a.rotate_left(5) ^ b ^ c ^ d
+    }
+    """
+    let ext_rets: Vec<str> = [
+        "@noncopy:ExtSlice=1",
+        "@field:ExtQuad.f0=u32",
+        "@field:ExtQuad.f1=u32",
+        "@field:ExtQuad.f2=u32",
+        "@field:ExtQuad.f3=u32",
+    ]
+    let out = transpile_source(src, TranspileOptions { fn_ret_types: ext_rets })
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("Node.r#from(e.f1)")
+    assert out.code.contains("pub fn Bag.has<T: Eq + Hash>")
+    assert !out.code.contains("@derive(Copy)\npub struct Input")
+    assert out.code.contains("std.u32.rotate_left(a, 5)")
+}

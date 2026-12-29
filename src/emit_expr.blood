@@ -810,6 +810,25 @@ priv fn record_pat_local(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u
                         }
                     }
                 }
+            } else if !sname.is_empty() {
+                for ei in 0..elems.len {
+                    let eidx = (elems.start + ei).to_u64()
+                    if eidx < ast.id_pool.len() {
+                        if ctx.ext_fn_ret_types.get_view("@field:${sname}.f${ei}") is .Some(ety_v) {
+                            let epid = ast.id_pool[eidx]
+                            if epid != NO_ID && epid.to_u64() < ast.pats.len() {
+                                if ast.pats[epid.to_u64()].kind is .Ident { is_mut: em, name: en, .. } {
+                                    let eraw = span_str(ast.src, en)
+                                    if em { ctx.mut_vars.insert(eraw.clone()) }
+                                    let ety = ety_v.trim()
+                                    if !ety.is_empty() && eraw != "_" {
+                                        ctx.locals.insert(eraw, ety)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         .Struct { path, fields, .. } => {
@@ -841,6 +860,36 @@ priv fn record_pat_local(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u
                                         if em { ctx.mut_vars.insert(eraw.clone()) }
                                         if !eraw.is_empty() && eraw != "_" {
                                             ctx.locals.insert(eraw, bty_f)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if !sname.is_empty() {
+                for fi in 0..fields.len {
+                    let fidx = (fields.start + fi).to_u64()
+                    if fidx < ast.id_pool.len() {
+                        let fpid = ast.id_pool[fidx]
+                        if fpid != NO_ID && fpid.to_u64() < ast.field_inits.len() {
+                            let fp = ast.field_inits[fpid.to_u64()]
+                            let fname = escape_blood_ident(span_str(ast.src, fp.name))
+                            if ctx.ext_fn_ret_types.get_view("@field:${sname}.${fname}") is .Some(ety_v) {
+                                let bty_f = ety_v.trim()
+                                if !bty_f.is_empty() {
+                                    if fp.shorthand || fp.value == NO_ID {
+                                        let rname = span_str(ast.src, fp.name)
+                                        if !rname.is_empty() && rname != "_" {
+                                            ctx.locals.insert(rname, bty_f)
+                                        }
+                                    } else if fp.value.to_u64() < ast.pats.len() {
+                                        if ast.pats[fp.value.to_u64()].kind is .Ident { is_mut: em, name: en, .. } {
+                                            let eraw = span_str(ast.src, en)
+                                            if em { ctx.mut_vars.insert(eraw.clone()) }
+                                            if !eraw.is_empty() && eraw != "_" {
+                                                ctx.locals.insert(eraw, bty_f)
+                                            }
                                         }
                                     }
                                 }
@@ -5381,7 +5430,7 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                     let fk = "${ret_elem}.from"
                     if sema.method_sigs.get_view(fk) is .Some(fsig) && fsig.param_types.len() == 1 {
                         let p0 = fsig.param_types[0]
-                        if !rty.is_empty() && rty == p0 {
+                        if (!rty.is_empty() && rty == p0) || (rty.is_empty() && receiver != NO_ID && receiver.to_u64() < ast.exprs.len() && ast.exprs[receiver.to_u64()].kind is .Field { .. }) {
                             ctx.out.push_str(ret_elem)
                             ctx.out.push_str(".r#from(")
                             emit_expr(mut ctx, ast, sema, receiver)

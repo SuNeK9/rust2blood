@@ -153,6 +153,7 @@ pub struct EmitCtx {
     pub const_generic_params: Set<str>
     pub current_fn_body: u32
     pub in_trait_impl: bool
+    pub impl_where_bounds: Map<str, str>
     pub opts: TranspileOptions
 }
 
@@ -539,6 +540,7 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         const_generic_params: Set.new<str>()
         current_fn_body: NO_ID
         in_trait_impl: false
+        impl_where_bounds: Map.new<str, str>()
         opts: TranspileOptions {
             namespace_name: opts.namespace_name.clone()
             emit_tests: opts.emit_tests
@@ -623,6 +625,7 @@ pub fn EmitCtx.reset_for_file(mut ctx: EmitCtx) {
     ctx.const_generic_params.clear()
     ctx.current_fn_body = NO_ID
     ctx.in_trait_impl = false
+    ctx.impl_where_bounds.clear()
     ctx.root_fn_ret_types.clear()
     ctx.local_closures.clear()
     if ctx.dirty_local_mods {
@@ -1790,7 +1793,7 @@ pub fn emit_struct_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, s_id: u32)
                     let fty = map_rust_type(ast, sema, ast.fields[fid.to_u64()].ty)
                     let fty_t = fty.trim()
                     let fty_b = strip_generic_args(fty_t)
-                    if fty == "str" || fty.contains("Vec<") || fty.contains("Map<") || fty.contains("Set<") || fty.contains("std.OrderedMap<") || fty.contains("std.VecDeque<") || (fty_t.starts_with("[") && fty_t.ends_with("]") && !fty_t.contains(";")) || (!fty_b.is_empty() && fty_b != bname && sema.structs.contains_str(fty_b) && struct_has_noncopy_field(sema, fty_b)) {
+                    if fty == "str" || fty.contains("Vec<") || fty.contains("Map<") || fty.contains("Set<") || fty.contains("std.OrderedMap<") || fty.contains("std.VecDeque<") || (fty_t.starts_with("[") && fty_t.ends_with("]") && !fty_t.contains(";")) || (!fty_b.is_empty() && fty_b != bname && sema.structs.contains_str(fty_b) && struct_has_noncopy_field(sema, fty_b)) || (!fty_b.is_empty() && ctx.ext_fn_ret_types.contains_str("@noncopy:${fty_b}")) {
                         derive_copy = false
                         break
                     }
@@ -3066,6 +3069,7 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
             }
         }
     }
+    let saved_impl_where = std.mem.replace(mut ctx.impl_where_bounds, extract_impl_where_bounds(ast, imp.span))
     if matched_trait_idx < ast.traits.len() || matched_macro_generic_trait {
         for i in 0..imp.items.len {
             let idx = (imp.items.start + i).to_u64()
@@ -3163,6 +3167,7 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
             }
         }
     }
+    ctx.impl_where_bounds = saved_impl_where
     ctx.current_self_ty = saved_self
     ctx.is_foreign_impl = saved_foreign
     ctx.impl_assoc_types = saved_assoc
@@ -3369,6 +3374,74 @@ priv fn is_clean_blood_trait_bound(raw: str) -> bool {
     angle == 0
 }
 
+priv fn extract_impl_where_bounds(ast: Ast, span: Span) -> Map<str, str> {
+    if span.end <= span.start {
+        return Map.new<str, str>()
+    }
+    let full = span_str(ast.src, span)
+    let brace = full.find("{") catch { NotFound => full.len() }
+    if brace == 0 {
+        return Map.new<str, str>()
+    }
+    extract_where_bounds(ast.src, Span { start: span.start, end: span.start + brace.to_u32() }, NO_ID, ast)
+}
+
+priv fn clean_blood_where_bounds(raw: str) -> str {
+    let parts = raw.split("+")
+    let out: Vec<str> = []
+    let seen = Set.new<str>()
+    for pi in 0..parts.len() {
+        let p0 = parts[pi].trim()
+        if p0.is_empty() || p0.starts_with("'") || p0.starts_with("?") {
+            continue
+        }
+        if p0.starts_with("for<") || p0.starts_with("for <") || p0.starts_with("for ") {
+            let gt = p0.find(">") catch { NotFound => p0.len() }
+            if gt + 1 < p0.len() {
+                let rest_v: view str = p0[(gt + 1)..p0.len()]
+                p0 = rest_v.trim()
+            } else {
+                continue
+            }
+        }
+        if p0.contains("=") || has_single_colon(p0) {
+            continue
+        }
+        let p = strip_lifetimes_in_bound(p0)
+        if p.is_empty() || p.starts_with("for ") || p.starts_with("for<") {
+            continue
+        }
+        let base = strip_self_prefix(strip_generic_args(p))
+        let mapped = match base {
+            "Eq" | "PartialEq" => "Eq"
+            "Hash" => "Hash"
+            "Ord" | "PartialOrd" => "Ord"
+            "Default" => "Default"
+            "Copy" | "Clone" | "Send" | "Sync" | "Sized" | "Unpin"
+            | "Debug" | "Display" | "Any" | "Drop"
+            | "Write" | "Read" | "BufRead" | "Seek" | "Error"
+            | "AsRef" | "AsMut" | "Borrow" | "BorrowMut" | "Deref" | "DerefMut"
+            | "From" | "Into" | "TryFrom" | "TryInto"
+            | "Iterator" | "IntoIterator" | "DoubleEndedIterator" | "ExactSizeIterator" | "FusedIterator"
+            | "Extend" | "FromIterator"
+            | "Fn" | "FnMut" | "FnOnce"
+            | "ToOwned" | "ToString" | "FromStr" => ""
+            _ => if is_clean_blood_trait_bound(p) { p } else { "" }
+        }
+        if !mapped.is_empty() && !seen.contains(mapped) {
+            let _ = seen.insert(mapped.clone())
+            out.push(mapped)
+        }
+    }
+    if out.is_empty() { return "" }
+    let buf = std.bytes.Bytes.with_capacity(32)
+    for i in 0..out.len() {
+        if i > 0 { buf.push_str(" + ") }
+        buf.push_str(out[i])
+    }
+    buf.to_str() catch { std.Malformed => "" }
+}
+
 priv fn extract_where_bounds(src: str, span: Span, body_id: u32, ast: Ast) -> Map<str, str> {
     let out = Map.new<str, str>()
     let end_off = if body_id != NO_ID && body_id.to_u64() < ast.exprs.len() {
@@ -3420,7 +3493,7 @@ priv fn extract_where_bounds(src: str, span: Span, body_id: u32, ast: Ast) -> Ma
             continue
         }
         let rhs_v: view str = cl[(colon + 1)..cl.len()]
-        let cleaned = first_clean_trait_bound(rhs_v.trim())
+        let cleaned = clean_blood_where_bounds(rhs_v.trim())
         if !cleaned.is_empty() {
             out.insert(escape_blood_ident(lhs), cleaned)
         }
@@ -3671,7 +3744,7 @@ priv fn emit_merged_generics(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, owner
             }
             if bound.is_empty() {
                 if where_bounds.get_view(ename) is .Some(wb) {
-                    bound = first_clean_trait_bound(wb.to_owned())
+                    bound = wb.to_owned()
                 }
             }
             items.push((ename, bound))
@@ -4043,6 +4116,11 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     ctx.current_fn_ret = ret_str.clone()
     // Populate parameterized trait bounds before rendering the body (needed before emit_merged_generics).
     let pre_where = extract_where_bounds(ast.src, fn_d.span, fn_d.body, ast)
+    for (wk, wv) in ctx.impl_where_bounds.entries() {
+        if !pre_where.contains_str(wk) {
+            pre_where.insert(wk.clone(), wv.clone())
+        }
+    }
     let granges: Vec<IdRange> = [owner_generics, fn_d.generics]
     for gri in 0..granges.len() {
         let gr = granges[gri]
@@ -4200,6 +4278,11 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
         let hdr_gen_buf = std.bytes.Bytes.with_capacity(64)
         let saved_hdr_gen = std.mem.replace(mut ctx.out, hdr_gen_buf)
         let where_bounds = extract_where_bounds(ast.src, fn_d.span, fn_d.body, ast)
+        for (wk, wv) in ctx.impl_where_bounds.entries() {
+            if !where_bounds.contains_str(wk) {
+                where_bounds.insert(wk.clone(), wv.clone())
+            }
+        }
         emit_merged_generics(mut ctx, ast, sema, owner_ty, owner_generics, fn_d.generics, where_bounds)
         let hdr_generics = std.mem.replace(mut ctx.out, saved_hdr_gen).to_str() catch { std.Malformed => "" }
 
