@@ -5761,3 +5761,28 @@ test "iter wave36c from_ref enum zip pos any all and recursive dispatch macro e2
         check_iter_e2e("wave36c_nest5_from_ref_zip_pos", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }
+
+test "iter wave36c2 chunks_exact_mut remainder" {
+    let src = "fn f(bytes: &mut [u8]) { let chunk_iter = bytes.chunks_exact_mut(4); let rem = chunk_iter.remainder(); for chunk in chunk_iter { let _ = chunk.len(); } let _ = rem.len(); }"
+    let ast = parse_rust(src)
+    let sema = analyze_ast(ast)
+    let ctx = EmitCtx.new(iter_test_opts())
+    let found_let = false
+    let found_rem = false
+    for si in 0..ast.stmts.len() {
+        if ast.stmts[si].kind is .Let { pat, ty: _, init, else_br: _ } {
+            if !found_let {
+                found_let = try_emit_chunks_exact_let(mut ctx, ast, sema, pat, init)
+            }
+            if !found_rem && init != NO_ID && init.to_u64() < ast.exprs.len() {
+                if ast.exprs[init.to_u64()].kind is .MethodCall { receiver, method, turbofish: _, args: _ } {
+                    if span_str(ast.src, method) == "remainder" {
+                        found_rem = try_emit_chunks_exact_remainder(mut ctx, ast, sema, receiver)
+                    }
+                }
+            }
+        }
+    }
+    assert(found_let)
+    assert(found_rem)
+}

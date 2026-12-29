@@ -20,6 +20,7 @@ pub struct DeriveFlags {
     pub debug: bool = false
     pub default_impl: bool = false
     pub is_test: bool = false
+    pub is_should_panic: bool = false
     pub is_cfg_test: bool = false
     pub is_non_linux_cfg: bool = false
 }

@@ -105,6 +105,36 @@ fn test_all() {
     assert ast.fns[0].derives.is_test
 }
 
+test "parse should_panic attribute with and without expected message" {
+    let src = """
+#[test]
+#[should_panic]
+fn panics_plain() {
+    panic!("boom");
+}
+
+#[test]
+#[should_panic(expected = "bad")]
+fn panics_msg() {
+    panic!("bad input");
+}
+
+#[test]
+fn normal_test() {
+    assert_eq!(1, 1);
+}
+"""
+    let ast = parse_rust(src)
+    assert ast.parse_errors.is_empty()
+    assert ast.fns.len() == 3
+    assert ast.fns[0].derives.is_test
+    assert ast.fns[0].derives.is_should_panic
+    assert ast.fns[1].derives.is_test
+    assert ast.fns[1].derives.is_should_panic
+    assert ast.fns[2].derives.is_test
+    assert !ast.fns[2].derives.is_should_panic
+}
+
 test "parse error recovery keeps valid items" {
     let src = """
 pub fn broken( { @@@ }

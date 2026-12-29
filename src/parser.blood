@@ -268,6 +268,10 @@ pub fn Parser.parse_attr_body(mut p: Parser, mut flags: DeriveFlags) {
                 flags.is_test = true
                 continue
             }
+            if name == "should_panic" {
+                flags.is_should_panic = true
+                continue
+            }
             if name == "cfg" && p.eat(.LParen) {
                 let cfg_start = p.peek().start
                 let pdepth: u64 = 1
