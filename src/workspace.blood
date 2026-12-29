@@ -40,8 +40,10 @@ pub struct WorkspaceReport {
     pub total_translated: u64
     pub total_blocked: u64
     pub check_ok: bool
+    pub check_ran: bool = false
     pub check_output: str
-    pub verify_ok: bool = true
+    pub verify_ok: bool = false
+    pub verify_ran: bool = false
     pub verified_fns: u64 = 0
     pub verify_output: str = ""
 }
@@ -1102,8 +1104,12 @@ pub fn format_workspace_report_json(report: WorkspaceReport) -> str {
     out.push_u64(report.total_translated)
     out.push_str(",\n  \"total_blocked\": ")
     out.push_u64(report.total_blocked)
+    out.push_str(",\n  \"check_ran\": ")
+    out.push_str(if report.check_ran { "true" } else { "false" })
     out.push_str(",\n  \"check_ok\": ")
     out.push_str(if report.check_ok { "true" } else { "false" })
+    out.push_str(",\n  \"verify_ran\": ")
+    out.push_str(if report.verify_ran { "true" } else { "false" })
     out.push_str(",\n  \"verify_ok\": ")
     out.push_str(if report.verify_ok { "true" } else { "false" })
     out.push_str(",\n  \"verified_fns\": ")
@@ -6626,17 +6632,22 @@ pub fn run_workspace(
             ws_write_text_fast(std.path.join(mout, "package.blood"), ws_emit_package_blood(mpkg, dep_crates_for_pkg))?
         }
         ws_write_text_fast(std.path.join(out_dir, "workspace.blood"), ws_emit_workspace_blood(member_pkgs))?
-        let check_ok = true
+        let check_ok = false
+        let check_ran = false
         let check_output = ""
         if opts.check || opts.verify {
+            check_ran = true
             let (ok, msg) = ws_run_blood_check(out_dir)
             check_ok = ok
             check_output = msg
         }
-        let verify_ok = check_ok
+        let verify_ok = false
+        let verify_ran = false
         let verified_fns: u64 = 0
         let verify_output = ""
         if opts.verify && check_ok {
+            verify_ran = true
+            verify_ok = true
             let verify_root = std.path.join(out_dir, ".r2b_verify")
             for wi in 0..member_pkgs.len() {
                 let mpkg = member_pkgs[wi].clone()
@@ -6661,8 +6672,10 @@ pub fn run_workspace(
             total_translated: total_translated,
             total_blocked: total_blocked,
             check_ok: check_ok,
+            check_ran: check_ran,
             check_output: check_output,
             verify_ok: verify_ok,
+            verify_ran: verify_ran,
             verified_fns: verified_fns,
             verify_output: verify_output,
         }
@@ -6685,17 +6698,21 @@ pub fn run_workspace(
     let reports: Vec<WorkspaceFileReport> = []
     let (total_files, total_translated, total_blocked) = run_single_crate_into(input_path, out_dir, opts.namespace_name.clone(), empty_deps, empty_rx, empty_exp, empty_ta, empty_ev, empty_pi, empty_pv, empty_pm, empty_md, empty_tassocs, empty_mrx, empty_ld, opts, mut reports, "")?
 
-    let check_ok: bool = true
+    let check_ok: bool = false
+    let check_ran: bool = false
     let check_output: str = ""
     if opts.check || opts.verify {
+        check_ran = true
         let (ok, msg) = ws_run_blood_check(out_dir)
         check_ok = ok
         check_output = msg
     }
-    let verify_ok = check_ok
+    let verify_ok = false
+    let verify_ran = false
     let verified_fns: u64 = 0
     let verify_output = ""
     if opts.verify && check_ok {
+        verify_ran = true
         let verify_root = std.path.join(out_dir, ".r2b_verify")
         let (vok, vcnt, vmsg) = ws_verify_crate(input_path, out_dir, opts.namespace_name, [], verify_root, opts)?
         verify_ok = vok
@@ -6709,8 +6726,10 @@ pub fn run_workspace(
         total_translated: total_translated,
         total_blocked: total_blocked,
         check_ok: check_ok,
+        check_ran: check_ran,
         check_output: check_output,
         verify_ok: verify_ok,
+        verify_ran: verify_ran,
         verified_fns: verified_fns,
         verify_output: verify_output,
     }

@@ -3124,3 +3124,23 @@ test "e2e wave 46b bridge verify Option<(A, B)> return" {
         assert dts_src.contains("): [bigint, boolean] | null;")
     }
 }
+
+test "wave 47b workspace json check_ok false when --check not run" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave47b_json_check"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all("${base}/src") catch { _ => {} }
+        std.sys.write_text("${base}/Cargo.toml", "[package]\nname = \"mini\"\nedition = \"2021\"\n") catch { _ => {} }
+        std.sys.write_text("${base}/src/lib.rs", "pub fn ok_fn() -> i32 { 42 }\n") catch { _ => {} }
+        let rep = run_workspace(base, out_dir, WorkspaceOptions { check: false, verify: false }) catch { _ => { assert false; return } }
+        assert !rep.check_ran
+        assert !rep.check_ok
+        assert !rep.verify_ran
+        assert !rep.verify_ok
+        let js = format_workspace_report_json(rep)
+        assert js.contains("\"check_ran\": false")
+        assert js.contains("\"check_ok\": false")
+        assert js.contains("\"verify_ran\": false")
+        assert js.contains("\"verify_ok\": false")
+    }
+}
