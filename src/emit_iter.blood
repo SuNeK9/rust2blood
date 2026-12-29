@@ -14,9 +14,61 @@ priv enum IterStageKind {
 priv struct IterChain {
     pub source: u32
     pub source_is_chars: bool
+    pub source_is_bytes: bool
     pub stages: Vec<IterStageKind>
     pub terminal: str
+    pub term_turbofish: IdRange
     pub term_args: IdRange
+}
+
+priv fn is_iter_chain_expr(ast: Ast, expr_id: u32) -> bool {
+    let cur = expr_id
+    for _ in 0..8 {
+        if cur == NO_ID || cur.to_u64() >= ast.exprs.len() {
+            return false
+        }
+        match ast.exprs[cur.to_u64()].kind {
+            .Paren { inner } => {
+                cur = inner
+                continue
+            }
+            .Range { .. } => return true
+            .MethodCall { receiver: _, method: msp, turbofish: _, args: _ } => {
+                let m = span_str(ast.src, msp)
+                return match m {
+                    "iter" | "into_iter" | "iter_mut" | "bytes" | "chars"
+                    | "copied" | "cloned" | "by_ref" | "fuse"
+                    | "filter" | "map" | "enumerate" | "take" | "skip" | "rev" | "step_by" => true
+                    _ => false
+                }
+            }
+            _ => return false
+        }
+    }
+    false
+}
+
+priv fn unwrap_as_bytes_receiver(ast: Ast, expr_id: u32) -> (u32, bool) {
+    let cur = expr_id
+    for _ in 0..8 {
+        if cur == NO_ID || cur.to_u64() >= ast.exprs.len() {
+            return (expr_id, false)
+        }
+        match ast.exprs[cur.to_u64()].kind {
+            .Paren { inner } => {
+                cur = inner
+                continue
+            }
+            .MethodCall { receiver, method: msp, turbofish: _, args } => {
+                if span_str(ast.src, msp) == "as_bytes" && args.len == 0 {
+                    return (receiver, true)
+                }
+                return (expr_id, false)
+            }
+            _ => return (expr_id, false)
+        }
+    }
+    (expr_id, false)
 }
 
 pub fn try_emit_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32) -> bool {
@@ -24,7 +76,7 @@ pub fn try_emit_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id
         return false
     }
     let e = ast.exprs[expr_id.to_u64()]
-    let .MethodCall { receiver, method, turbofish: _, args } = e.kind else {
+    let .MethodCall { receiver, method, turbofish: term_turbofish, args } = e.kind else {
         return false
     }
     let term = span_str(ast.src, method)
@@ -35,6 +87,7 @@ pub fn try_emit_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id
     let cur = receiver
     let found_source = false
     let source_is_chars = false
+    let source_is_bytes = false
     let source_expr = NO_ID
 
     for _ in 0..32 {
@@ -45,11 +98,24 @@ pub fn try_emit_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id
         match ce.kind {
             .MethodCall { receiver: next_recv, method: msp, turbofish: _, args: margs } => {
                 let m = span_str(ast.src, msp)
-                if m == "iter" || m == "into_iter" || m == "iter_mut" || m == "bytes" {
-                    source_expr = next_recv
+                if (m == "copied" || m == "cloned" || m == "by_ref" || m == "fuse") && margs.len == 0 {
+                    cur = next_recv
+                    continue
+                } else if m == "into_iter" && margs.len == 0 && is_iter_chain_expr(ast, next_recv) {
+                    cur = next_recv
+                    continue
+                } else if (m == "iter" || m == "into_iter" || m == "iter_mut") && margs.len == 0 {
+                    let (src_id, is_bytes) = unwrap_as_bytes_receiver(ast, next_recv)
+                    source_expr = src_id
+                    source_is_bytes = is_bytes
                     found_source = true
                     break
-                } else if m == "chars" {
+                } else if m == "bytes" && margs.len == 0 {
+                    source_expr = next_recv
+                    source_is_bytes = true
+                    found_source = true
+                    break
+                } else if m == "chars" && margs.len == 0 {
                     source_expr = next_recv
                     source_is_chars = true
                     found_source = true
@@ -100,8 +166,10 @@ pub fn try_emit_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id
     let chain = IterChain {
         source: source_expr
         source_is_chars
+        source_is_bytes
         stages
         terminal: term
+        term_turbofish
         term_args: args
     }
     emit_fused_iter_chain(mut ctx, ast, sema, chain)
@@ -329,9 +397,49 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
     ctx.out.push_str("{\n")
     ctx.indent += 1
 
+    let acc_ty = ""
+    if (chain.terminal == "sum" || chain.terminal == "product") && chain.term_turbofish.len == 1 && chain.term_turbofish.start.to_u64() < ast.id_pool.len() {
+        let tid = ast.id_pool[chain.term_turbofish.start.to_u64()]
+        let mapped = map_rust_type(ast, sema, tid)
+        if !mapped.is_empty() && mapped != "_" {
+            acc_ty = mapped
+        }
+    }
+    let acc_is_float = acc_ty == "f32" || acc_ty == "f64"
+    if !acc_is_float && (chain.terminal == "sum" || chain.terminal == "product") {
+        let last_map = NO_ID
+        for st in chain.stages {
+            if st is .Map { closure } {
+                last_map = closure
+            }
+        }
+        if last_map != NO_ID && last_map.to_u64() < ast.exprs.len() {
+            if ast.exprs[last_map.to_u64()].kind is .Path { path, turbofish: _ } {
+                let pr = span_str(ast.src, path)
+                if pr == "f32::from" || pr == "f64::from" {
+                    acc_is_float = true
+                }
+            }
+        }
+    }
+
     match chain.terminal {
-        "sum" => ctx.push_line("let ${acc} = 0")
-        "product" => ctx.push_line("let ${acc} = 1")
+        "sum" => {
+            let zero = if acc_is_float { "0.0" } else { "0" }
+            if !acc_ty.is_empty() {
+                ctx.push_line("let ${acc}: ${acc_ty} = ${zero}")
+            } else {
+                ctx.push_line("let ${acc} = ${zero}")
+            }
+        }
+        "product" => {
+            let one = if acc_is_float { "1.0" } else { "1" }
+            if !acc_ty.is_empty() {
+                ctx.push_line("let ${acc}: ${acc_ty} = ${one}")
+            } else {
+                ctx.push_line("let ${acc} = ${one}")
+            }
+        }
         "count" => ctx.push_line("let ${acc}: u64 = 0")
         "collect" => ctx.push_line("let ${acc} = []")
         "any" => ctx.push_line("let ${acc} = false")
@@ -369,7 +477,13 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         ctx.out.push_str("let ")
         ctx.out.push_str(src_var)
         ctx.out.push_str(" = ")
-        emit_expr(mut ctx, ast, sema, chain.source)
+        if chain.source_is_bytes {
+            ctx.out.push_str("std.bytes.of_str(")
+            emit_expr(mut ctx, ast, sema, chain.source)
+            ctx.out.push_byte(')')
+        } else {
+            emit_expr(mut ctx, ast, sema, chain.source)
+        }
         ctx.out.push_byte('\n')
         ctx.push_line("let _ri = ${src_var}.len()")
         ctx.push_line("while _ri > 0 {")
@@ -415,9 +529,15 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         ctx.out.push_str("for ")
         ctx.out.push_str(elem)
         ctx.out.push_str(" in ")
-        emit_expr(mut ctx, ast, sema, chain.source)
-        if chain.source_is_chars {
-            ctx.out.push_str(".chars()")
+        if chain.source_is_bytes {
+            ctx.out.push_str("std.bytes.of_str(")
+            emit_expr(mut ctx, ast, sema, chain.source)
+            ctx.out.push_byte(')')
+        } else {
+            emit_expr(mut ctx, ast, sema, chain.source)
+            if chain.source_is_chars {
+                ctx.out.push_str(".chars()")
+            }
         }
         ctx.out.push_str(" {\n")
         ctx.indent += 1
@@ -701,15 +821,17 @@ priv fn closure_param_binding(ast: Ast, pid: u32) -> str {
             return from_pat
         }
     }
-    let raw = span_str(ast.src, p.name)
-    let stripped = if raw.starts_with("&mut ") {
-        let s: view str = raw[5..raw.len()]
-        s.to_owned()
-    } else if raw.starts_with("&") {
-        let s: view str = raw[1..raw.len()]
-        s.to_owned()
-    } else {
-        raw
+    let stripped = span_str(ast.src, p.name)
+    for _ in 0..8 {
+        if stripped.starts_with("&mut ") {
+            let s: view str = stripped[5..stripped.len()]
+            stripped = s.to_owned()
+        } else if stripped.starts_with("&") {
+            let s: view str = stripped[1..stripped.len()]
+            stripped = s.to_owned()
+        } else {
+            break
+        }
     }
     escape_blood_ident(stripped)
 }
@@ -724,6 +846,90 @@ priv fn map_rust_num_prefix(raw: str) -> str {
 }
 
 priv fn emit_unary_fn_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, fn_expr: u32, arg_var: str) {
+    if fn_expr != NO_ID && fn_expr.to_u64() < ast.exprs.len() {
+        if ast.exprs[fn_expr.to_u64()].kind is .Path { path, turbofish: _ } {
+            let praw = span_str(ast.src, path)
+            match praw {
+                "Some" | "Option::Some" | "core::option::Option::Some" | "std::option::Option::Some" => {
+                    ctx.out.push_str(".Some(")
+                    ctx.out.push_str(arg_var)
+                    ctx.out.push_byte(')')
+                    return
+                }
+                "Ok" | "Result::Ok" | "core::result::Result::Ok" | "std::result::Result::Ok" => {
+                    ctx.out.push_str(".Ok(")
+                    ctx.out.push_str(arg_var)
+                    ctx.out.push_byte(')')
+                    return
+                }
+                "Err" | "Result::Err" | "core::result::Result::Err" | "std::result::Result::Err" => {
+                    ctx.out.push_str(".Err(")
+                    ctx.out.push_str(arg_var)
+                    ctx.out.push_byte(')')
+                    return
+                }
+                "char::from" => {
+                    ctx.out.push_byte('(')
+                    ctx.out.push_str(arg_var)
+                    ctx.out.push_str(").to_u32()")
+                    return
+                }
+                "u8::is_ascii_digit" => {
+                    ctx.out.push_str("(${arg_var} >= '0' && ${arg_var} <= '9')")
+                    return
+                }
+                "u8::is_ascii_lowercase" => {
+                    ctx.out.push_str("(${arg_var} >= 'a' && ${arg_var} <= 'z')")
+                    return
+                }
+                "u8::is_ascii_uppercase" => {
+                    ctx.out.push_str("(${arg_var} >= 'A' && ${arg_var} <= 'Z')")
+                    return
+                }
+                "u8::is_ascii_alphabetic" => {
+                    ctx.out.push_str("((${arg_var} >= 'a' && ${arg_var} <= 'z') || (${arg_var} >= 'A' && ${arg_var} <= 'Z'))")
+                    return
+                }
+                "u8::is_ascii_alphanumeric" => {
+                    ctx.out.push_str("((${arg_var} >= 'a' && ${arg_var} <= 'z') || (${arg_var} >= 'A' && ${arg_var} <= 'Z') || (${arg_var} >= '0' && ${arg_var} <= '9'))")
+                    return
+                }
+                "u8::is_ascii_whitespace" => {
+                    ctx.out.push_str("(${arg_var} == ' ' || ${arg_var} == '\\t' || ${arg_var} == '\\n' || ${arg_var} == '\\r' || ${arg_var} == 12)")
+                    return
+                }
+                "u8::to_ascii_lowercase" => {
+                    ctx.out.push_str("(if ${arg_var} >= 'A' && ${arg_var} <= 'Z' { ${arg_var} + 32 } else { ${arg_var} })")
+                    return
+                }
+                "u8::to_ascii_uppercase" => {
+                    ctx.out.push_str("(if ${arg_var} >= 'a' && ${arg_var} <= 'z' { ${arg_var} - 32 } else { ${arg_var} })")
+                    return
+                }
+                "ToString::to_string" | "std::string::ToString::to_string" | "alloc::string::ToString::to_string" => {
+                    ctx.out.push_str("std.text.show(")
+                    ctx.out.push_str(arg_var)
+                    ctx.out.push_byte(')')
+                    return
+                }
+                _ => {}
+            }
+            if praw.contains("::") {
+                let parts = praw.split("::")
+                if parts.len() == 2 && parts[1] == "from" {
+                    let bty = map_rust_num_prefix(parts[0])
+                    if !bty.is_empty() {
+                        ctx.out.push_byte('(')
+                        ctx.out.push_str(arg_var)
+                        ctx.out.push_str(").to_")
+                        ctx.out.push_str(bty)
+                        ctx.out.push_str("()")
+                        return
+                    }
+                }
+            }
+        }
+    }
     let tmp_buf = std.bytes.Bytes.with_capacity(64)
     let saved = std.mem.replace(mut ctx.out, tmp_buf)
     emit_expr(mut ctx, ast, sema, fn_expr)
@@ -890,4 +1096,144 @@ priv fn unpack_closure2(ast: Ast, expr_id: u32) -> (str, str, u32) {
         return (p1, p2, body)
     }
     ("", "", NO_ID)
+}
+
+priv fn iter_test_opts() -> TranspileOptions {
+    TranspileOptions {
+        namespace_name: "e2e"
+        emit_tests: true
+        emit_docs: true
+        strict: false
+    }
+}
+
+priv fn check_iter_e2e(name: str, rust_src: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let out = transpile_source(rust_src.clone(), iter_test_opts())
+    let td = std.r#test.TempDir.with_prefix("r2b_iter_${name}")?
+    let dir = td.path().clone()
+    let src_dir = std.path.join(dir, "src")
+    defer { td.close_quiet() }
+    std.sys.Fs.make_dir_all(src_dir)?
+    std.sys.write_text(std.path.join(dir, "package.blood"), "Package {\n    name: \"e2e\"\n}\n")?
+    std.sys.write_text(std.path.join(src_dir, "lib.blood"), out.code)?
+    let cmd = std.sys.command("blood")
+    cmd.args.push("check")
+    cmd.cwd = dir
+    let ok = true
+    let err_msg = ""
+    let _res = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            ok = false
+            err_msg = output.stderr.clone()
+            output
+        }
+        std.sys.IoError { .. } => {
+            ok = false
+            err_msg = "failed to spawn blood check"
+            std.sys.Output { status: .Code(1), stdout: "", stderr: "" }
+        }
+    }
+    if !ok {
+        dbg(out.code)
+        dbg(err_msg)
+        assert(false)
+    }
+}
+
+test "iter issue 33 copied cloned by_ref into_iter fusion e2e" {
+    let src = """
+    pub fn count_gt2(xs: &[u8]) -> usize {
+        xs.iter().copied().filter(|n| *n > 2).count()
+    }
+
+    pub fn count_cloned(xs: &[u8]) -> usize {
+        xs.iter().cloned().filter(|&n| n > 2).count()
+    }
+
+    pub fn sum_by_ref_double_deref(xs: &[u32]) -> u32 {
+        xs.iter().by_ref().copied().filter(|&&n| n > 1).sum()
+    }
+
+    pub fn fold_into_iter_chain(xs: &[u8]) -> u32 {
+        xs.iter().copied().into_iter().map(|x| x as u32).fold(0u32, |acc, x| acc + x)
+    }
+
+    pub fn any_all_copied(xs: &[u8]) -> bool {
+        xs.iter().copied().any(|n| n == 5) && xs.iter().cloned().all(|n| n < 100)
+    }
+
+    pub fn rev_copied_collect(xs: &[u8]) -> Vec<u8> {
+        xs.iter().copied().rev().collect()
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(!out.code.contains(".iter()"))
+    assert(!out.code.contains(".copied()"))
+    assert(!out.code.contains(".cloned()"))
+    assert(!out.code.contains(".by_ref()"))
+    provide { std.sys.Host } {
+        check_iter_e2e("issue33_copied_cloned", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter issue 34 str bytes as_bytes and fn item map e2e" {
+    let src = """
+    fn double_u8(x: u8) -> u8 {
+        x.wrapping_mul(2)
+    }
+
+    pub fn sum_bytes(s: &str) -> u32 {
+        s.bytes().map(u32::from).sum()
+    }
+
+    pub fn sum_as_bytes(s: &str) -> u64 {
+        s.as_bytes().iter().copied().map(u64::from).sum()
+    }
+
+    pub fn count_upper_bytes(s: &str) -> usize {
+        s.bytes().filter(|b| *b >= b'A' && *b <= b'Z').count()
+    }
+
+    pub fn any_all_bytes(s: &str) -> bool {
+        s.bytes().any(|b| b == b' ') && s.bytes().all(|b| b < 128)
+    }
+
+    pub fn fold_bytes(s: &str) -> u32 {
+        s.bytes().fold(0u32, |acc, b| acc + (b as u32))
+    }
+
+    pub fn rev_bytes(s: &str) -> Vec<u8> {
+        s.bytes().rev().collect()
+    }
+
+    pub fn map_fn_path_and_from(xs: &[u8]) -> u32 {
+        xs.iter().copied().map(double_u8).map(u32::from).sum()
+    }
+
+    pub fn map_i64_from(xs: &[i32]) -> i64 {
+        xs.iter().copied().map(i64::from).sum()
+    }
+
+    pub fn count_ascii_digits(s: &str) -> usize {
+        s.bytes().filter(u8::is_ascii_digit).count()
+    }
+
+    pub fn lower_ascii_bytes(s: &str) -> Vec<u8> {
+        s.bytes().map(u8::to_ascii_lowercase).collect()
+    }
+
+    pub fn sum_f64_from(xs: &[f32]) -> f64 {
+        xs.iter().copied().map(f64::from).sum::<f64>()
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(out.code.contains("std.bytes.of_str(s)"))
+    assert(!out.code.contains("u32.r#from"))
+    assert(out.code.contains(".to_u32()"))
+    assert(out.code.contains(".to_u64()"))
+    assert(out.code.contains(".to_i64()"))
+    assert(out.code.contains("double_u8("))
+    provide { std.sys.Host } {
+        check_iter_e2e("issue34_bytes_fn_item", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
 }
