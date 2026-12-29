@@ -359,6 +359,7 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
                     let vnm_pre = if pat != NO_ID && pat.to_u64() < ast.pats.len() && ast.pats[pat.to_u64()].kind is .Ident { name: pn, .. } { span_str(ast.src, pn) } else { "" }
                     let is_empty_vec_lit = (ast.exprs[init_u.to_u64()].kind is .Array { elems: ev } && ev.len == 0)
                         || (ast.exprs[init_u.to_u64()].kind is .MacroCall { name: mnp, .. } && span_str(ast.src, mnp).ends_with("vec"))
+                        || (ast.exprs[init_u.to_u64()].kind is .Call { callee: vnc, args: vna, .. } && vna.len == 0 && vnc != NO_ID && vnc.to_u64() < ast.exprs.len() && ast.exprs[vnc.to_u64()].kind is .Path { path: vnp, .. } && span_str(ast.src, vnp).ends_with("Vec::new"))
                     if !vnm_pre.is_empty() && is_empty_vec_lit && ctx.current_fn_body != NO_ID && expr_uses_var_as_bytes(ast, sema, ctx.current_fn_body, vnm_pre, 0) {
                         ctx.out.push_str(": Vec<u8>")
                     }
