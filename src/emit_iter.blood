@@ -725,7 +725,241 @@ priv fn expr_has_continue(ast: Ast, expr_id: u32) -> bool {
     }
 }
 
+priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat: u32, iter: u32, body: u32) -> bool {
+    let cur = unwrap_parens_id(ast, iter)
+    if cur == NO_ID || cur.to_u64() >= ast.exprs.len() {
+        return false
+    }
+    let has_enum = false
+    let src_kind: IterSrcKind = .Normal
+    let src_expr = NO_ID
+    let matched_any = false
+    for _ in 0..8 {
+        cur = unwrap_parens_id(ast, cur)
+        if cur == NO_ID || cur.to_u64() >= ast.exprs.len() {
+            break
+        }
+        if ast.exprs[cur.to_u64()].kind is .MethodCall { receiver, method, turbofish: _, args } {
+            let m = span_str(ast.src, method)
+            if m == "enumerate" && args.len == 0 {
+                has_enum = true
+                matched_any = true
+                cur = receiver
+                continue
+            } else if (m == "copied" || m == "cloned" || m == "by_ref" || m == "fuse") && args.len == 0 {
+                matched_any = true
+                cur = receiver
+                continue
+            } else if m == "into_iter" && args.len == 0 && is_iter_chain_expr(ast, receiver) {
+                matched_any = true
+                cur = receiver
+                continue
+            } else if m == "chars" && args.len == 0 {
+                src_kind = .Chars
+                src_expr = receiver
+                matched_any = true
+                break
+            } else if m == "bytes" && args.len == 0 {
+                src_kind = .Bytes
+                src_expr = receiver
+                matched_any = true
+                break
+            } else if m == "char_indices" && args.len == 0 {
+                src_kind = .CharIndices
+                src_expr = receiver
+                matched_any = true
+                break
+            } else if m == "chunks" && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                src_kind = .Chunks { size: ast.id_pool[args.start.to_u64()], exact: false }
+                src_expr = receiver
+                matched_any = true
+                break
+            } else if m == "chunks_exact" && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                src_kind = .Chunks { size: ast.id_pool[args.start.to_u64()], exact: true }
+                src_expr = receiver
+                matched_any = true
+                break
+            } else if m == "windows" && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                src_kind = .Windows { size: ast.id_pool[args.start.to_u64()] }
+                src_expr = receiver
+                matched_any = true
+                break
+            } else if m == "split_whitespace" && args.len == 0 {
+                src_kind = .SplitWhitespace
+                src_expr = receiver
+                matched_any = true
+                break
+            } else if (m == "iter" || m == "into_iter" || m == "iter_mut") && args.len == 0 {
+                let (inner_src, is_bytes) = unwrap_as_bytes_receiver(ast, receiver)
+                src_kind = if is_bytes { .Bytes } else { .Normal }
+                src_expr = inner_src
+                matched_any = true
+                break
+            }
+        }
+        if matched_any {
+            src_expr = cur
+        }
+        break
+    }
+    if !matched_any || src_expr == NO_ID {
+        return false
+    }
+    // Only intercept when we actually transform the source or add enumerate
+    let needs_special = has_enum || !(src_kind is .Normal)
+    if !needs_special {
+        return false
+    }
+
+    let elem = ctx.fresh_tmp("fel")
+    let eidx = ctx.fresh_tmp("feidx")
+    let wrap_block = has_enum || (src_kind is .Chunks { .. }) || (src_kind is .Windows { .. }) || (src_kind is .CharIndices) || (src_kind is .SplitWhitespace)
+    if wrap_block {
+        ctx.out.push_str("{\n")
+        ctx.indent += 1
+    }
+    if has_enum {
+        ctx.push_line("let ${eidx}: u64 = 0")
+    }
+
+    match src_kind {
+        .Chunks { size, exact } => {
+            let csv = ctx.fresh_tmp("fcsrc")
+            let csz = ctx.fresh_tmp("fcsz")
+            let civ = ctx.fresh_tmp("fci")
+            ctx.write_indent()
+            ctx.out.push_str("let ${csv} = ")
+            emit_expr(mut ctx, ast, sema, src_expr)
+            ctx.out.push_byte('\n')
+            ctx.write_indent()
+            ctx.out.push_str("let ${csz} = ")
+            emit_expr(mut ctx, ast, sema, size)
+            ctx.out.push_byte('\n')
+            ctx.push_line("let ${civ}: u64 = 0")
+            if exact {
+                ctx.push_line("while ${civ} + ${csz} <= ${csv}.len() {")
+                ctx.indent += 1
+                ctx.push_line("let ${elem} = ${csv}[${civ}..(${civ} + ${csz})]")
+            } else {
+                let cev = ctx.fresh_tmp("fcend")
+                ctx.push_line("while ${civ} < ${csv}.len() {")
+                ctx.indent += 1
+                ctx.push_line("let ${cev} = if ${civ} + ${csz} < ${csv}.len() { ${civ} + ${csz} } else { ${csv}.len() }")
+                ctx.push_line("let ${elem} = ${csv}[${civ}..${cev}]")
+            }
+            ctx.push_line("${civ} += ${csz}")
+        }
+        .Windows { size } => {
+            let wsv = ctx.fresh_tmp("fwsrc")
+            let wsz = ctx.fresh_tmp("fwsz")
+            let wiv = ctx.fresh_tmp("fwi")
+            ctx.write_indent()
+            ctx.out.push_str("let ${wsv} = ")
+            emit_expr(mut ctx, ast, sema, src_expr)
+            ctx.out.push_byte('\n')
+            ctx.write_indent()
+            ctx.out.push_str("let ${wsz} = ")
+            emit_expr(mut ctx, ast, sema, size)
+            ctx.out.push_byte('\n')
+            ctx.push_line("let ${wiv}: u64 = 0")
+            ctx.push_line("while ${wiv} + ${wsz} <= ${wsv}.len() {")
+            ctx.indent += 1
+            ctx.push_line("let ${elem} = ${wsv}[${wiv}..(${wiv} + ${wsz})]")
+            ctx.push_line("${wiv} += 1")
+        }
+        .CharIndices => {
+            let civ = ctx.fresh_tmp("fcioff")
+            let csv = ctx.fresh_tmp("fcisrc")
+            let cdv = ctx.fresh_tmp("fcidec")
+            ctx.write_indent()
+            ctx.out.push_str("let ${csv} = ")
+            emit_expr(mut ctx, ast, sema, src_expr)
+            ctx.out.push_byte('\n')
+            ctx.push_line("let ${civ}: u64 = 0")
+            ctx.push_line("while ${civ} < ${csv}.len() {")
+            ctx.indent += 1
+            ctx.push_line("let ${cdv} = std.text.decode_char(${csv}, ${civ})")
+            ctx.push_line("let _fcch: u32 = ${cdv}.c")
+            ctx.push_line("let ${elem} = (${civ}, _fcch)")
+            ctx.push_line("${civ} += ${cdv}.len")
+        }
+        .SplitWhitespace => {
+            let wsv = ctx.fresh_tmp("fswsrc")
+            let wiv = ctx.fresh_tmp("fswi")
+            let wst = ctx.fresh_tmp("fswst")
+            ctx.write_indent()
+            ctx.out.push_str("let ${wsv} = ")
+            emit_expr(mut ctx, ast, sema, src_expr)
+            ctx.out.push_byte('\n')
+            ctx.push_line("let ${wiv}: u64 = 0")
+            ctx.push_line("while ${wiv} < ${wsv}.len() {")
+            ctx.indent += 1
+            ctx.push_line("while ${wiv} < ${wsv}.len() && (${wsv}.byte(${wiv}) == ' ' || ${wsv}.byte(${wiv}) == '\\t' || ${wsv}.byte(${wiv}) == '\\n' || ${wsv}.byte(${wiv}) == '\\r') { ${wiv} += 1 }")
+            ctx.push_line("if ${wiv} >= ${wsv}.len() { break }")
+            ctx.push_line("let ${wst} = ${wiv}")
+            ctx.push_line("while ${wiv} < ${wsv}.len() && ${wsv}.byte(${wiv}) != ' ' && ${wsv}.byte(${wiv}) != '\\t' && ${wsv}.byte(${wiv}) != '\\n' && ${wsv}.byte(${wiv}) != '\\r' { ${wiv} += 1 }")
+            ctx.push_line("let ${elem} = ${wsv}[${wst}..${wiv}]")
+        }
+        .Chars => {
+            let ch_raw = ctx.fresh_tmp("fchraw")
+            if wrap_block { ctx.write_indent() }
+            ctx.out.push_str("for ${ch_raw} in ")
+            emit_expr(mut ctx, ast, sema, src_expr)
+            ctx.out.push_str(".chars() {\n")
+            ctx.indent += 1
+            ctx.push_line("let ${elem}: u32 = ${ch_raw}")
+        }
+        .Bytes => {
+            if wrap_block { ctx.write_indent() }
+            ctx.out.push_str("for ${elem} in std.bytes.of_str(")
+            emit_expr(mut ctx, ast, sema, src_expr)
+            ctx.out.push_str(") {\n")
+            ctx.indent += 1
+        }
+        _ => {
+            if wrap_block { ctx.write_indent() }
+            ctx.out.push_str("for ${elem} in ")
+            emit_expr(mut ctx, ast, sema, src_expr)
+            ctx.out.push_str(" {\n")
+            ctx.indent += 1
+        }
+    }
+
+    if has_enum {
+        ctx.write_indent()
+        ctx.out.push_str("let ")
+        emit_pat(mut ctx, ast, sema, pat)
+        ctx.out.push_str(" = (${eidx}, ${elem})\n")
+        ctx.push_line("${eidx} += 1")
+    } else {
+        ctx.write_indent()
+        ctx.out.push_str("let ")
+        emit_pat(mut ctx, ast, sema, pat)
+        ctx.out.push_str(" = ${elem}\n")
+    }
+
+    let pbinds: Vec<str> = []
+    collect_pat_bindings(ast, pat, mut pbinds)
+    let saved_locals = if pbinds.len() > 0 { clone_locals_map(ctx.locals) } else { Map.new<str, str>() }
+    if pbinds.len() > 0 { insert_pat_locals(mut ctx, pbinds) }
+    emit_block_contents(mut ctx, ast, sema, body)
+    if pbinds.len() > 0 { ctx.locals = saved_locals }
+    ctx.indent -= 1
+    ctx.write_indent()
+    ctx.out.push_byte('}')
+    if wrap_block {
+        ctx.out.push_byte('\n')
+        ctx.indent -= 1
+        ctx.write_indent()
+        ctx.out.push_byte('}')
+    }
+    true
+}
+
 pub fn try_emit_for_step_by(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat: u32, iter: u32, body: u32) -> bool {
+    if try_emit_for_iter_adapter(mut ctx, ast, sema, pat, iter, body) {
+        return true
+    }
     let it = unwrap_parens_id(ast, iter)
     if it == NO_ID || it.to_u64() >= ast.exprs.len() {
         return false
@@ -2861,5 +3095,65 @@ test "macro_expand wave6b tuple let desugar and single-use literal inline" {
             let compact = se.replace(" ", "")
             assert(compact.contains("let(p,q)=(q,p)"))
         }
+    }
+}
+
+test "iter wave7b for-loop enumerate chars chunks_exact windows char_indices bytes e2e" {
+    let src = """
+    pub fn lev_like(s1: &str, s2: &str) -> usize {
+        let mut matches = 0usize;
+        for (row, c2) in s2.chars().enumerate() {
+            for (col, c1) in s1.chars().enumerate() {
+                if row == col && c1 == c2 {
+                    matches += 1;
+                }
+            }
+        }
+        matches
+    }
+
+    pub fn fold_laps_like(laps: &[u8], lap_sz: usize) -> usize {
+        let mut total = 0usize;
+        for lap in laps.chunks_exact(lap_sz) {
+            total += lap.len();
+        }
+        for (i, msg) in laps.chunks_exact(4).enumerate() {
+            total += i + msg.len();
+        }
+        total
+    }
+
+    pub fn windows_and_text(xs: &[i64], s: &str) -> usize {
+        let mut n = 0usize;
+        for w in xs.windows(2) {
+            if w[0] < w[1] {
+                n += 1;
+            }
+        }
+        for (off, c) in s.char_indices() {
+            if off % 2 == 0 && c != '\\0' {
+                n += 1;
+            }
+        }
+        for b in s.bytes() {
+            if b > 0 {
+                n += 1;
+            }
+        }
+        for word in s.split_whitespace() {
+            n += word.len();
+        }
+        n
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(!out.code.contains(".enumerate()"))
+    assert(!out.code.contains(".chunks_exact("))
+    assert(!out.code.contains(".windows("))
+    assert(!out.code.contains(".char_indices()"))
+    assert(!out.code.contains(".bytes()"))
+    assert(!out.code.contains(".split_whitespace()"))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave7b_for_adapters", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }
