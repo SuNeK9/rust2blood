@@ -2165,7 +2165,7 @@ priv fn infer_std_method_ret(recv_t: str, method: str) -> str {
             }
             ""
         }
-        "or_else" | "copied" | "cloned" | "as_ref" | "as_deref" => recv_t.clone()
+        "or_else" | "copied" | "cloned" | "as_ref" | "as_deref" | "to_le" | "from_le" | "to_be" | "from_be" | "to_ne" | "from_ne" => recv_t.clone()
         "ok" => {
             if extract_two_generic_args(recv_t, "Result<") is .Some((ok_t, _)) {
                 return format_generic_1("Option", ok_t)

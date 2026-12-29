@@ -4436,3 +4436,36 @@ test "emit and e2e blood check wave 9a assign ops hint unreachable prim max min 
         check_emitted_pkg("wave9a_assign_ops_hint_prim_mm", src)?
     }
 }
+
+test "emit and e2e blood check wave 10b size_of_val endian to_le_be ilog10 ilog2 and untyped let array" {
+    let src = """
+    pub const U8_LEN: usize = u8::MAX.ilog10() as usize + 1;
+    pub const U64_LEN: usize = u64::MAX.ilog10() as usize + 1;
+
+    pub fn endian_int(x: u32) -> u32 {
+        let a = x.to_le();
+        let b = u32::from_be(a.to_be());
+        b.ilog2()
+    }
+
+    pub fn table_size(tbl: &[u8]) -> usize {
+        core::mem::size_of_val(tbl)
+    }
+
+    pub fn untyped_arr() -> i32 {
+        let xs = [1, 2, 3, 4];
+        xs[0] + xs[3]
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("pub const U8_LEN: u64 = (2u32).to_u64() + 1")
+    assert out.code.contains("pub const U64_LEN: u64 = (19u32).to_u64() + 1")
+    assert out.code.contains("std.u32.swap_bytes(")
+    assert out.code.contains("tbl.len()")
+    assert out.code.contains("let xs = [1i32, 2, 3, 4]")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave10b_size_endian_ilog_let_arr", src)?
+    }
+}
