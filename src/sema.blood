@@ -2006,6 +2006,9 @@ priv fn infer_expr_depth(
                         if sema.fn_sigs.get_view(base) is .Some(fsig) {
                             return fsig.ret_type.clone()
                         }
+                        if sema.structs.contains_str(base) {
+                            return base.clone()
+                        }
                         // Handle associated calls like `Foo::new()` or `Self::new()`.
                         if full.contains("::") {
                             let prefix = strip_path_prefix(full)

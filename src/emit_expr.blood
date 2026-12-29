@@ -257,7 +257,22 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
                 if rendered_init.trim().is_empty() {
                     ctx.out.push_str("()")
                 } else {
-                    ctx.out.push_str(rendered_init)
+                    if is_int_blood_type(rendered_ty) && rendered_init.trim() == "0u8" {
+                        ctx.out.push_byte('0')
+                    } else {
+                        ctx.out.push_str(rendered_init)
+                    }
+                    if rendered_ty.is_empty() && init != NO_ID && init.to_u64() < ast.exprs.len() {
+                        if ast.exprs[init.to_u64()].kind is .Path { path: ip, turbofish: _ } {
+                            let ir = span_str(ast.src, ip)
+                            if !ir.contains("::") {
+                                let it = strip_generic_args(infer_expr_type(ast, sema, ctx.locals, init))
+                                if !it.is_empty() && sema.structs.contains_str(it) && struct_has_noncopy_field(sema, it) {
+                                    ctx.out.push_str(".clone()")
+                                }
+                            }
+                        }
+                    }
                 }
                 record_pat_local(mut ctx, ast, sema, pat, ty, init)
             } else {
@@ -777,7 +792,16 @@ pub fn emit_expr(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32) {
                 ctx.out.push_str("false")
             }
         }
-        .Path { path, turbofish: _ } => emit_path(mut ctx, span_str(ast.src, path))
+        .Path { path, turbofish: _ } => {
+            let pr = span_str(ast.src, path)
+            if !pr.contains("::") {
+                if ctx.local_closures.get_view(pr) is .Some(cid) {
+                    emit_expr(mut ctx, ast, sema, cid)
+                    return
+                }
+            }
+            emit_path(mut ctx, pr)
+        }
         .Unary { op, operand } => emit_unary(mut ctx, ast, sema, op, operand)
         .Binary { op, lhs, rhs } => emit_binary(mut ctx, ast, sema, op, lhs, rhs)
         .Cast { expr, ty } => emit_cast(mut ctx, ast, sema, expr, ty)
@@ -1867,6 +1891,37 @@ priv fn emit_binary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: BinOp, lhs
         | .BitAndAssign | .BitOrAssign | .BitXorAssign | .ShlAssign | .ShrAssign => true
         _ => false
     }
+    // Lower compound assignment on user structs implementing std::ops::*Assign (`U32X4 += val` -> `U32X4.add_assign(val)`).
+    if is_compound {
+        let op_method = match op {
+            .AddAssign => "add_assign"
+            .SubAssign => "sub_assign"
+            .MulAssign => "mul_assign"
+            .DivAssign => "div_assign"
+            .RemAssign => "rem_assign"
+            .BitAndAssign => "bitand_assign"
+            .BitOrAssign => "bitor_assign"
+            .BitXorAssign => "bitxor_assign"
+            .ShlAssign => "shl_assign"
+            .ShrAssign => "shr_assign"
+            _ => ""
+        }
+        if !op_method.is_empty() {
+            let lhs_ty = strip_generic_args(infer_expr_type(ast, sema, ctx.locals, lhs))
+            if !lhs_ty.is_empty() && sema.structs.contains_str(lhs_ty) {
+                let mk = "${lhs_ty}.${op_method}"
+                if sema.method_sigs.contains_str(mk) {
+                    emit_expr(mut ctx, ast, sema, lhs)
+                    ctx.out.push_byte('.')
+                    ctx.out.push_str(op_method)
+                    ctx.out.push_byte('(')
+                    emit_expr(mut ctx, ast, sema, rhs)
+                    ctx.out.push_byte(')')
+                    return
+                }
+            }
+        }
+    }
     // Lower compound assignment on call/method-call or call-rooted places (`x.get_mut().f += 1`)
     if is_compound && place_contains_call(ast, lhs) {
             let tmp = ctx.fresh_tmp("place")
@@ -2437,6 +2492,10 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
             ctx.out.push_str(") catch { std.Malformed { .. } => \"\" })")
             return
         }
+        "hint::unreachable_unchecked" | "std::hint::unreachable_unchecked" | "core::hint::unreachable_unchecked" => {
+            ctx.out.push_str("assert(false)")
+            return
+        }
         "mem::swap" | "std::mem::swap" | "core::mem::swap" => {
             ctx.out.push_str("std.mem.swap(")
             emit_mut_arg_list(mut ctx, ast, sema, args)
@@ -2664,6 +2723,21 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
     if raw_callee.contains("MaybeUninit") && raw_callee.ends_with("::uninit") {
         ctx.out.push_str("0u8")
         return
+    }
+    // Lower 2-arg `Prim::max(a, b)` / `Prim::min(a, b)` -> `std.num.max(a, b)` / `std.num.min(a, b)` (preserve 0-arg `::MAX`/`::MIN`).
+    if args.len == 2 && (raw_callee.ends_with("::max") || raw_callee.ends_with("::min")) {
+        let is_max = raw_callee.ends_with("::max")
+        let phead_v: view str = raw_callee[0..(raw_callee.len() - 5)]
+        let phead = phead_v.to_owned()
+        if phead == "i8" || phead == "i16" || phead == "i32" || phead == "i64" || phead == "i128" || phead == "isize"
+            || phead == "u8" || phead == "u16" || phead == "u32" || phead == "u64" || phead == "u128" || phead == "usize"
+            || phead == "f32" || phead == "f64"
+        {
+            ctx.out.push_str(if is_max { "std.num.max(" } else { "std.num.min(" })
+            emit_arg_list(mut ctx, ast, sema, args, "")
+            ctx.out.push_byte(')')
+            return
+        }
     }
     // Lower `Prim::from_le_bytes`, `Prim::from_be_bytes`, `Prim::from_ne_bytes`
     if raw_callee.ends_with("::from_le_bytes") || raw_callee.ends_with("::from_be_bytes") || raw_callee.ends_with("::from_ne_bytes") {
@@ -3158,25 +3232,40 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                 let r_un = unwrap_parens_id(ast, receiver)
                 let wrote_range = false
                 if r_un != NO_ID && r_un.to_u64() < ast.exprs.len() {
-                    if ast.exprs[r_un.to_u64()].kind is .Index { target: r_tgt, index: r_idx } {
-                        if r_idx != NO_ID && r_idx.to_u64() < ast.exprs.len() {
-                            if ast.exprs[r_idx.to_u64()].kind is .Range { lo: r_lo, hi: _, inclusive: _ } {
-                                emit_expr(mut ctx, ast, sema, r_tgt)
-                                ctx.out.push_byte('[')
-                                if r_lo != NO_ID {
-                                    ctx.out.push_byte('(')
-                                    emit_expr(mut ctx, ast, sema, r_lo)
-                                    ctx.out.push_str(") + ")
+                    let cur = r_un
+                    let base_tgt = NO_ID
+                    let los: Vec<u32> = []
+                    while cur != NO_ID && cur.to_u64() < ast.exprs.len() {
+                        let ce = ast.exprs[cur.to_u64()]
+                        if ce.kind is .Index { target: r_tgt, index: r_idx } {
+                            if r_idx != NO_ID && r_idx.to_u64() < ast.exprs.len() {
+                                if ast.exprs[r_idx.to_u64()].kind is .Range { lo: r_lo, hi: _, inclusive: _ } {
+                                    if r_lo != NO_ID {
+                                        los.push(r_lo)
+                                    }
+                                    cur = unwrap_parens_id(ast, r_tgt)
+                                    base_tgt = cur
+                                    continue
                                 }
-                                ctx.out.push_str(ci)
-                                ctx.out.push_str("] = ")
-                                ctx.out.push_str(cs)
-                                ctx.out.push_byte('[')
-                                ctx.out.push_str(ci)
-                                ctx.out.push_str("] } }")
-                                wrote_range = true
                             }
                         }
+                        break
+                    }
+                    if base_tgt != NO_ID {
+                        emit_expr(mut ctx, ast, sema, base_tgt)
+                        ctx.out.push_byte('[')
+                        for li in 0..los.len() {
+                            ctx.out.push_byte('(')
+                            emit_expr(mut ctx, ast, sema, los[li])
+                            ctx.out.push_str(") + ")
+                        }
+                        ctx.out.push_str(ci)
+                        ctx.out.push_str("] = ")
+                        ctx.out.push_str(cs)
+                        ctx.out.push_byte('[')
+                        ctx.out.push_str(ci)
+                        ctx.out.push_str("] } }")
+                        wrote_range = true
                     }
                 }
                 if !wrote_range {
@@ -3535,6 +3624,15 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
             return
         }
         "unwrap" | "expect" => {
+            if receiver != NO_ID && receiver.to_u64() < ast.exprs.len() {
+                if ast.exprs[receiver.to_u64()].kind is .MethodCall { receiver: r2, method: m2, turbofish: _, args: _ } {
+                    if span_str(ast.src, m2) == "try_into" {
+                        emit_expr(mut ctx, ast, sema, r2)
+                        ctx.out.push_str(".to_vec()")
+                        return
+                    }
+                }
+            }
             let rty = infer_expr_type(ast, sema, ctx.locals, receiver)
             if rty.is_empty() && receiver != NO_ID && receiver.to_u64() < ast.exprs.len() {
                 if ast.exprs[receiver.to_u64()].kind is .Call { callee: uc, args: _ } {
@@ -5179,6 +5277,18 @@ priv fn emit_closure(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, params: IdRan
         if pbinds.len() > 0 { ctx.locals = saved_locals }
     }
     ctx.out.push_str(" }")
+}
+
+priv fn struct_has_noncopy_field(sema: SemaResult, name: str) -> bool {
+    if sema.structs.get_view(name) is .Some(info) {
+        for fi in 0..info.field_types.len() {
+            let fty = info.field_types[fi]
+            if fty == "str" || fty.contains("Vec<") || fty.contains("Map<") || fty.contains("Set<") || fty.contains("std.OrderedMap<") || fty.contains("std.VecDeque<") {
+                return true
+            }
+        }
+    }
+    false
 }
 
 priv fn is_all_digits(s: str) -> bool {

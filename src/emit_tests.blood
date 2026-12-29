@@ -4389,3 +4389,50 @@ test "emit and e2e blood check wave 8b method vec filled local closure inline an
         check_emitted_pkg("wave8b_method_fill_closure_shims", src)?
     }
 }
+
+test "emit and e2e blood check wave 9a assign ops hint unreachable prim max min and closure value ref" {
+    let src = """
+    use std::ops::{AddAssign, RemAssign};
+
+    #[derive(Copy, Clone)]
+    pub struct Acc4([u32; 4]);
+
+    impl AddAssign<Self> for Acc4 {
+        fn add_assign(&mut self, other: Self) {
+            self.0[0] += other.0[0];
+        }
+    }
+
+    impl RemAssign<u32> for Acc4 {
+        fn rem_assign(&mut self, m: u32) {
+            self.0[0] %= m;
+        }
+    }
+
+    pub fn use_acc(mut a: Acc4) -> u32 {
+        let mut b = a;
+        b += a;
+        a %= 65521;
+        a.0[0] + b.0[0]
+    }
+
+    pub fn prim_mm(x: i32, y: i32) -> i32 {
+        i32::max(x, i32::min(y, 10))
+    }
+
+    pub fn unreach() {
+        unsafe { core::hint::unreachable_unchecked() }
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("b.add_assign(a)")
+    assert out.code.contains("a.rem_assign(65521)")
+    assert out.code.contains("let b = a.clone()")
+    assert out.code.contains("std.num.max(x, std.num.min(y, 10))")
+    assert out.code.contains("assert(false)")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave9a_assign_ops_hint_prim_mm", src)?
+    }
+}
