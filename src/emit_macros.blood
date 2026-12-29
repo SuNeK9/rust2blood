@@ -1193,6 +1193,59 @@ priv fn format_named_captures_to_blood(fmt_raw: str) -> str {
     out.to_str() catch { std.Malformed => fmt_raw.clone() }
 }
 
+priv fn format_with_rust_spec(arg_str: str, arg_ty: str, spec: str) -> str {
+    let s = spec.trim()
+    if s.is_empty() || s == "?" || s == "#?" {
+        return arg_str.clone()
+    }
+    let last = s.byte(s.len() - 1)
+    if last == 'x' || last == 'X' {
+        let rest_v: view str = s[0..(s.len() - 1)]
+        let rest = rest_v.trim()
+        let width_s = rest
+        if width_s.starts_with("0") && width_s.len() > 1 {
+            let wv: view str = width_s[1..width_s.len()]
+            width_s = wv.trim()
+        }
+        let width: u64 = 0
+        if !width_s.is_empty() {
+            let digits_ok = true
+            for di in 0..width_s.len() {
+                let db = width_s.byte(di)
+                if db < '0' || db > '9' { digits_ok = false; break }
+            }
+            if digits_ok {
+                width = std.num.parse_u64(width_s) catch { _ => 0 }
+            }
+        }
+        let case_tok = if last == 'X' { "std.enc.Case.Upper" } else { "std.enc.Case.Lower" }
+        let val_expr = if arg_ty == "u64" { arg_str.clone() } else { "(${arg_str}).to_u64()" }
+        return "{ let _fb = std.text.Builder.new(); _fb.push_hex(${val_expr}, ${width}, ${case_tok}); _fb.finish() }"
+    }
+    if last == 'b' {
+        let rest_v: view str = s[0..(s.len() - 1)]
+        let width_s = rest_v.trim()
+        if width_s.starts_with("0") && width_s.len() > 1 {
+            let wv: view str = width_s[1..width_s.len()]
+            width_s = wv.trim()
+        }
+        let width: u64 = 0
+        if !width_s.is_empty() {
+            let digits_ok = true
+            for di in 0..width_s.len() {
+                let db = width_s.byte(di)
+                if db < '0' || db > '9' { digits_ok = false; break }
+            }
+            if digits_ok {
+                width = std.num.parse_u64(width_s) catch { _ => 0 }
+            }
+        }
+        let val_expr = if arg_ty == "u64" { arg_str.clone() } else { "(${arg_str}).to_u64()" }
+        return "{ let _bv: u64 = ${val_expr}; let _bd: Vec<u8> = []; if _bv == 0 { _bd.push('0') } else { let _bt = _bv; while _bt > 0 { _bd.push(if (_bt & 1) == 1 { '1' } else { '0' }); _bt >>= 1 } }; let _bb = std.text.Builder.new(); while _bb.len() + _bd.len() < ${width} { _bb.push_byte('0') }; let _bi = _bd.len(); while _bi > 0 { _bi -= 1; _bb.push_byte(_bd[_bi]) }; _bb.finish() }"
+    }
+    arg_str.clone()
+}
+
 priv fn emit_format_ids(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ids: Vec<u32>) {
     if ids.is_empty() {
         ctx.out.push_str("\"\"")
@@ -1248,15 +1301,28 @@ priv fn emit_format_ids(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ids: Vec<u
                     while close < len && fmt_raw.byte(close) != '}' {
                         close += 1
                     }
+                    let spec = ""
+                    if close < len {
+                        let inner_v: view str = fmt_raw[(i + 1)..close]
+                        let inner = inner_v.to_owned()
+                        let colon = inner.find(":") catch { NotFound => inner.len() }
+                        if colon < inner.len() {
+                            let sv: view str = inner[(colon + 1)..inner.len()]
+                            spec = sv.to_owned()
+                        }
+                    }
                     if arg_idx < ids.len() {
+                        let arg_id = ids[arg_idx]
+                        let arg_ty = infer_expr_type(ast, sema, ctx.locals, arg_id)
                         let tmp_buf = std.bytes.Bytes.with_capacity(32)
                         let saved = std.mem.replace(mut ctx.out, tmp_buf)
-                        emit_expr(mut ctx, ast, sema, ids[arg_idx])
+                        emit_expr(mut ctx, ast, sema, arg_id)
                         let arg_str = ctx.out.to_str() catch { std.Malformed => "" }
                         ctx.out = saved
+                        let rendered_arg = format_with_rust_spec(arg_str, arg_ty, spec)
                         out.push_byte('$')
                         out.push_byte('{')
-                        out.push_str(arg_str)
+                        out.push_str(rendered_arg)
                         out.push_byte('}')
                         arg_idx += 1
                     }
