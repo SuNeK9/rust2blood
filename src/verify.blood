@@ -311,24 +311,38 @@ priv fn verify_tenum_arg_exprs(arg: BridgeArg, s: u64, edges: bool, mut rng: Rng
         if col + 1 < vt.len() {
             let fs_s: view str = vt[(col + 1)..vt.len()]
             let fs_own = fs_s.to_owned()
+            let is_struct_v = fs_own.contains("=")
             let fparts = fs_own.split(",")
-            if vi == pick { ob.push_str("original::${ename}::${vn}(") }
+            if vi == pick { ob.push_str(if is_struct_v { "original::${ename}::${vn} { " } else { "original::${ename}::${vn}(" }) }
             for fi in 0..fparts.len() {
-                let fraw = fparts[fi].trim()
-                if fraw.is_empty() { continue }
+                let ftok = fparts[fi].trim()
+                if ftok.is_empty() { continue }
+                let eqp = ftok.find("=") catch { NotFound { .. } => ftok.len() }
+                let fname = if eqp < ftok.len() {
+                    let nv: view str = ftok[0..eqp]
+                    nv.trim()
+                } else {
+                    ""
+                }
+                let fraw = if eqp < ftok.len() {
+                    let rv: view str = ftok[(eqp + 1)..ftok.len()]
+                    rv.trim()
+                } else {
+                    ftok.clone()
+                }
                 let fabi = normalize_abi_scalar_or_size(fraw)
                 if vi == pick {
                     let lit = sample_literal_for(fabi, s + fi, edges, mut rng)
                     let ol = if fraw == "usize" || fraw == "isize" { "(${lit}) as ${fraw}" } else { lit.clone() }
                     if fi > 0 { ob.push_str(", ") }
-                    ob.push_str(ol)
+                    if is_struct_v { ob.push_str("${fname}: ${ol}") } else { ob.push_str(ol) }
                     picked_vals.push(lit)
                 }
                 v_cnt += 1
                 slot += 1
             }
             if vi == pick {
-                ob.push_byte(')')
+                ob.push_str(if is_struct_v { " }" } else { ")" })
                 picked_start = v_s
             }
         } else if vi == pick {
@@ -380,18 +394,32 @@ priv fn verify_tenum_match_rust(spec: str, sfs: Vec<BridgeStructField>, expr: st
         if col + 1 < vt.len() {
             let fs_s: view str = vt[(col + 1)..vt.len()]
             let fs_own = fs_s.to_owned()
+            let is_struct_v = fs_own.contains("=")
             let fparts = fs_own.split(",")
-            ob.push_byte('(')
+            ob.push_str(if is_struct_v { " { " } else { "(" })
             for fi in 0..fparts.len() {
-                let fraw = fparts[fi].trim()
-                if fraw.is_empty() { continue }
+                let ftok = fparts[fi].trim()
+                if ftok.is_empty() { continue }
+                let eqp = ftok.find("=") catch { NotFound { .. } => ftok.len() }
+                let fname = if eqp < ftok.len() {
+                    let nv: view str = ftok[0..eqp]
+                    nv.trim()
+                } else {
+                    ""
+                }
+                let fraw = if eqp < ftok.len() {
+                    let rv: view str = ftok[(eqp + 1)..ftok.len()]
+                    rv.trim()
+                } else {
+                    ftok.clone()
+                }
                 if fi > 0 { ob.push_str(", ") }
-                ob.push_str("_p${fi}")
+                if is_struct_v { ob.push_str("${fname}: _p${fi}") } else { ob.push_str("_p${fi}") }
                 f_origs.push(fraw)
                 v_cnt += 1
                 slot += 1
             }
-            ob.push_byte(')')
+            ob.push_str(if is_struct_v { " }" } else { ")" })
         }
         ob.push_str(" => (${vi}u32")
         for si in 1..sfs.len() {
@@ -434,7 +462,7 @@ priv fn verify_tenum_ret_exprs(f: BridgeFn, orig_call: str, bind_call: str) -> (
         let err_t = abi_result_err(f.result)
         let ee_map = verify_err_enum_map(f)
         let em = if !ee_map.is_empty() { ee_map } else if err_t == "str" { ".map_err(|e| e.to_string())" } else if err_t.starts_with("f") { ".map_err(|e| e.to_bits())" } else if err_t == "u64" { ".map_err(|e| e as u64)" } else if err_t == "i64" { ".map_err(|e| e as i64)" } else { "" }
-        let bem = if err_t.starts_with("f") { ".map_err(|e| e.to_bits())" } else { "" }
+        let bem = verify_err_bind_map(f)
         (
             "(${orig_call}).map(|__tv| ${verify_tenum_match_rust(raw, sfs, "__tv")})${em}",
             "(${bind_call}).map(|__t| ${bt_s})${bem}",
@@ -977,7 +1005,35 @@ priv fn verify_struct_field_to_tag(sf: BridgeStructField, expr: str) -> str {
     }
 }
 
+priv fn verify_err_bind_map(f: BridgeFn) -> str {
+    let (_, ets) = bridge_strip_err_tenum(f.orig_ret)
+    if !ets.is_empty() && f.ret_err_struct_fields.len() > 0 {
+        let esfs = f.ret_err_struct_fields
+        let has_f = false
+        for ei in 0..esfs.len() {
+            if esfs[ei].ty.starts_with("f") { has_f = true }
+        }
+        if has_f {
+            let bb = std.bytes.Bytes.with_capacity(48)
+            bb.push_str("(__t.0")
+            for ei in 1..esfs.len() {
+                if esfs[ei].ty.starts_with("f") { bb.push_str(", __t.${ei}.to_bits()") }
+                else { bb.push_str(", __t.${ei}") }
+            }
+            bb.push_byte(')')
+            return ".map_err(|__t| ${verify_bytes_str(move bb)})"
+        }
+        return ""
+    }
+    let err_t = abi_result_err(f.result)
+    if err_t.starts_with("f") { ".map_err(|e| e.to_bits())" } else { "" }
+}
+
 priv fn verify_err_struct_map(f: BridgeFn) -> str {
+    let (_, ets) = bridge_strip_err_tenum(f.orig_ret)
+    if !ets.is_empty() && f.ret_err_struct_fields.len() > 0 {
+        return ".map_err(|__te| ${verify_tenum_match_rust(ets, f.ret_err_struct_fields, "__te")})"
+    }
     let (_, es_name) = bridge_strip_err_struct(f.orig_ret)
     if es_name.is_empty() || f.ret_err_struct_fields.is_empty() {
         return ""
@@ -1053,7 +1109,7 @@ priv fn verify_enum_ret_exprs(f: BridgeFn, orig_raw: str, bind_raw: str) -> (str
         let err_t = abi_result_err(f.result)
         let ee_map = verify_err_enum_map(f)
         let em = if !ee_map.is_empty() { ee_map } else if err_t == "str" { ".map_err(|e| e.to_string())" } else if err_t.starts_with("f") { ".map_err(|e| e.to_bits())" } else if err_t == "u64" { ".map_err(|e| e as u64)" } else if err_t == "i64" { ".map_err(|e| e as i64)" } else { "" }
-        let bem = if err_t.starts_with("f") { ".map_err(|e| e.to_bits())" } else { "" }
+        let bem = verify_err_bind_map(f)
         (
             "${orig_raw}.map(|__ev| ${map_expr})${em}",
             "${bind_raw}${bem}",
@@ -1515,7 +1571,7 @@ priv fn emit_verify_main_body(
                     let err_t = abi_result_err(f.result)
                     let ee_map = verify_err_enum_map(f)
                     let em = if !ee_map.is_empty() { ee_map } else if err_t == "str" { ".map_err(|e| e.to_string())" } else if err_t.starts_with("f") { ".map_err(|e| e.to_bits())" } else if err_t == "u64" { ".map_err(|e| e as u64)" } else if err_t == "i64" { ".map_err(|e| e as i64)" } else { "" }
-                    let bem = if err_t.starts_with("f") { ".map_err(|e| e.to_bits())" } else { "" }
+                    let bem = verify_err_bind_map(f)
                     (
                         "${orig_fn_path}(${orig_a_str}).map(|__sv| ${ob_s})${em}",
                         "bindings::${f.name}(${bind_a_str}).unwrap().map(|__t| ${bb_s})${bem}",
@@ -1573,7 +1629,7 @@ priv fn emit_verify_main_body(
                     let err_t = abi_result_err(f.result)
                     let ee_map = verify_err_enum_map(f)
                     let em = if !ee_map.is_empty() { ee_map } else if err_t == "str" { ".map_err(|e| e.to_string())" } else if err_t.starts_with("f") { ".map_err(|e| e.to_bits())" } else if err_t == "u64" { ".map_err(|e| e as u64)" } else if err_t == "i64" { ".map_err(|e| e as i64)" } else { "" }
-                    let bem = if err_t.starts_with("f") { ".map_err(|e| e.to_bits())" } else { "" }
+                    let bem = verify_err_bind_map(f)
                     (
                         "${orig_fn_path}(${orig_a_str}).map(|__sv| __sv.into_iter().map(|__s| __s.to_string()).collect::<Vec<String>>()).map_err(|__e| __e)${em}",
                         "bindings::${f.name}(${bind_a_str}).unwrap()${bem}",
@@ -2172,7 +2228,7 @@ priv fn emit_verify_main_body(
                     let err_t = abi_result_err(f.result)
                     let ee_map = verify_err_enum_map(f)
                     let em = if !ee_map.is_empty() { ee_map } else if err_t == "str" { ".map_err(|e| e.to_string())" } else if err_t.starts_with("f") { ".map_err(|e| e.to_bits())" } else if err_t == "u64" { ".map_err(|e| e as u64)" } else if err_t == "i64" { ".map_err(|e| e as i64)" } else { "" }
-                    let bem = if err_t.starts_with("f") { ".map_err(|e| e.to_bits())" } else { "" }
+                    let bem = verify_err_bind_map(f)
                     (
                         "${orig_fn_path}(${orig_args_str}).map(|__sv| ${ob_s})${em}",
                         "bindings::${f.name}(${args_str}).unwrap().map(|__t| ${bb_s})${bem}",
@@ -2230,7 +2286,7 @@ priv fn emit_verify_main_body(
                     let err_t = abi_result_err(f.result)
                     let ee_map = verify_err_enum_map(f)
                     let em = if !ee_map.is_empty() { ee_map } else if err_t == "str" { ".map_err(|e| e.to_string())" } else if err_t.starts_with("f") { ".map_err(|e| e.to_bits())" } else if err_t == "u64" { ".map_err(|e| e as u64)" } else if err_t == "i64" { ".map_err(|e| e as i64)" } else { "" }
-                    let bem = if err_t.starts_with("f") { ".map_err(|e| e.to_bits())" } else { "" }
+                    let bem = verify_err_bind_map(f)
                     (
                         "${orig_fn_path}(${orig_args_str}).map(|__sv| __sv.into_iter().map(|__s| __s.to_string()).collect::<Vec<String>>())${em}",
                         "bindings::${f.name}(${args_str}).unwrap()${bem}",
@@ -2277,7 +2333,7 @@ priv fn emit_verify_main_body(
                     let err_t = abi_result_err(f.result)
                     let ee_map = verify_err_enum_map(f)
                     let em = if !ee_map.is_empty() { ee_map } else if err_t == "str" { ".map_err(|e| e.to_string())" } else if err_t.starts_with("f") { ".map_err(|e| e.to_bits())" } else if err_t == "u64" { ".map_err(|e| e as u64)" } else if err_t == "i64" { ".map_err(|e| e as i64)" } else { "" }
-                    let bem = if err_t.starts_with("f") { ".map_err(|e| e.to_bits())" } else { "" }
+                    let bem = verify_err_bind_map(f)
                     (
                         "${orig_fn_path}(${orig_args_str}).map(|__s| ${ob_s})${em}",
                         "bindings::${f.name}(${args_str}).unwrap().map(|__t| ${bb_s})${bem}",

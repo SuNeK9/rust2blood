@@ -5195,3 +5195,53 @@ test "e2e wave 85b bridge verify tagged enum refs opt res and impl methods" {
         assert rs_src.contains("pub fn checked_shape(x0: u32, x1: f64) -> Result<Result<(u32, f64, f64, f64), i32>, i32>")
     }
 }
+
+test "e2e wave 86b bridge verify struct variant tagged enums and result error adt" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave86b_svar"
+        let src_path = "${base}/msg.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        pub enum Msg {
+            Quit,
+            Ping(i64),
+            Move { x: i64, y: i64 },
+        }
+        pub enum ParseErr {
+            Empty,
+            BadByte(u8),
+            Range { pos: u64, code: i32 },
+        }
+        pub fn msg_score(m: Msg) -> i64 {
+            match m {
+                Msg::Quit => 0,
+                Msg::Ping(v) => v,
+                Msg::Move { x, y } => x + y,
+            }
+        }
+        pub fn make_msg(k: u32, v: i64) -> Msg {
+            if k % 3 == 0 { Msg::Quit }
+            else if k % 3 == 1 { Msg::Ping(v) }
+            else { Msg::Move { x: v, y: v + 2 } }
+        }
+        pub fn parse_code(n: i64) -> Result<i64, ParseErr> {
+            if n == 0 { Err(ParseErr::Empty) }
+            else if n < 0 { Err(ParseErr::BadByte(9)) }
+            else if n > 100 { Err(ParseErr::Range { pos: 7, code: -3 }) }
+            else { Ok(n * 2) }
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir.clone(), "--verify", "--count", "12", "--namespace", "msgmod"])
+        assert rc == 0
+
+        let rs_src = std.sys.Fs.read_text("${out_dir}/bindings.rs") catch { _ => { assert false; return } }
+        assert rs_src.contains("pub fn msg_score(x0_f0: u32, x0_f1: i64, x0_f2: i64, x0_f3: i64) -> Result<i64, i32>")
+        assert rs_src.contains("pub fn make_msg(x0: u32, x1: i64) -> Result<(u32, i64, i64, i64), i32>")
+        assert rs_src.contains("pub fn parse_code(x0: i64) -> Result<Result<i64, (u32, u8, u64, i32)>, i32>")
+
+        let dts_src = std.sys.Fs.read_text("${out_dir}/node/index.d.ts") catch { _ => { assert false; return } }
+        assert dts_src.contains("{ tag: number; v1_0: bigint; v2_0: bigint; v2_1: bigint }")
+    }
+}
