@@ -124,6 +124,13 @@ pub struct EmitCtx {
     pub dirty_non_generic_aliases: bool
     pub dirty_macro_defs: bool
     pub dirty_trait_assocs: bool
+    pub current_mod_path: Vec<str>
+    pub mod_const_renames: Map<str, str>
+    pub mod_fn_renames: Map<str, str>
+    pub seen_const_names: Set<str>
+    pub seen_fn_names: Set<str>
+    pub local_consts: Set<str>
+    pub inferred_local_types: Map<str, str>
     pub opts: TranspileOptions
 }
 
@@ -472,6 +479,13 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         dirty_non_generic_aliases: false
         dirty_macro_defs: false
         dirty_trait_assocs: false
+        current_mod_path: []
+        mod_const_renames: Map.new<str, str>()
+        mod_fn_renames: Map.new<str, str>()
+        seen_const_names: Set.new<str>()
+        seen_fn_names: Set.new<str>()
+        local_consts: Set.new<str>()
+        inferred_local_types: Map.new<str, str>()
         opts: TranspileOptions {
             namespace_name: opts.namespace_name.clone()
             emit_tests: opts.emit_tests
@@ -532,6 +546,13 @@ pub fn EmitCtx.reset_for_file(mut ctx: EmitCtx) {
     ctx.fn_param_bounds.clear()
     ctx.impl_extra_generics.clear()
     ctx.emitted_test_names.clear()
+    ctx.current_mod_path.clear()
+    ctx.mod_const_renames.clear()
+    ctx.mod_fn_renames.clear()
+    ctx.seen_const_names.clear()
+    ctx.seen_fn_names.clear()
+    ctx.local_consts.clear()
+    ctx.inferred_local_types.clear()
     if ctx.dirty_local_mods {
         let s = Set.new<str>()
         for lm in ctx.base_local_mod_set.items() { let _ = s.insert(lm.clone()) }
@@ -1992,6 +2013,13 @@ pub fn emit_const_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, c_id: u32) 
             mangle_owner_ident(owner_base)
         }
         "${owner_prefix}_${raw_name}"
+    } else if ctx.current_mod_path.len() > 0 {
+        let mkey = "${join_mod_path(ctx.current_mod_path, "::")}::${raw_name}"
+        if ctx.mod_const_renames.get_view(mkey) is .Some(renamed) {
+            renamed.to_owned()
+        } else {
+            escape_blood_ident(raw_name)
+        }
     } else {
         escape_blood_ident(raw_name)
     }
@@ -3334,7 +3362,16 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     let owner_base = if owner_ty.is_empty() { "" } else { strip_generic_args(owner_ty) }
     let method_name = if owner_ty.is_empty() { escape_blood_ident(raw_name) } else { escape_reserved_method(raw_name) }
     let blood_name = if owner_ty.is_empty() {
-        method_name
+        if ctx.current_mod_path.len() > 0 {
+            let mkey = "${join_mod_path(ctx.current_mod_path, "::")}::${raw_name}"
+            if ctx.mod_fn_renames.get_view(mkey) is .Some(renamed) {
+                renamed.to_owned()
+            } else {
+                method_name
+            }
+        } else {
+            method_name
+        }
     } else if ctx.is_foreign_impl || !is_simple_blood_ident(owner_base) || is_builtin_prelude_owner(owner_base) {
         let mangled = if is_simple_blood_ident(owner_base) { owner_base.clone() } else { mangle_owner_ident(owner_base) }
         "${mangled}_${strip_r_hash_ident(method_name)}"
@@ -3412,6 +3449,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     ctx.destructured_params = []
     let saved_fn_name = ctx.current_fn_name.clone()
     let saved_local_fn_renames = std.mem.replace(mut ctx.local_fn_renames, Map.new<str, str>())
+    let saved_inferred_locals = std.mem.replace(mut ctx.inferred_local_types, Map.new<str, str>())
     ctx.current_fn_name = raw_name.clone()
     let saved_self_ident = ctx.self_ident.clone()
     let has_val_param = false
@@ -3572,6 +3610,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     let saved_indent = ctx.indent
     ctx.indent = 1
     if fn_d.body != NO_ID {
+        infer_fn_local_numeric_types(mut ctx, ast, sema, fn_d.body, ret_str)
         emit_block_contents(mut ctx, ast, sema, fn_d.body)
     }
     let rendered_body = ctx.out.to_str() catch { std.Malformed => "" }
@@ -3581,6 +3620,9 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     if !ctx.blocked_reason.is_empty() {
         let reason = ctx.blocked_reason.clone()
         let rep = emit_stub_fn(mut ctx, ast, sema, fn_d, raw_name, blood_name, owner_ty, owner_generics, is_pub, is_abi_numeric, line, reason)
+        ctx.current_fn_name = saved_fn_name
+        ctx.local_fn_renames = saved_local_fn_renames
+        ctx.inferred_local_types = saved_inferred_locals
         ctx.self_ident = saved_self_ident
         return rep
     }
@@ -3739,6 +3781,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     }
     ctx.current_fn_name = saved_fn_name
     ctx.local_fn_renames = saved_local_fn_renames
+    ctx.inferred_local_types = saved_inferred_locals
     ctx.self_ident = saved_self_ident
     FnReport {
         rust_name: raw_name
@@ -3858,12 +3901,14 @@ priv fn emit_item(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, item_id: u32, mu
                     ctx.out.push_str("// mod ")
                     ctx.out.push_str(mname)
                     ctx.out.push_byte('\n')
+                    ctx.current_mod_path.push(mname)
                     for i in 0..md.items.len {
                         let idx = (md.items.start + i).to_u64()
                         if idx < ast.id_pool.len() {
                             emit_item(mut ctx, ast, sema, ast.id_pool[idx], mut reports, mut uses_stdio, mut uses_env)
                         }
                     }
+                    let _ = ctx.current_mod_path.pop() catch { NotFound => "" }
                 }
             }
         }
@@ -4060,22 +4105,66 @@ priv fn collect_ctx_items(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, item_id:
                 }
             }
         }
+        .Const(cid) => {
+            if cid.to_u64() < ast.consts.len() {
+                let raw_name = span_str(ast.src, ast.consts[cid.to_u64()].name)
+                if !raw_name.is_empty() && raw_name != "_" {
+                    let _ = ctx.local_consts.insert(raw_name.clone())
+                    if ctx.current_mod_path.len() > 0 {
+                        if ctx.seen_const_names.contains(raw_name) {
+                            let mkey = "${join_mod_path(ctx.current_mod_path, "::")}::${raw_name}"
+                            let mangled = "${join_mod_path(ctx.current_mod_path, "_")}_${raw_name}"
+                            ctx.mod_const_renames.insert(mkey, mangled.clone())
+                            let _ = ctx.local_consts.insert(mangled)
+                        } else {
+                            let _ = ctx.seen_const_names.insert(raw_name)
+                        }
+                    } else {
+                        let _ = ctx.seen_const_names.insert(raw_name)
+                    }
+                }
+            }
+        }
+        .Fn(fid) => {
+            if fid.to_u64() < ast.fns.len() {
+                let fn_d = ast.fns[fid.to_u64()]
+                if !fn_d.derives.is_test {
+                    let raw_name = span_str(ast.src, fn_d.name)
+                    if !raw_name.is_empty() {
+                        if ctx.current_mod_path.len() > 0 {
+                            if ctx.seen_fn_names.contains(raw_name) {
+                                let mkey = "${join_mod_path(ctx.current_mod_path, "::")}::${raw_name}"
+                                let mangled = "${join_mod_path(ctx.current_mod_path, "_")}_${escape_blood_ident(raw_name)}"
+                                ctx.mod_fn_renames.insert(mkey, mangled)
+                            } else {
+                                let _ = ctx.seen_fn_names.insert(raw_name)
+                            }
+                        } else {
+                            let _ = ctx.seen_fn_names.insert(raw_name)
+                        }
+                    }
+                }
+            }
+        }
         .Mod(mid) => {
             if mid.to_u64() < ast.mods.len() {
                 let md = ast.mods[mid.to_u64()]
-                let mname = escape_blood_ident(span_str(ast.src, md.name))
+                let raw_mname = span_str(ast.src, md.name)
+                let mname = escape_blood_ident(raw_mname)
                 if !mname.is_empty() {
                     let _ = ctx.local_mod_set.insert(mname)
                     ctx.dirty_local_mods = true
                 }
                 if !md.is_external {
-                    ctx.inline_mods.insert(span_str(ast.src, md.name))
+                    ctx.inline_mods.insert(raw_mname.clone())
+                    ctx.current_mod_path.push(raw_mname)
                     for i in 0..md.items.len {
                         let idx = (md.items.start + i).to_u64()
                         if idx < ast.id_pool.len() {
                             collect_ctx_items(mut ctx, ast, sema, ast.id_pool[idx])
                         }
                     }
+                    let _ = ctx.current_mod_path.pop() catch { NotFound => "" }
                 }
             }
         }
@@ -4146,7 +4235,7 @@ priv fn collect_ctx_items(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, item_id:
                     ctx.non_generic_aliases.insert("Location", "str")
                     ctx.dirty_non_generic_aliases = true
                 }
-                if !ctx.dep_crates.is_empty() || !ctx.enum_variants_map.is_empty() || !ctx.prelude_import_map.is_empty() || !ctx.prelude_variant_map.is_empty() {
+                if !ctx.dep_crates.is_empty() || !ctx.enum_variants_map.is_empty() || !ctx.prelude_import_map.is_empty() || !ctx.prelude_variant_map.is_empty() || ut.contains(" as ") {
                     register_use_dep_imports(mut ctx, sema, ut)
                 }
             }
@@ -4405,6 +4494,8 @@ priv fn parse_use_tree_into_rel(mut ctx: EmitCtx, sema: SemaResult, prefix: str,
             ctx.dep_imports.insert(local_name, target.to_owned())
         } else if is_self_ns && ctx.prelude_import_map.get_view(orig_name) is .Some(ptarget) {
             ctx.dep_imports.insert(local_name, ptarget.to_owned())
+        } else if is_self_ns && local_name != orig_name {
+            ctx.dep_imports.insert(local_name, escape_blood_ident(orig_name))
         } else if !is_self_ns {
             ctx.dep_imports.insert(local_name, key)
         }
@@ -4494,6 +4585,11 @@ priv fn register_use_dep_imports(mut ctx: EmitCtx, sema: SemaResult, use_path: s
             }
         }
         parse_use_tree_into_rel(mut ctx, sema, "", rest_c, ctx.opts.namespace_name, true)
+        return
+    }
+    if ctx.local_mod_set.contains(root) {
+        let rest_v: view str = t[(sep + 2)..t.len()]
+        parse_use_tree_into_rel(mut ctx, sema, "", rest_v.trim(), ctx.opts.namespace_name, true)
         return
     }
     if !ctx.dep_crates.contains(root) {
@@ -5740,7 +5836,36 @@ priv fn emit_bitflags_items(mut ctx: EmitCtx, raw: str) {
     }
 }
 
+pub fn join_mod_path(parts: Vec<str>, sep: str) -> str {
+    std.text.join(parts, sep)
+}
+
 pub fn transpile_parsed_with_ctx(mut ctx: EmitCtx, ast: Ast, sema: SemaResult) -> TranspileOutput {
+    // Pre-register root-level const and fn names so inline mods colliding with root get mangled cleanly.
+    for item_id in ast.root_items {
+        if item_id.to_u64() < ast.items.len() {
+            match ast.items[item_id.to_u64()].kind {
+                .Const(cid) => {
+                    if cid.to_u64() < ast.consts.len() {
+                        let cname = span_str(ast.src, ast.consts[cid.to_u64()].name)
+                        if !cname.is_empty() && cname != "_" {
+                            let _ = ctx.seen_const_names.insert(cname.clone())
+                            let _ = ctx.local_consts.insert(cname)
+                        }
+                    }
+                }
+                .Fn(fid) => {
+                    if fid.to_u64() < ast.fns.len() && !ast.fns[fid.to_u64()].derives.is_test {
+                        let fname = span_str(ast.src, ast.fns[fid.to_u64()].name)
+                        if !fname.is_empty() {
+                            let _ = ctx.seen_fn_names.insert(fname)
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     // Pre-collect associated constants and inline module names (recursing into inline mods).
     for item_id in ast.root_items {
         collect_ctx_items(mut ctx, ast, sema, item_id)

@@ -1369,7 +1369,7 @@ test "emit wave 9 fails filter discard assign compound call nested lt dedup boun
     assert out.code.contains("let _place_")
     assert !out.code.contains("GenericBound<'b>")
     assert out.code.contains("-> i32")
-    assert out.code.contains("(5).to_u64()")
+    assert out.code.contains("(5u64).to_u64()")
     assert !out.code.contains("Eq + Eq")
     assert out.code.contains("T: Eq")
     assert !out.code.contains(" @ ")
@@ -3943,5 +3943,105 @@ test "emit and e2e blood check wave 62b hrtb assoc bound and std write skipped" 
     assert !out.code.contains("Write")
     provide { std.sys.Host } {
         check_emitted_pkg("wave62b_hrtb_assoc_std_write", src)?
+    }
+}
+
+test "emit and e2e blood check issue 32 unwrap_or precedence with coalesce" {
+    let src = """
+    fn quota(priority: bool) -> Option<i32> {
+        if priority { None } else { Some(10) }
+    }
+
+    pub fn exceeds(units: i32, count: i32, priority: bool) -> bool {
+        units > quota(priority).unwrap_or(count)
+    }
+
+    pub fn exceeds_else(units: i32, count: i32, priority: bool) -> bool {
+        units > quota(priority).unwrap_or_else(|| count + 1)
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("units > (quota(priority) ?? count)")
+    assert out.code.contains("units > (quota(priority) ?? count + 1)")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue32_unwrap_or_precedence", src)?
+    }
+}
+
+test "emit and e2e blood check issue 35 untyped integer locals and literal suffixes" {
+    let src = """
+    pub fn dynamic_lucas_number(n: u32) -> u32 {
+        let mut a = 2;
+        let mut b = 1;
+        for _ in 0..n {
+            let temp = a;
+            a = b;
+            b += temp;
+        }
+        a
+    }
+
+    pub fn pick_max<T: Ord>(a: T, b: T) -> T {
+        if a > b { a } else { b }
+    }
+
+    #[test]
+    fn test_suffixes() {
+        assert_eq!(pick_max(3i64, 9i64), 9i64);
+        assert_eq!(0x80u8, 128u8);
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("let a: u32 = 2")
+    assert out.code.contains("let b: u32 = 1")
+    assert out.code.contains("pick_max(3i64, 9i64)")
+    assert out.code.contains("0x80u8")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue35_untyped_locals_and_suffixes", src)?
+    }
+}
+
+test "emit and e2e blood check issue 36 const paths in match and inline mod scoping" {
+    let src = """
+    const SPACE: u8 = 32;
+    const ZERO: u8 = 48;
+    const NINE: u8 = 57;
+    const POINTS: u32 = 10;
+
+    pub fn is_digit_or_space(b: u8) -> bool {
+        match b {
+            ZERO..=NINE | SPACE => true,
+            _ => false,
+        }
+    }
+
+    mod ascii {
+        pub const POINTS: u32 = 1;
+        pub fn score(b: u8) -> u32 {
+            match b {
+                super::ZERO..=super::NINE | super::SPACE => POINTS,
+                _ => 0,
+            }
+        }
+    }
+
+    pub fn total_score(b: u8) -> u32 {
+        POINTS + ascii::POINTS + ascii::score(b)
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert !out.code.contains("is .SPACE")
+    assert !out.code.contains("is SPACE")
+    assert out.code.contains("== SPACE")
+    assert out.code.contains("pub const ascii_POINTS: u32 = 1")
+    assert out.code.contains("POINTS + ascii_POINTS + score(b)")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue36_const_match_and_inline_mod", src)?
     }
 }

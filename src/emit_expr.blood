@@ -116,6 +116,16 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
             if ty != NO_ID && !type_has_infer(ast, ty) {
                 ctx.out.push_str(": ")
                 ctx.emit_type(ast, sema, ty)
+            } else if init != NO_ID && is_untyped_numeric_init(ast, init) {
+                if pat != NO_ID && pat.to_u64() < ast.pats.len() {
+                    if ast.pats[pat.to_u64()].kind is .Ident { is_mut: _, is_ref: _, name, subpat: NO_ID } {
+                        let lraw = span_str(ast.src, name)
+                        if ctx.inferred_local_types.get_view(lraw) is .Some(ity) && !ity.is_empty() {
+                            ctx.out.push_str(": ")
+                            ctx.out.push_str(ity)
+                        }
+                    }
+                }
             }
             if init != NO_ID {
                 let ibuf = std.bytes.Bytes.with_capacity(64)
@@ -166,6 +176,9 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
                     if cid.to_u64() < ast.consts.len() {
                         let cd = ast.consts[cid.to_u64()]
                         let raw_name = span_str(ast.src, cd.name)
+                        if !raw_name.is_empty() && raw_name != "_" {
+                            let _ = ctx.local_consts.insert(raw_name.clone())
+                        }
                         let lname = if raw_name == "_" {
                             "_"
                         } else {
@@ -240,6 +253,12 @@ priv fn record_pat_local(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u
             }
             let bty = if ty_id != NO_ID {
                 map_rust_type(ast, sema, ty_id)
+            } else if init_id != NO_ID && is_untyped_numeric_init(ast, init_id) {
+                if ctx.inferred_local_types.get_view(raw) is .Some(ity) && !ity.is_empty() {
+                    ity.to_owned()
+                } else {
+                    infer_expr_type(ast, sema, ctx.locals, init_id)
+                }
             } else if init_id != NO_ID {
                 infer_expr_type(ast, sema, ctx.locals, init_id)
             } else {
@@ -996,16 +1015,29 @@ priv fn emit_int_lit(mut ctx: EmitCtx, raw: str) {
         ctx.out.push_byte('0')
         return
     }
+    let sfx = rust_int_suffix(raw)
     let body: view str = raw[0..end]
     ctx.out.push_str(body)
+    if !sfx.is_empty() {
+        ctx.out.push_str(sfx)
+    }
 }
 
 priv fn emit_float_lit(mut ctx: EmitCtx, raw: str) {
     let end = raw.len()
-    if raw.ends_with("f64") && raw.len() > 3 {
+    let sfx = ""
+    if raw.ends_with("f128") && raw.len() > 4 {
+        end = raw.len() - 4
+        sfx = "f64"
+    } else if raw.ends_with("f64") && raw.len() > 3 {
         end = raw.len() - 3
+        sfx = "f64"
     } else if raw.ends_with("f32") && raw.len() > 3 {
         end = raw.len() - 3
+        sfx = "f32"
+    } else if raw.ends_with("f16") && raw.len() > 3 {
+        end = raw.len() - 3
+        sfx = "f32"
     }
     while end > 0 && raw.byte(end - 1) == '_' {
         end -= 1
@@ -1016,6 +1048,9 @@ priv fn emit_float_lit(mut ctx: EmitCtx, raw: str) {
         ctx.out.push_byte('0')
     } else if !body.contains(".") && !body.contains("e") && !body.contains("E") {
         ctx.out.push_str(".0")
+    }
+    if !sfx.is_empty() {
+        ctx.out.push_str(sfx)
     }
 }
 
@@ -1285,6 +1320,11 @@ priv fn emit_collapsed_path_with_alias(mut ctx: EmitCtx, collapsed: str) {
 }
 
 priv fn emit_path(mut ctx: EmitCtx, raw: str) {
+    let mod_resolved = resolve_inline_mod_path(ctx, raw)
+    if !mod_resolved.is_empty() {
+        ctx.out.push_str(mod_resolved)
+        return
+    }
     if raw.starts_with("self::") || raw.starts_with("super::") {
         emit_path(mut ctx, strip_rel_mod_prefix(raw))
         return
@@ -2581,7 +2621,16 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
             ctx.out.push_byte(')')
             return
         }
+        "as_bytes" | "bytes" => {
+            if args.len == 0 {
+                ctx.out.push_str("std.bytes.of_str(")
+                emit_expr(mut ctx, ast, sema, receiver)
+                ctx.out.push_byte(')')
+                return
+            }
+        }
         "unwrap_or_else" => {
+            ctx.out.push_byte('(')
             emit_expr(mut ctx, ast, sema, receiver)
             ctx.out.push_str(" ?? ")
             if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
@@ -2590,17 +2639,21 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                     let ae = ast.exprs[aid.to_u64()]
                     if ae.kind is .Closure { is_move: _, params: _, ret_ty: _, body } {
                         emit_expr(mut ctx, ast, sema, body)
+                        ctx.out.push_byte(')')
                         return
                     }
                 }
                 emit_expr(mut ctx, ast, sema, aid)
             }
+            ctx.out.push_byte(')')
             return
         }
         "unwrap_or" => {
+            ctx.out.push_byte('(')
             emit_expr(mut ctx, ast, sema, receiver)
             ctx.out.push_str(" ?? ")
             emit_arg_list(mut ctx, ast, sema, args, "")
+            ctx.out.push_byte(')')
             return
         }
         "is_some_and" => {
@@ -3447,6 +3500,46 @@ priv fn emit_pat_guard_cond(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, tmp: s
                 ctx.out.push_byte(')')
             }
         }
+        .Ident { is_mut: _, is_ref: _, name, subpat } => {
+            if subpat == NO_ID {
+                let raw = span_str(ast.src, name)
+                let cname = resolve_const_pat(ctx, sema, raw)
+                if !cname.is_empty() {
+                    if in_or {
+                        ctx.out.push_byte('(')
+                    }
+                    ctx.out.push_str(tmp)
+                    ctx.out.push_str(" == ")
+                    ctx.out.push_str(cname)
+                    if in_or {
+                        ctx.out.push_byte(')')
+                    }
+                    return
+                }
+            }
+            ctx.out.push_str(tmp)
+            ctx.out.push_str(" is ")
+            emit_pat(mut ctx, ast, sema, pat_id)
+        }
+        .Path { path } => {
+            let praw = span_str(ast.src, path)
+            let cname = resolve_const_pat(ctx, sema, praw)
+            if !cname.is_empty() {
+                if in_or {
+                    ctx.out.push_byte('(')
+                }
+                ctx.out.push_str(tmp)
+                ctx.out.push_str(" == ")
+                ctx.out.push_str(cname)
+                if in_or {
+                    ctx.out.push_byte(')')
+                }
+                return
+            }
+            ctx.out.push_str(tmp)
+            ctx.out.push_str(" is ")
+            emit_pat(mut ctx, ast, sema, pat_id)
+        }
         .Wild => {
             ctx.out.push_str("true")
         }
@@ -3635,7 +3728,7 @@ priv fn emit_match(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, scrutinee: u32,
                     emit_expr(mut ctx, ast, sema, arm.guard)
                     ctx.out.push_byte(')')
                 }
-            } else if pat_has_range(ast, arm.pat) {
+            } else if pat_has_range(ast, arm.pat) || pat_has_const(ctx, ast, sema, arm.pat) {
                 let tmp = ctx.fresh_tmp("m")
                 ctx.out.push_str(tmp)
                 ctx.out.push_str(" if ")
@@ -3770,4 +3863,860 @@ priv fn is_all_digits(s: str) -> bool {
         }
     }
     true
+}
+
+priv fn resolve_inline_mod_path(ctx: EmitCtx, raw: str) -> str {
+    if ctx.mod_const_renames.is_empty() && ctx.mod_fn_renames.is_empty() {
+        return ""
+    }
+    // `super::...` climbs out of `ctx.current_mod_path`
+    if raw.starts_with("super::") {
+        let rest = raw.clone()
+        let ups: u64 = 0
+        while rest.starts_with("super::") {
+            let v: view str = rest[7..rest.len()]
+            rest = v.to_owned()
+            ups += 1
+        }
+        if !rest.contains("::") {
+            let cur_len = ctx.current_mod_path.len()
+            if ups >= cur_len {
+                if ctx.seen_const_names.contains(rest) || ctx.seen_fn_names.contains(rest) {
+                    return escape_blood_ident(rest)
+                }
+            } else {
+                let parent: Vec<str> = []
+                for pi in 0..(cur_len - ups) {
+                    parent.push(ctx.current_mod_path[pi].clone())
+                }
+                let pkey = "${join_mod_path(parent, "::")}::${rest}"
+                if ctx.mod_const_renames.get_view(pkey) is .Some(rc) {
+                    return rc.to_owned()
+                }
+                if ctx.mod_fn_renames.get_view(pkey) is .Some(rf) {
+                    return rf.to_owned()
+                }
+            }
+        }
+        return ""
+    }
+    if raw.starts_with("self::") && ctx.current_mod_path.len() > 0 {
+        let v: view str = raw[6..raw.len()]
+        let tail = v.to_owned()
+        if !tail.contains("::") {
+            let ckey = "${join_mod_path(ctx.current_mod_path, "::")}::${tail}"
+            if ctx.mod_const_renames.get_view(ckey) is .Some(rc) {
+                return rc.to_owned()
+            }
+            if ctx.mod_fn_renames.get_view(ckey) is .Some(rf) {
+                return rf.to_owned()
+            }
+        }
+        return ""
+    }
+    if raw.starts_with("crate::") {
+        let v: view str = raw[7..raw.len()]
+        let tail = v.to_owned()
+        if !tail.contains("::") {
+            if ctx.seen_const_names.contains(tail) || ctx.seen_fn_names.contains(tail) {
+                return escape_blood_ident(tail)
+            }
+        } else {
+            if ctx.mod_const_renames.get_view(tail) is .Some(rc) {
+                return rc.to_owned()
+            }
+            if ctx.mod_fn_renames.get_view(tail) is .Some(rf) {
+                return rf.to_owned()
+            }
+        }
+        return ""
+    }
+    if raw.contains("::") {
+        if ctx.mod_const_renames.get_view(raw) is .Some(rc) {
+            return rc.to_owned()
+        }
+        if ctx.mod_fn_renames.get_view(raw) is .Some(rf) {
+            return rf.to_owned()
+        }
+        if ctx.current_mod_path.len() > 0 {
+            let nested = "${join_mod_path(ctx.current_mod_path, "::")}::${raw}"
+            if ctx.mod_const_renames.get_view(nested) is .Some(rc) {
+                return rc.to_owned()
+            }
+            if ctx.mod_fn_renames.get_view(nested) is .Some(rf) {
+                return rf.to_owned()
+            }
+        }
+        return ""
+    }
+    if ctx.current_mod_path.len() > 0 && !ctx.locals.contains_str(raw) {
+        let ckey = "${join_mod_path(ctx.current_mod_path, "::")}::${raw}"
+        if ctx.mod_const_renames.get_view(ckey) is .Some(rc) {
+            return rc.to_owned()
+        }
+        if ctx.mod_fn_renames.get_view(ckey) is .Some(rf) {
+            return rf.to_owned()
+        }
+    }
+    ""
+}
+
+priv fn resolve_const_pat(ctx: EmitCtx, sema: SemaResult, raw: str) -> str {
+    if raw.is_empty() || raw == "None" || raw == "_" {
+        return ""
+    }
+    if ctx.wildcard_enum_variants.contains_str(raw) {
+        return ""
+    }
+    let mod_res = resolve_inline_mod_path(ctx, raw)
+    if !mod_res.is_empty() {
+        if ctx.local_consts.contains(mod_res) || ctx.emitted_consts.contains(mod_res) || sema.consts.contains_str(mod_res) {
+            return mod_res
+        }
+    }
+    if raw.contains("::") {
+        let parts = raw.split("::")
+        if parts.len() == 2 {
+            let owner = strip_generic_args(map_primitive_or_path(parts[0]))
+            let assoc_key = "${owner}.${parts[1]}"
+            if ctx.assoc_consts.contains(assoc_key) {
+                return "${owner}_${parts[1]}"
+            }
+        }
+        let stripped = strip_rel_mod_prefix(raw)
+        if stripped.starts_with("crate::") {
+            let v: view str = stripped[7..stripped.len()]
+            stripped = v.to_owned()
+        }
+        if !stripped.contains("::") {
+            let esc = escape_blood_ident(stripped)
+            if ctx.local_consts.contains(stripped) || ctx.local_consts.contains(esc) || ctx.emitted_consts.contains(esc) || sema.consts.contains_str(esc) || sema.consts.contains_str(stripped) {
+                return esc
+            }
+        } else {
+            let sparts = stripped.split("::")
+            if sparts.len() == 2 && ctx.inline_mods.contains(sparts[0]) {
+                let leaf = sparts[1]
+                let esc = escape_blood_ident(leaf)
+                if ctx.local_consts.contains(leaf) || ctx.local_consts.contains(esc) || ctx.emitted_consts.contains(esc) || sema.consts.contains_str(esc) || sema.consts.contains_str(leaf) {
+                    return esc
+                }
+            }
+        }
+        return ""
+    }
+    let esc = escape_blood_ident(raw)
+    if ctx.local_consts.contains(raw) || ctx.local_consts.contains(esc) || ctx.emitted_consts.contains(esc) || sema.consts.contains_str(esc) || sema.consts.contains_str(raw) {
+        return esc
+    }
+    ""
+}
+
+priv fn pat_has_const(ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) -> bool {
+    if pat_id == NO_ID || pat_id.to_u64() >= ast.pats.len() {
+        return false
+    }
+    match ast.pats[pat_id.to_u64()].kind {
+        .Ident { is_mut: _, is_ref: _, name, subpat } => {
+            if subpat == NO_ID {
+                return !resolve_const_pat(ctx, sema, span_str(ast.src, name)).is_empty()
+            }
+            pat_has_const(ctx, ast, sema, subpat)
+        }
+        .Path { path } => !resolve_const_pat(ctx, sema, span_str(ast.src, path)).is_empty()
+        .Or { alts } => {
+            for i in 0..alts.len {
+                let idx = (alts.start + i).to_u64()
+                if idx < ast.id_pool.len() && pat_has_const(ctx, ast, sema, ast.id_pool[idx]) {
+                    return true
+                }
+            }
+            false
+        }
+        .Ref { is_mut: _, inner } => pat_has_const(ctx, ast, sema, inner)
+        _ => false
+    }
+}
+
+priv fn is_untyped_int_expr(ast: Ast, expr_id: u32) -> bool {
+    if expr_id == NO_ID || expr_id.to_u64() >= ast.exprs.len() {
+        return false
+    }
+    match ast.exprs[expr_id.to_u64()].kind {
+        .IntLit { span } => rust_int_suffix(span_str(ast.src, span)).is_empty()
+        .Unary { op, operand } => (op is .Neg || op is .Not) && is_untyped_int_expr(ast, operand)
+        .Paren { inner } => is_untyped_int_expr(ast, inner)
+        _ => false
+    }
+}
+
+priv fn is_untyped_float_expr(ast: Ast, expr_id: u32) -> bool {
+    if expr_id == NO_ID || expr_id.to_u64() >= ast.exprs.len() {
+        return false
+    }
+    match ast.exprs[expr_id.to_u64()].kind {
+        .FloatLit { span } => {
+            let raw = span_str(ast.src, span)
+            !raw.ends_with("f32") && !raw.ends_with("f64") && !raw.ends_with("f16") && !raw.ends_with("f128")
+        }
+        .Unary { op, operand } => op is .Neg && is_untyped_float_expr(ast, operand)
+        .Paren { inner } => is_untyped_float_expr(ast, inner)
+        _ => false
+    }
+}
+
+priv fn is_untyped_numeric_init(ast: Ast, expr_id: u32) -> bool {
+    is_untyped_int_expr(ast, expr_id) || is_untyped_float_expr(ast, expr_id)
+}
+
+priv fn numeric_expr_known_type(
+    ast: Ast,
+    sema: SemaResult,
+    var_types: Map<str, str>,
+    self_ty: str,
+    expr_id: u32,
+    depth: u32,
+) -> str {
+    if expr_id == NO_ID || depth > 16 || expr_id.to_u64() >= ast.exprs.len() {
+        return ""
+    }
+    match ast.exprs[expr_id.to_u64()].kind {
+        .IntLit { span } => rust_int_suffix(span_str(ast.src, span))
+        .FloatLit { span } => {
+            let raw = span_str(ast.src, span)
+            if raw.ends_with("f32") || raw.ends_with("f16") { return "f32" }
+            if raw.ends_with("f64") || raw.ends_with("f128") { return "f64" }
+            ""
+        }
+        .ByteLit { span: _ } => "u8"
+        .CharLit { span: _ } => "u32"
+        .Path { path, turbofish: _ } => {
+            let raw = span_str(ast.src, path)
+            let base = strip_raw_ident(last_path_segment(raw))
+            if var_types.get_view(base) is .Some(vt) {
+                return vt.to_owned()
+            }
+            let esc = escape_blood_ident(base)
+            if var_types.get_view(esc) is .Some(vt) {
+                return vt.to_owned()
+            }
+            if sema.consts.get_view(esc) is .Some(ci) {
+                return ci.blood_ty.clone()
+            }
+            if sema.consts.get_view(base) is .Some(ci) {
+                return ci.blood_ty.clone()
+            }
+            ""
+        }
+        .Paren { inner } => numeric_expr_known_type(ast, sema, var_types, self_ty, inner, depth + 1)
+        .Unary { op: _, operand } => numeric_expr_known_type(ast, sema, var_types, self_ty, operand, depth + 1)
+        .Cast { expr: _, ty } => map_rust_type(ast, sema, ty)
+        .Binary { op, lhs, rhs } => {
+            match op {
+                .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .And | .Or => "bool"
+                .Assign | .AddAssign | .SubAssign | .MulAssign | .DivAssign | .RemAssign | .BitAndAssign | .BitOrAssign | .BitXorAssign | .ShlAssign | .ShrAssign => "()"
+                _ => {
+                    let lt = numeric_expr_known_type(ast, sema, var_types, self_ty, lhs, depth + 1)
+                    if is_numeric_blood_type(lt) {
+                        return lt
+                    }
+                    numeric_expr_known_type(ast, sema, var_types, self_ty, rhs, depth + 1)
+                }
+            }
+        }
+        .Call { callee, args: _ } => {
+            if callee != NO_ID && callee.to_u64() < ast.exprs.len() {
+                if ast.exprs[callee.to_u64()].kind is .Path { path, turbofish: _ } {
+                    let raw = span_str(ast.src, path)
+                    let base = strip_raw_ident(last_path_segment(raw))
+                    if sema.fn_sigs.get_view(base) is .Some(fsig) {
+                        return fsig.ret_type.clone()
+                    }
+                }
+            }
+            ""
+        }
+        .MethodCall { receiver, method, turbofish: _, args: _ } => {
+            let mname = span_str(ast.src, method)
+            if mname == "len" || mname == "count" {
+                return "u64"
+            }
+            let rty = numeric_expr_known_type(ast, sema, var_types, self_ty, receiver, depth + 1)
+            if is_numeric_blood_type(rty) {
+                if mname == "abs" || mname == "min" || mname == "max" || mname == "clamp"
+                    || mname == "wrapping_add" || mname == "wrapping_sub" || mname == "wrapping_mul"
+                    || mname == "saturating_add" || mname == "saturating_sub" || mname == "saturating_mul"
+                    || mname == "pow" {
+                    return rty
+                }
+            }
+            infer_expr_type_in(ast, sema, var_types, self_ty, expr_id)
+        }
+        .Index { target, index: _ } => {
+            let tt = infer_expr_type_in(ast, sema, var_types, self_ty, target)
+            if extract_generic_arg(tt, "Vec<") is .Some(et) {
+                return et
+            }
+            if tt.starts_with("[") && tt.ends_with("]") {
+                let inner: view str = tt[1..(tt.len() - 1)]
+                return inner.to_owned()
+            }
+            ""
+        }
+        .If { cond: _, then_br, else_br } => {
+            let t1 = numeric_expr_known_type(ast, sema, var_types, self_ty, then_br, depth + 1)
+            if is_numeric_blood_type(t1) {
+                return t1
+            }
+            numeric_expr_known_type(ast, sema, var_types, self_ty, else_br, depth + 1)
+        }
+        .Block { stmts: _, tail } => numeric_expr_known_type(ast, sema, var_types, self_ty, tail, depth + 1)
+        _ => ""
+    }
+}
+
+priv fn constrain_expr_to_type(
+    ast: Ast,
+    sema: SemaResult,
+    untyped_ints: Set<str>,
+    untyped_floats: Set<str>,
+    mut var_types: Map<str, str>,
+    expr_id: u32,
+    expected_ty: str,
+    depth: u32,
+) -> bool {
+    if expr_id == NO_ID || expected_ty.is_empty() || depth > 16 || expr_id.to_u64() >= ast.exprs.len() {
+        return false
+    }
+    let changed = false
+    match ast.exprs[expr_id.to_u64()].kind {
+        .Path { path, turbofish: _ } => {
+            let raw = span_str(ast.src, path)
+            if !raw.contains("::") {
+                if is_int_blood_type(expected_ty) && untyped_ints.contains(raw) && !var_types.contains_str(raw) {
+                    var_types.insert(raw, expected_ty.clone())
+                    return true
+                }
+                if is_float_blood_type(expected_ty) && untyped_floats.contains(raw) && !var_types.contains_str(raw) {
+                    var_types.insert(raw, expected_ty.clone())
+                    return true
+                }
+            }
+        }
+        .Paren { inner } => {
+            return constrain_expr_to_type(ast, sema, untyped_ints, untyped_floats, mut var_types, inner, expected_ty, depth + 1)
+        }
+        .Unary { op, operand } => {
+            if op is .Neg || op is .Not || op is .Ref || op is .RefMut || op is .Deref {
+                return constrain_expr_to_type(ast, sema, untyped_ints, untyped_floats, mut var_types, operand, expected_ty, depth + 1)
+            }
+        }
+        .Binary { op, lhs, rhs } => {
+            match op {
+                .Add | .Sub | .Mul | .Div | .Rem | .BitAnd | .BitOr | .BitXor => {
+                    if constrain_expr_to_type(ast, sema, untyped_ints, untyped_floats, mut var_types, lhs, expected_ty, depth + 1) {
+                        changed = true
+                    }
+                    if constrain_expr_to_type(ast, sema, untyped_ints, untyped_floats, mut var_types, rhs, expected_ty, depth + 1) {
+                        changed = true
+                    }
+                }
+                .Shl | .Shr => {
+                    if constrain_expr_to_type(ast, sema, untyped_ints, untyped_floats, mut var_types, lhs, expected_ty, depth + 1) {
+                        changed = true
+                    }
+                }
+                _ => {}
+            }
+        }
+        .Block { stmts: _, tail } => {
+            if tail != NO_ID {
+                return constrain_expr_to_type(ast, sema, untyped_ints, untyped_floats, mut var_types, tail, expected_ty, depth + 1)
+            }
+        }
+        .If { cond: _, then_br, else_br } => {
+            if constrain_expr_to_type(ast, sema, untyped_ints, untyped_floats, mut var_types, then_br, expected_ty, depth + 1) {
+                changed = true
+            }
+            if constrain_expr_to_type(ast, sema, untyped_ints, untyped_floats, mut var_types, else_br, expected_ty, depth + 1) {
+                changed = true
+            }
+        }
+        .Match { scrutinee: _, arms } => {
+            for i in 0..arms.len {
+                let idx = (arms.start + i).to_u64()
+                if idx < ast.id_pool.len() {
+                    let aid = ast.id_pool[idx]
+                    if aid.to_u64() < ast.arms.len() {
+                        if constrain_expr_to_type(ast, sema, untyped_ints, untyped_floats, mut var_types, ast.arms[aid.to_u64()].body, expected_ty, depth + 1) {
+                            changed = true
+                        }
+                    }
+                }
+            }
+        }
+        .Tuple { elems } => {
+            if expected_ty.starts_with("(") && expected_ty.ends_with(")") {
+                let inner: view str = expected_ty[1..(expected_ty.len() - 1)]
+                let parts = split_top_level_commas(inner.to_owned())
+                for i in 0..elems.len {
+                    if i.to_u64() < parts.len() {
+                        let idx = (elems.start + i).to_u64()
+                        if idx < ast.id_pool.len() {
+                            if constrain_expr_to_type(ast, sema, untyped_ints, untyped_floats, mut var_types, ast.id_pool[idx], parts[i.to_u64()].trim(), depth + 1) {
+                                changed = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .Call { callee, args } => {
+            if callee != NO_ID && callee.to_u64() < ast.exprs.len() {
+                if ast.exprs[callee.to_u64()].kind is .Path { path, turbofish: _ } {
+                    let cname = last_path_segment(span_str(ast.src, path))
+                    if (cname == "Some" || cname == "Ok") && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                        let inner_ty = if cname == "Some" {
+                            extract_generic_arg(expected_ty, "Option<") ?? ""
+                        } else {
+                            if extract_two_generic_args(expected_ty, "Result<") is .Some((ok_t, _)) { ok_t } else { "" }
+                        }
+                        if !inner_ty.is_empty() {
+                            return constrain_expr_to_type(ast, sema, untyped_ints, untyped_floats, mut var_types, ast.id_pool[args.start.to_u64()], inner_ty, depth + 1)
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    changed
+}
+
+priv fn collect_untyped_locals_in_expr(
+    ast: Ast,
+    sema: SemaResult,
+    mut untyped_ints: Set<str>,
+    mut untyped_floats: Set<str>,
+    mut untyped_muts: Set<str>,
+    mut var_types: Map<str, str>,
+    expr_id: u32,
+    depth: u32,
+) {
+    if expr_id == NO_ID || depth > 20 || expr_id.to_u64() >= ast.exprs.len() {
+        return
+    }
+    match ast.exprs[expr_id.to_u64()].kind {
+        .Block { stmts, tail } => {
+            for i in 0..stmts.len {
+                let idx = (stmts.start + i).to_u64()
+                if idx >= ast.id_pool.len() { continue }
+                let sid = ast.id_pool[idx]
+                if sid.to_u64() >= ast.stmts.len() { continue }
+                match ast.stmts[sid.to_u64()].kind {
+                    .Let { pat, ty, init, else_br } => {
+                        if pat != NO_ID && pat.to_u64() < ast.pats.len() {
+                            if ast.pats[pat.to_u64()].kind is .Ident { is_mut, is_ref: _, name, subpat: NO_ID } {
+                                let vname = span_str(ast.src, name)
+                                if ty != NO_ID && !type_has_infer(ast, ty) {
+                                    let bty = map_rust_type(ast, sema, ty)
+                                    if !bty.is_empty() {
+                                        var_types.insert(vname, bty)
+                                    }
+                                } else if init != NO_ID {
+                                    if is_untyped_int_expr(ast, init) {
+                                        let _ = untyped_ints.insert(vname.clone())
+                                        if is_mut { let _ = untyped_muts.insert(vname) }
+                                    } else if is_untyped_float_expr(ast, init) {
+                                        let _ = untyped_floats.insert(vname.clone())
+                                        if is_mut { let _ = untyped_muts.insert(vname) }
+                                    } else {
+                                        let known = numeric_expr_known_type(ast, sema, var_types, "", init, 0)
+                                        if is_numeric_blood_type(known) {
+                                            var_types.insert(vname, known)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        collect_untyped_locals_in_expr(ast, sema, mut untyped_ints, mut untyped_floats, mut untyped_muts, mut var_types, init, depth + 1)
+                        collect_untyped_locals_in_expr(ast, sema, mut untyped_ints, mut untyped_floats, mut untyped_muts, mut var_types, else_br, depth + 1)
+                    }
+                    .Expr { expr, has_semi: _ } => {
+                        collect_untyped_locals_in_expr(ast, sema, mut untyped_ints, mut untyped_floats, mut untyped_muts, mut var_types, expr, depth + 1)
+                    }
+                    _ => {}
+                }
+            }
+            collect_untyped_locals_in_expr(ast, sema, mut untyped_ints, mut untyped_floats, mut untyped_muts, mut var_types, tail, depth + 1)
+        }
+        .If { cond, then_br, else_br } => {
+            collect_untyped_locals_in_expr(ast, sema, mut untyped_ints, mut untyped_floats, mut untyped_muts, mut var_types, cond, depth + 1)
+            collect_untyped_locals_in_expr(ast, sema, mut untyped_ints, mut untyped_floats, mut untyped_muts, mut var_types, then_br, depth + 1)
+            collect_untyped_locals_in_expr(ast, sema, mut untyped_ints, mut untyped_floats, mut untyped_muts, mut var_types, else_br, depth + 1)
+        }
+        .While { label: _, cond, body } => {
+            collect_untyped_locals_in_expr(ast, sema, mut untyped_ints, mut untyped_floats, mut untyped_muts, mut var_types, cond, depth + 1)
+            collect_untyped_locals_in_expr(ast, sema, mut untyped_ints, mut untyped_floats, mut untyped_muts, mut var_types, body, depth + 1)
+        }
+        .Loop { label: _, body } => {
+            collect_untyped_locals_in_expr(ast, sema, mut untyped_ints, mut untyped_floats, mut untyped_muts, mut var_types, body, depth + 1)
+        }
+        .For { label: _, pat, iter, body } => {
+            if pat != NO_ID && pat.to_u64() < ast.pats.len() {
+                if ast.pats[pat.to_u64()].kind is .Ident { is_mut: _, is_ref: _, name, subpat: NO_ID } {
+                    let pname = span_str(ast.src, name)
+                    if iter != NO_ID && iter.to_u64() < ast.exprs.len() {
+                        if ast.exprs[iter.to_u64()].kind is .Range { lo, hi, inclusive: _ } {
+                            let rt = numeric_expr_known_type(ast, sema, var_types, "", hi, 0)
+                            let lt = if rt.is_empty() { numeric_expr_known_type(ast, sema, var_types, "", lo, 0) } else { rt }
+                            if is_numeric_blood_type(lt) {
+                                var_types.insert(pname, lt)
+                            }
+                        } else {
+                            let it = infer_expr_type(ast, sema, var_types, iter)
+                            if extract_generic_arg(it, "Vec<") is .Some(et) && is_numeric_blood_type(et) {
+                                var_types.insert(pname, et)
+                            }
+                        }
+                    }
+                }
+            }
+            collect_untyped_locals_in_expr(ast, sema, mut untyped_ints, mut untyped_floats, mut untyped_muts, mut var_types, iter, depth + 1)
+            collect_untyped_locals_in_expr(ast, sema, mut untyped_ints, mut untyped_floats, mut untyped_muts, mut var_types, body, depth + 1)
+        }
+        .Match { scrutinee, arms } => {
+            collect_untyped_locals_in_expr(ast, sema, mut untyped_ints, mut untyped_floats, mut untyped_muts, mut var_types, scrutinee, depth + 1)
+            for i in 0..arms.len {
+                let idx = (arms.start + i).to_u64()
+                if idx < ast.id_pool.len() {
+                    let aid = ast.id_pool[idx]
+                    if aid.to_u64() < ast.arms.len() {
+                        collect_untyped_locals_in_expr(ast, sema, mut untyped_ints, mut untyped_floats, mut untyped_muts, mut var_types, ast.arms[aid.to_u64()].body, depth + 1)
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn propagate_numeric_constraints(
+    ast: Ast,
+    sema: SemaResult,
+    self_ty: str,
+    ret_ty: str,
+    untyped_ints: Set<str>,
+    untyped_floats: Set<str>,
+    mut var_types: Map<str, str>,
+    expr_id: u32,
+    depth: u32,
+) -> bool {
+    if expr_id == NO_ID || depth > 20 || expr_id.to_u64() >= ast.exprs.len() {
+        return false
+    }
+    let changed = false
+    match ast.exprs[expr_id.to_u64()].kind {
+        .Block { stmts, tail } => {
+            for i in 0..stmts.len {
+                let idx = (stmts.start + i).to_u64()
+                if idx >= ast.id_pool.len() { continue }
+                let sid = ast.id_pool[idx]
+                if sid.to_u64() >= ast.stmts.len() { continue }
+                match ast.stmts[sid.to_u64()].kind {
+                    .Let { pat, ty, init, else_br } => {
+                        if pat != NO_ID && pat.to_u64() < ast.pats.len() {
+                            if ast.pats[pat.to_u64()].kind is .Ident { is_mut: _, is_ref: _, name, subpat: NO_ID } {
+                                let vname = span_str(ast.src, name)
+                                if ty == NO_ID || type_has_infer(ast, ty) {
+                                    if var_types.get_view(vname) is .Some(vt) {
+                                        if constrain_expr_to_type(ast, sema, untyped_ints, untyped_floats, mut var_types, init, vt.to_owned(), 0) {
+                                            changed = true
+                                        }
+                                    } else if init != NO_ID {
+                                        let it = numeric_expr_known_type(ast, sema, var_types, self_ty, init, 0)
+                                        if is_numeric_blood_type(it) {
+                                            var_types.insert(vname, it)
+                                            changed = true
+                                        }
+                                    }
+                                } else {
+                                    let bty = map_rust_type(ast, sema, ty)
+                                    if constrain_expr_to_type(ast, sema, untyped_ints, untyped_floats, mut var_types, init, bty, 0) {
+                                        changed = true
+                                    }
+                                }
+                            }
+                        }
+                        if propagate_numeric_constraints(ast, sema, self_ty, ret_ty, untyped_ints, untyped_floats, mut var_types, init, depth + 1) {
+                            changed = true
+                        }
+                        if propagate_numeric_constraints(ast, sema, self_ty, ret_ty, untyped_ints, untyped_floats, mut var_types, else_br, depth + 1) {
+                            changed = true
+                        }
+                    }
+                    .Expr { expr, has_semi: _ } => {
+                        if propagate_numeric_constraints(ast, sema, self_ty, ret_ty, untyped_ints, untyped_floats, mut var_types, expr, depth + 1) {
+                            changed = true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if propagate_numeric_constraints(ast, sema, self_ty, ret_ty, untyped_ints, untyped_floats, mut var_types, tail, depth + 1) {
+                changed = true
+            }
+        }
+        .Return { val } => {
+            if val != NO_ID {
+                if constrain_expr_to_type(ast, sema, untyped_ints, untyped_floats, mut var_types, val, ret_ty, 0) {
+                    changed = true
+                }
+                if propagate_numeric_constraints(ast, sema, self_ty, ret_ty, untyped_ints, untyped_floats, mut var_types, val, depth + 1) {
+                    changed = true
+                }
+            }
+        }
+        .Binary { op, lhs, rhs } => {
+            let same_ty_op = !(op is .And || op is .Or || op is .Shl || op is .Shr || op is .ShlAssign || op is .ShrAssign)
+            if same_ty_op {
+                let lt = numeric_expr_known_type(ast, sema, var_types, self_ty, lhs, 0)
+                let rt = numeric_expr_known_type(ast, sema, var_types, self_ty, rhs, 0)
+                if is_numeric_blood_type(lt) {
+                    if constrain_expr_to_type(ast, sema, untyped_ints, untyped_floats, mut var_types, rhs, lt, 0) {
+                        changed = true
+                    }
+                }
+                if is_numeric_blood_type(rt) {
+                    if constrain_expr_to_type(ast, sema, untyped_ints, untyped_floats, mut var_types, lhs, rt, 0) {
+                        changed = true
+                    }
+                }
+            }
+            if propagate_numeric_constraints(ast, sema, self_ty, ret_ty, untyped_ints, untyped_floats, mut var_types, lhs, depth + 1) {
+                changed = true
+            }
+            if propagate_numeric_constraints(ast, sema, self_ty, ret_ty, untyped_ints, untyped_floats, mut var_types, rhs, depth + 1) {
+                changed = true
+            }
+        }
+        .Unary { op: _, operand } => {
+            if propagate_numeric_constraints(ast, sema, self_ty, ret_ty, untyped_ints, untyped_floats, mut var_types, operand, depth + 1) {
+                changed = true
+            }
+        }
+        .Paren { inner } => {
+            if propagate_numeric_constraints(ast, sema, self_ty, ret_ty, untyped_ints, untyped_floats, mut var_types, inner, depth + 1) {
+                changed = true
+            }
+        }
+        .If { cond, then_br, else_br } => {
+            if propagate_numeric_constraints(ast, sema, self_ty, ret_ty, untyped_ints, untyped_floats, mut var_types, cond, depth + 1) {
+                changed = true
+            }
+            if propagate_numeric_constraints(ast, sema, self_ty, ret_ty, untyped_ints, untyped_floats, mut var_types, then_br, depth + 1) {
+                changed = true
+            }
+            if propagate_numeric_constraints(ast, sema, self_ty, ret_ty, untyped_ints, untyped_floats, mut var_types, else_br, depth + 1) {
+                changed = true
+            }
+        }
+        .While { label: _, cond, body } => {
+            if propagate_numeric_constraints(ast, sema, self_ty, ret_ty, untyped_ints, untyped_floats, mut var_types, cond, depth + 1) {
+                changed = true
+            }
+            if propagate_numeric_constraints(ast, sema, self_ty, ret_ty, untyped_ints, untyped_floats, mut var_types, body, depth + 1) {
+                changed = true
+            }
+        }
+        .Loop { label: _, body } => {
+            if propagate_numeric_constraints(ast, sema, self_ty, ret_ty, untyped_ints, untyped_floats, mut var_types, body, depth + 1) {
+                changed = true
+            }
+        }
+        .For { label: _, pat: _, iter, body } => {
+            if propagate_numeric_constraints(ast, sema, self_ty, ret_ty, untyped_ints, untyped_floats, mut var_types, iter, depth + 1) {
+                changed = true
+            }
+            if propagate_numeric_constraints(ast, sema, self_ty, ret_ty, untyped_ints, untyped_floats, mut var_types, body, depth + 1) {
+                changed = true
+            }
+        }
+        .Match { scrutinee, arms } => {
+            if propagate_numeric_constraints(ast, sema, self_ty, ret_ty, untyped_ints, untyped_floats, mut var_types, scrutinee, depth + 1) {
+                changed = true
+            }
+            for i in 0..arms.len {
+                let idx = (arms.start + i).to_u64()
+                if idx < ast.id_pool.len() {
+                    let aid = ast.id_pool[idx]
+                    if aid.to_u64() < ast.arms.len() {
+                        if propagate_numeric_constraints(ast, sema, self_ty, ret_ty, untyped_ints, untyped_floats, mut var_types, ast.arms[aid.to_u64()].body, depth + 1) {
+                            changed = true
+                        }
+                    }
+                }
+            }
+        }
+        .Call { callee, args } => {
+            if callee != NO_ID && callee.to_u64() < ast.exprs.len() {
+                if ast.exprs[callee.to_u64()].kind is .Path { path, turbofish: _ } {
+                    let cname = last_path_segment(span_str(ast.src, path))
+                    if sema.fn_sigs.get_view(cname) is .Some(fsig) {
+                        for i in 0..args.len {
+                            let idx = (args.start + i).to_u64()
+                            if idx < ast.id_pool.len() && i.to_u64() < fsig.param_types.len() {
+                                let pty = fsig.param_types[i.to_u64()].clone()
+                                if constrain_expr_to_type(ast, sema, untyped_ints, untyped_floats, mut var_types, ast.id_pool[idx], pty, 0) {
+                                    changed = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for i in 0..args.len {
+                let idx = (args.start + i).to_u64()
+                if idx < ast.id_pool.len() {
+                    if propagate_numeric_constraints(ast, sema, self_ty, ret_ty, untyped_ints, untyped_floats, mut var_types, ast.id_pool[idx], depth + 1) {
+                        changed = true
+                    }
+                }
+            }
+        }
+        .MethodCall { receiver, method, turbofish: _, args } => {
+            let mname = span_str(ast.src, method)
+            if mname == "push" && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                let rty = infer_expr_type_in(ast, sema, var_types, self_ty, receiver)
+                if extract_generic_arg(rty, "Vec<") is .Some(et) {
+                    if constrain_expr_to_type(ast, sema, untyped_ints, untyped_floats, mut var_types, ast.id_pool[args.start.to_u64()], et, 0) {
+                        changed = true
+                    }
+                }
+            }
+            if propagate_numeric_constraints(ast, sema, self_ty, ret_ty, untyped_ints, untyped_floats, mut var_types, receiver, depth + 1) {
+                changed = true
+            }
+            for i in 0..args.len {
+                let idx = (args.start + i).to_u64()
+                if idx < ast.id_pool.len() {
+                    if propagate_numeric_constraints(ast, sema, self_ty, ret_ty, untyped_ints, untyped_floats, mut var_types, ast.id_pool[idx], depth + 1) {
+                        changed = true
+                    }
+                }
+            }
+        }
+        .StructLit { path, fields, rest } => {
+            let sname = strip_generic_args(last_path_segment(span_str(ast.src, path)))
+            if sema.structs.get_view(sname) is .Some(si) {
+                for i in 0..fields.len {
+                    let idx = (fields.start + i).to_u64()
+                    if idx < ast.id_pool.len() {
+                        let fid = ast.id_pool[idx]
+                        if fid.to_u64() < ast.field_inits.len() {
+                            let fi = ast.field_inits[fid.to_u64()]
+                            let fnm = span_str(ast.src, fi.name)
+                            for sfi in 0..si.fields.len() {
+                                if si.fields[sfi] == fnm && sfi < si.field_types.len() {
+                                    let fty = si.field_types[sfi].clone()
+                                    if fi.value != NO_ID {
+                                        if constrain_expr_to_type(ast, sema, untyped_ints, untyped_floats, mut var_types, fi.value, fty, 0) {
+                                            changed = true
+                                        }
+                                    } else if fi.shorthand {
+                                        if is_int_blood_type(fty) && untyped_ints.contains(fnm) && !var_types.contains_str(fnm) {
+                                            var_types.insert(fnm, fty.clone())
+                                            changed = true
+                                        } else if is_float_blood_type(fty) && untyped_floats.contains(fnm) && !var_types.contains_str(fnm) {
+                                            var_types.insert(fnm, fty.clone())
+                                            changed = true
+                                        }
+                                    }
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if rest != NO_ID {
+                if propagate_numeric_constraints(ast, sema, self_ty, ret_ty, untyped_ints, untyped_floats, mut var_types, rest, depth + 1) {
+                    changed = true
+                }
+            }
+        }
+        .Index { target, index } => {
+            if constrain_expr_to_type(ast, sema, untyped_ints, untyped_floats, mut var_types, index, "u64", 0) {
+                changed = true
+            }
+            if propagate_numeric_constraints(ast, sema, self_ty, ret_ty, untyped_ints, untyped_floats, mut var_types, target, depth + 1) {
+                changed = true
+            }
+            if propagate_numeric_constraints(ast, sema, self_ty, ret_ty, untyped_ints, untyped_floats, mut var_types, index, depth + 1) {
+                changed = true
+            }
+        }
+        .Tuple { elems } => {
+            for i in 0..elems.len {
+                let idx = (elems.start + i).to_u64()
+                if idx < ast.id_pool.len() {
+                    if propagate_numeric_constraints(ast, sema, self_ty, ret_ty, untyped_ints, untyped_floats, mut var_types, ast.id_pool[idx], depth + 1) {
+                        changed = true
+                    }
+                }
+            }
+        }
+        .Range { lo, hi, inclusive: _ } => {
+            let lt = numeric_expr_known_type(ast, sema, var_types, self_ty, lo, 0)
+            let rt = numeric_expr_known_type(ast, sema, var_types, self_ty, hi, 0)
+            if is_numeric_blood_type(lt) {
+                if constrain_expr_to_type(ast, sema, untyped_ints, untyped_floats, mut var_types, hi, lt, 0) {
+                    changed = true
+                }
+            }
+            if is_numeric_blood_type(rt) {
+                if constrain_expr_to_type(ast, sema, untyped_ints, untyped_floats, mut var_types, lo, rt, 0) {
+                    changed = true
+                }
+            }
+        }
+        _ => {}
+    }
+    changed
+}
+
+pub fn infer_fn_local_numeric_types(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, body_id: u32, ret_ty: str) {
+    ctx.inferred_local_types.clear()
+    if body_id == NO_ID || body_id.to_u64() >= ast.exprs.len() {
+        return
+    }
+    let untyped_ints = Set.new<str>()
+    let untyped_floats = Set.new<str>()
+    let untyped_muts = Set.new<str>()
+    let var_types = clone_locals_map(ctx.locals)
+    collect_untyped_locals_in_expr(ast, sema, mut untyped_ints, mut untyped_floats, mut untyped_muts, mut var_types, body_id, 0)
+    if untyped_ints.is_empty() && untyped_floats.is_empty() {
+        return
+    }
+    let _ = constrain_expr_to_type(ast, sema, untyped_ints, untyped_floats, mut var_types, body_id, ret_ty, 0)
+    for _ in 0..8 {
+        let changed = propagate_numeric_constraints(ast, sema, ctx.current_self_ty, ret_ty, untyped_ints, untyped_floats, mut var_types, body_id, 0)
+        if !changed {
+            break
+        }
+    }
+    for v in untyped_ints.items() {
+        if var_types.get_view(v) is .Some(vt) && is_int_blood_type(vt) {
+            ctx.inferred_local_types.insert(v.clone(), vt.to_owned())
+        } else if untyped_muts.contains(v) {
+            ctx.inferred_local_types.insert(v.clone(), "i32")
+        }
+    }
+    for v in untyped_floats.items() {
+        if var_types.get_view(v) is .Some(vt) && is_float_blood_type(vt) {
+            ctx.inferred_local_types.insert(v.clone(), vt.to_owned())
+        } else if untyped_muts.contains(v) {
+            ctx.inferred_local_types.insert(v.clone(), "f64")
+        }
+    }
 }

@@ -807,7 +807,7 @@ priv fn parse_rust_int_i64(raw: str) -> Option<i64> {
 }
 
 /// Checks for an explicit Rust integer literal suffix (`u8`, `i32`, `usize`, etc.).
-priv fn rust_int_suffix(raw: str) -> str {
+pub fn rust_int_suffix(raw: str) -> str {
     if raw.ends_with("usize") { return "u64" }
     if raw.ends_with("isize") { return "i64" }
     if raw.ends_with("u128") { return "u64" }
