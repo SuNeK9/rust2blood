@@ -4468,3 +4468,63 @@ test "e2e wave 72b bridge verify &mut UnitEnum and &[UnitEnum]/Vec<UnitEnum>" {
         assert h_src.contains("ba_count_warm_vec(const uint32_t *x0_ptr, size_t x0_len)")
     }
 }
+
+test "e2e wave 73b bridge verify Vec<UnitEnum> returns and &mut [UnitEnum]" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave73b_vec_enum_ret"
+        let src_path = "${base}/vr.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        #[derive(Copy, Clone, PartialEq)]
+        pub enum Color {
+            Red,
+            Green,
+            Blue,
+        }
+        pub fn rotate_colors(cs: &mut [Color]) -> u64 {
+            for c in cs.iter_mut() {
+                *c = match *c {
+                    Color::Red => Color::Green,
+                    Color::Green => Color::Blue,
+                    Color::Blue => Color::Red,
+                };
+            }
+            cs.len() as u64
+        }
+        pub fn palette(n: u32) -> Vec<Color> {
+            let mut out = Vec::new();
+            let k = n % 5;
+            for i in 0..k {
+                out.push(match i % 3 {
+                    0 => Color::Red,
+                    1 => Color::Green,
+                    _ => Color::Blue,
+                });
+            }
+            out
+        }
+        pub fn opt_palette(ok: bool) -> Option<Vec<Color>> {
+            if ok { Some(vec![Color::Blue, Color::Red]) } else { None }
+        }
+        pub fn res_palette(ok: bool) -> Result<Vec<Color>, &'static str> {
+            if ok { Ok(vec![Color::Green, Color::Blue]) } else { Err("empty") }
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir.clone(), "--verify", "--count", "8", "--namespace", "vrmod"])
+        assert rc == 0
+
+        let rs_src = std.sys.Fs.read_text("${out_dir}/bindings.rs") catch { _ => { assert false; return } }
+        assert rs_src.contains("pub fn rotate_colors(x0: &mut [u32])")
+        assert rs_src.contains("pub fn palette(x0: u32) -> Result<Vec<u32>, i32>")
+        assert rs_src.contains("pub fn opt_palette(x0: bool) -> Result<Option<Vec<u32>>, i32>")
+        assert rs_src.contains("pub fn res_palette(x0: bool) -> Result<Result<Vec<u32>, String>, i32>")
+
+        let h_src = std.sys.Fs.read_text("${out_dir}/bindings.h") catch { _ => { assert false; return } }
+        assert h_src.contains("ba_rotate_colors(uint32_t *x0_ptr, size_t x0_len)")
+        assert h_src.contains("ba_palette(")
+        assert h_src.contains("ba_opt_palette(")
+        assert h_src.contains("ba_res_palette(")
+    }
+}

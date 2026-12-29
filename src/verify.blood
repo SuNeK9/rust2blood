@@ -607,9 +607,12 @@ priv fn verify_err_enum_map(f: BridgeFn) -> str {
 
 priv fn verify_enum_ret_exprs(f: BridgeFn, orig_raw: str, bind_raw: str) -> (str, str) {
     let base_ret = bridge_strip_err_meta(f.orig_ret)
-    let is_opt = base_ret.starts_with("opt_enum:")
-    let is_res = base_ret.starts_with("res_enum:")
-    let off: u64 = if is_opt || is_res { 9 } else { 5 }
+    let is_ve = base_ret.starts_with("vec_enum:")
+    let is_ove = base_ret.starts_with("opt_vec_enum:")
+    let is_rve = base_ret.starts_with("res_vec_enum:")
+    let is_opt = base_ret.starts_with("opt_enum:") || is_ove
+    let is_res = base_ret.starts_with("res_enum:") || is_rve
+    let off: u64 = if is_ove || is_rve { 13 } else if is_opt || is_res || is_ve { 9 } else { 5 }
     let ename_v: view str = base_ret[off..base_ret.len()]
     let ename = ename_v.to_owned()
     let arms = std.bytes.Bytes.with_capacity(64)
@@ -618,9 +621,14 @@ priv fn verify_enum_ret_exprs(f: BridgeFn, orig_raw: str, bind_raw: str) -> (str
         arms.push_str("original::${ename}::${f.ret_enum_variants[ei]} => ${ei}u32")
     }
     let arms_s = verify_bytes_str(move arms)
+    let map_expr = if is_ve || is_ove || is_rve {
+        "__ev.into_iter().map(|__ei| match __ei { ${arms_s} }).collect::<Vec<u32>>()"
+    } else {
+        "match __ev { ${arms_s} }"
+    }
     if is_opt {
         (
-            "${orig_raw}.map(|__ev| match __ev { ${arms_s} })",
+            "${orig_raw}.map(|__ev| ${map_expr})",
             bind_raw.clone(),
         )
     } else if is_res {
@@ -629,8 +637,13 @@ priv fn verify_enum_ret_exprs(f: BridgeFn, orig_raw: str, bind_raw: str) -> (str
         let em = if !ee_map.is_empty() { ee_map } else if err_t == "str" { ".map_err(|e| e.to_string())" } else if err_t.starts_with("f") { ".map_err(|e| e.to_bits())" } else if err_t == "u64" { ".map_err(|e| e as u64)" } else if err_t == "i64" { ".map_err(|e| e as i64)" } else { "" }
         let bem = if err_t.starts_with("f") { ".map_err(|e| e.to_bits())" } else { "" }
         (
-            "${orig_raw}.map(|__ev| match __ev { ${arms_s} })${em}",
+            "${orig_raw}.map(|__ev| ${map_expr})${em}",
             "${bind_raw}${bem}",
+        )
+    } else if is_ve {
+        (
+            "${orig_raw}.into_iter().map(|__ei| match __ei { ${arms_s} }).collect::<Vec<u32>>()",
+            bind_raw.clone(),
         )
     } else {
         (
@@ -809,6 +822,27 @@ priv fn emit_verify_main_body(
                         out.push_str("        let mut __bind_a${j} = [${idx}u32];\n")
                         orig_args.push_str("&mut __orig_a${j}")
                         bind_args.push_str("&mut __bind_a${j}")
+                    } else if f.args[j].orig_size.starts_with("mut_slice_enum:") && f.args[j].enum_variants.len() > 0 {
+                        let evs = f.args[j].enum_variants
+                        let ename_v: view str = f.args[j].orig_size[15..f.args[j].orig_size.len()]
+                        let ename = ename_v.to_owned()
+                        let n = s % 5
+                        let ob = std.bytes.Bytes.with_capacity(64)
+                        let bb = std.bytes.Bytes.with_capacity(32)
+                        ob.push_str("vec![")
+                        bb.push_str("vec![")
+                        for k in 0..n {
+                            if k > 0 { ob.push_str(", "); bb.push_str(", ") }
+                            let idx = (s + k) % evs.len()
+                            ob.push_str("original::${ename}::${evs[idx]}")
+                            bb.push_str("${idx}u32")
+                        }
+                        ob.push_byte(']')
+                        bb.push_byte(']')
+                        out.push_str("        let mut __orig_a${j} = ${verify_bytes_str(move ob)};\n")
+                        out.push_str("        let mut __bind_a${j} = ${verify_bytes_str(move bb)};\n")
+                        orig_args.push_str("&mut __orig_a${j}")
+                        bind_args.push_str("&mut __bind_a${j}")
                     } else if (f.args[j].orig_size.starts_with("slice_enum:") || f.args[j].orig_size.starts_with("vec_enum:")) && f.args[j].enum_variants.len() > 0 {
                         let (oe, be) = verify_enum_slice_exprs(f.args[j], s)
                         orig_args.push_str(oe)
@@ -941,7 +975,7 @@ priv fn emit_verify_main_body(
                     "{ let __s = ${orig_fn_path}(${orig_a_str}); ${verify_bytes_str(move ob)} }",
                     "{ let __t = bindings::${f.name}(${bind_a_str}).unwrap(); ${verify_bytes_str(move bb)} }",
                 )
-            } else if (f.orig_ret.starts_with("enum:") || f.orig_ret.starts_with("opt_enum:") || f.orig_ret.starts_with("res_enum:")) && f.ret_enum_variants.len() > 0 {
+            } else if (f.orig_ret.starts_with("enum:") || f.orig_ret.starts_with("opt_enum:") || f.orig_ret.starts_with("res_enum:") || f.orig_ret.starts_with("vec_enum:") || f.orig_ret.starts_with("opt_vec_enum:") || f.orig_ret.starts_with("res_vec_enum:")) && f.ret_enum_variants.len() > 0 {
                 verify_enum_ret_exprs(f, "${orig_fn_path}(${orig_a_str})", "bindings::${f.name}(${bind_a_str}).unwrap()")
             } else if is_abi_tuple2(f.result) {
                     verify_tuple2_exprs(f.result, "${orig_fn_path}(${orig_a_str})", "bindings::${f.name}(${bind_a_str}).unwrap()")
@@ -986,6 +1020,16 @@ priv fn emit_verify_main_body(
                             out.push_str("original::${ename}::${evs[ei]} => ${ei}u32")
                         }
                         out.push_str(" }, __bind_a${j}[0], \"${f.name} mut enum arg ${j} sample ${s}\");\n")
+                    } else if f.args[j].orig_size.starts_with("mut_slice_enum:") && f.args[j].enum_variants.len() > 0 {
+                        let evs = f.args[j].enum_variants
+                        let ename_v: view str = f.args[j].orig_size[15..f.args[j].orig_size.len()]
+                        let ename = ename_v.to_owned()
+                        out.push_str("                assert_eq!(__orig_a${j}.iter().map(|__ev| match *__ev { ")
+                        for ei in 0..evs.len() {
+                            if ei > 0 { out.push_str(", ") }
+                            out.push_str("original::${ename}::${evs[ei]} => ${ei}u32")
+                        }
+                        out.push_str(" }).collect::<Vec<u32>>(), __bind_a${j}, \"${f.name} mut enum slice arg ${j} sample ${s}\");\n")
                     } else if f.args[j].orig_size.starts_with("mut_arr") || is_abi_mut_slice(f.args[j].ty) {
                         let elem = abi_slice_elem(f.args[j].ty)
                         let osz = f.args[j].orig_size
@@ -1353,7 +1397,7 @@ priv fn emit_verify_main_body(
                         "{ let __t = bindings::${f.name}(${args_str}).unwrap(); ${bb_s} }",
                     )
                 }
-            } else if (f.orig_ret.starts_with("enum:") || f.orig_ret.starts_with("opt_enum:") || f.orig_ret.starts_with("res_enum:")) && f.ret_enum_variants.len() > 0 {
+            } else if (f.orig_ret.starts_with("enum:") || f.orig_ret.starts_with("opt_enum:") || f.orig_ret.starts_with("res_enum:") || f.orig_ret.starts_with("vec_enum:") || f.orig_ret.starts_with("opt_vec_enum:") || f.orig_ret.starts_with("res_vec_enum:")) && f.ret_enum_variants.len() > 0 {
                 verify_enum_ret_exprs(f, "${orig_fn_path}(${orig_args_str})", "bindings::${f.name}(${args_str}).unwrap()")
             } else if is_abi_tuple2(f.result) {
                 verify_tuple2_exprs(f.result, "${orig_fn_path}(${orig_args_str})", "bindings::${f.name}(${args_str}).unwrap()")
