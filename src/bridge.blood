@@ -229,6 +229,54 @@ pub fn abi_tuple2_second(ty: str) -> str {
     }
 }
 
+pub fn is_abi_tuple3(ty: str) -> bool {
+    if !ty.starts_with("(") || !ty.ends_with(")") || ty.len() < 7 {
+        return false
+    }
+    let inner: view str = ty[1..ty.len() - 1]
+    if inner.contains("(") || inner.contains(")") {
+        return false
+    }
+    let c1 = inner.find(",") catch { NotFound { .. } => return false }
+    let rest1: view str = inner[c1 + 1..inner.len()]
+    let c2 = rest1.find(",") catch { NotFound { .. } => return false }
+    let rest2: view str = rest1[c2 + 1..rest1.len()]
+    !rest2.contains(",")
+}
+
+pub fn abi_tuple3_elem(ty: str, idx: u64) -> str {
+    if !is_abi_tuple3(ty) {
+        return ""
+    }
+    let inner: view str = ty[1..ty.len() - 1]
+    let c1 = inner.find(",") catch { NotFound { .. } => return "" }
+    if idx == 0 {
+        let v: view str = inner[0..c1]
+        return v.trim()
+    }
+    let rest1: view str = inner[c1 + 1..inner.len()]
+    let c2 = rest1.find(",") catch { NotFound { .. } => return "" }
+    if idx == 1 {
+        let v: view str = rest1[0..c2]
+        return v.trim()
+    }
+    let v: view str = rest1[c2 + 1..rest1.len()]
+    v.trim()
+}
+
+priv fn push_napi_scalar_val(mut out: std.bytes.Bytes, ty: str, var_name: str, el_name: str) {
+    let js = abi_to_js_type(ty)
+    if ty == "bool" {
+        out.push_str("    CHECK(napi_get_boolean(env,${var_name}!=0,&${el_name})==napi_ok);\n")
+    } else if js == "bigint" {
+        out.push_str("    CHECK(napi_create_bigint_")
+        out.push_str(abi_to_napi_suffix(ty))
+        out.push_str("(env,${var_name},&${el_name})==napi_ok);\n")
+    } else {
+        out.push_str("    CHECK(napi_create_double(env,(double)${var_name},&${el_name})==napi_ok);\n")
+    }
+}
+
 pub fn is_abi_return(ty: str) -> bool {
     if is_abi_scalar(ty) || ty == "str" {
         return true
@@ -245,6 +293,9 @@ pub fn is_abi_return(ty: str) -> bool {
     }
     if is_abi_tuple2(ty) {
         return is_abi_scalar(abi_tuple2_first(ty)) && is_abi_scalar(abi_tuple2_second(ty))
+    }
+    if is_abi_tuple3(ty) {
+        return is_abi_scalar(abi_tuple3_elem(ty, 0)) && is_abi_scalar(abi_tuple3_elem(ty, 1)) && is_abi_scalar(abi_tuple3_elem(ty, 2))
     }
     if is_abi_result(ty) {
         let ok_t = abi_result_ok(ty)
@@ -324,6 +375,15 @@ pub fn parse_abi_return_type(raw: str) -> str {
         let b = normalize_abi_scalar_or_size(abi_tuple2_second(norm))
         if a.len() > 0 && b.len() > 0 {
             return "(${a}, ${b})"
+        }
+        return ""
+    }
+    if is_abi_tuple3(norm) {
+        let a = normalize_abi_scalar_or_size(abi_tuple3_elem(norm, 0))
+        let b = normalize_abi_scalar_or_size(abi_tuple3_elem(norm, 1))
+        let c = normalize_abi_scalar_or_size(abi_tuple3_elem(norm, 2))
+        if a.len() > 0 && b.len() > 0 && c.len() > 0 {
+            return "(${a}, ${b}, ${c})"
         }
         return ""
     }
@@ -1105,6 +1165,17 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
         out.push_str("], mut out_1: [")
         out.push_str(abi_tuple2_second(f.result))
         out.push_str("]) -> u8 {\n    ")
+    } else if is_export && is_abi_tuple3(f.result) {
+        if f.args.len() > 0 {
+            out.push_str(", ")
+        }
+        out.push_str("mut out_0: [")
+        out.push_str(abi_tuple3_elem(f.result, 0))
+        out.push_str("], mut out_1: [")
+        out.push_str(abi_tuple3_elem(f.result, 1))
+        out.push_str("], mut out_2: [")
+        out.push_str(abi_tuple3_elem(f.result, 2))
+        out.push_str("]) -> u8 {\n    ")
     } else if is_export && f.result == "str" {
         if f.args.len() > 0 {
             out.push_str(", ")
@@ -1199,6 +1270,10 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
             out.push_str("let _t = ")
             out.push_str(call_str)
             out.push_str("\n    if out_0.len() > 0 { out_0[0] = _t.0 }\n    if out_1.len() > 0 { out_1[0] = _t.1 }\n    1")
+        } else if is_abi_tuple3(f.result) {
+            out.push_str("let _t = ")
+            out.push_str(call_str)
+            out.push_str("\n    if out_0.len() > 0 { out_0[0] = _t.0 }\n    if out_1.len() > 0 { out_1[0] = _t.1 }\n    if out_2.len() > 0 { out_2[0] = _t.2 }\n    1")
         } else if f.result == "str" {
             out.push_str("let _s = ")
             out.push_str(call_str)
@@ -1305,7 +1380,7 @@ priv fn gen_port_stub(ns: str, fns: Vec<BridgeFn>) -> str {
 
 priv fn push_c_proto(mut out: std.bytes.Bytes, f: BridgeFn) {
     out.push_str("extern ")
-    if is_abi_option(f.result) || is_abi_result(f.result) || f.result == "str" || is_abi_vec_return(f.result) || is_abi_tuple2(f.result) {
+    if is_abi_option(f.result) || is_abi_result(f.result) || f.result == "str" || is_abi_vec_return(f.result) || is_abi_tuple2(f.result) || is_abi_tuple3(f.result) {
         out.push_str("uint8_t")
     } else {
         out.push_str(abi_to_c_type(f.result))
@@ -1313,7 +1388,7 @@ priv fn push_c_proto(mut out: std.bytes.Bytes, f: BridgeFn) {
     out.push_str(" ba_")
     out.push_str(f.name)
     out.push_byte('(')
-    let has_params = f.args.len() > 0 || is_abi_option(f.result) || is_abi_result(f.result) || f.result == "str" || is_abi_vec_return(f.result) || is_abi_tuple2(f.result)
+    let has_params = f.args.len() > 0 || is_abi_option(f.result) || is_abi_result(f.result) || f.result == "str" || is_abi_vec_return(f.result) || is_abi_tuple2(f.result) || is_abi_tuple3(f.result)
     if !has_params {
         out.push_str("void")
     } else {
@@ -1377,6 +1452,16 @@ priv fn push_c_proto(mut out: std.bytes.Bytes, f: BridgeFn) {
             out.push_str(" *out_0_ptr, size_t out_0_len, ")
             out.push_str(abi_to_c_type(abi_tuple2_second(f.result)))
             out.push_str(" *out_1_ptr, size_t out_1_len")
+        } else if is_abi_tuple3(f.result) {
+            if f.args.len() > 0 {
+                out.push_str(", ")
+            }
+            out.push_str(abi_to_c_type(abi_tuple3_elem(f.result, 0)))
+            out.push_str(" *out_0_ptr, size_t out_0_len, ")
+            out.push_str(abi_to_c_type(abi_tuple3_elem(f.result, 1)))
+            out.push_str(" *out_1_ptr, size_t out_1_len, ")
+            out.push_str(abi_to_c_type(abi_tuple3_elem(f.result, 2)))
+            out.push_str(" *out_2_ptr, size_t out_2_len")
         } else if f.result == "str" {
             if f.args.len() > 0 {
                 out.push_str(", ")
@@ -1745,6 +1830,24 @@ priv fn gen_bindings_rs(fns: Vec<BridgeFn>, batch_fns: Vec<str>) -> str {
             wrappers.push_str("        blood_thread_leave();\n")
             wrappers.push_str("        if trap == 0 { Ok((out_0[0], out_1[0])) } else { Err(trap) }\n")
             wrappers.push_str("    }\n}\n")
+        } else if is_abi_tuple3(f.result) {
+            let t0 = abi_tuple3_elem(f.result, 0)
+            let t1 = abi_tuple3_elem(f.result, 1)
+            let t2 = abi_tuple3_elem(f.result, 2)
+            if f.args.len() > 0 {
+                externs.push_str(", ")
+                call_args.push_str(", ")
+            }
+            externs.push_str("out_0: *mut ${t0}, out_0_len: usize, out_1: *mut ${t1}, out_1_len: usize, out_2: *mut ${t2}, out_2_len: usize) -> u8;\n")
+            call_args.push_str("out_0.as_mut_ptr(), 1, out_1.as_mut_ptr(), 1, out_2.as_mut_ptr(), 1")
+            let call_str = bridge_bytes_str(move call_args)
+            wrappers.push_str(") -> Result<(${t0}, ${t1}, ${t2}), i32> {\n")
+            wrappers.push_str("    // SAFETY: slices and out buffers live through the synchronous call.\n    unsafe {\n")
+            wrappers.push_str("        let status = blood_thread_enter();\n        if status != 0 { return Err(status); }\n")
+            wrappers.push_str("        let mut out_0 = [<${t0} as Default>::default(); 1];\n        let mut out_1 = [<${t1} as Default>::default(); 1];\n        let mut out_2 = [<${t2} as Default>::default(); 1];\n")
+            wrappers.push_str("        let _tag = ba_${f.name}(${call_str});\n")
+            wrappers.push_str("        let trap = blood_last_trap_code();\n        blood_thread_leave();\n")
+            wrappers.push_str("        if trap == 0 { Ok((out_0[0], out_1[0], out_2[0])) } else { Err(trap) }\n    }\n}\n")
         } else if f.result == "str" {
             if f.args.len() > 0 {
                 externs.push_str(", ")
@@ -2201,6 +2304,20 @@ priv fn gen_bindings_py(fns: Vec<BridgeFn>) -> str {
             methods.push_str("            return (_out_0[0], _out_1[0])\n")
             methods.push_str("        finally:\n")
             methods.push_str("            self.lib.blood_thread_leave()\n")
+        } else if is_abi_tuple3(f.result) {
+            let ct0 = abi_to_ctypes(abi_tuple3_elem(f.result, 0))
+            let ct1 = abi_to_ctypes(abi_tuple3_elem(f.result, 1))
+            let ct2 = abi_to_ctypes(abi_tuple3_elem(f.result, 2))
+            if f.args.len() > 0 {
+                init.push_str(", ")
+                pcall.push_str(", ")
+            }
+            init.push_str("c.POINTER(c.${ct0}), c.c_size_t, c.POINTER(c.${ct1}), c.c_size_t, c.POINTER(c.${ct2}), c.c_size_t]\n        self.lib.ba_${f.name}.restype = c.c_uint8\n")
+            pcall.push_str("_out_0, 1, _out_1, 1, _out_2, 1")
+            let pcall_str = bridge_bytes_str(move pcall)
+            methods.push_str("        _out_0 = (c.${ct0} * 1)()\n        _out_1 = (c.${ct1} * 1)()\n        _out_2 = (c.${ct2} * 1)()\n")
+            methods.push_str("        if self.lib.blood_thread_enter() != 0:\n            raise RuntimeError(\"Blood thread entry failed\")\n")
+            methods.push_str("        try:\n            self.lib.ba_${f.name}(${pcall_str})\n            trap = self.lib.blood_last_trap_code()\n            if trap:\n                raise RuntimeError(f\"Blood trap {trap}\")\n            return (_out_0[0], _out_1[0], _out_2[0])\n        finally:\n            self.lib.blood_thread_leave()\n")
         } else if f.result == "str" {
             if f.args.len() > 0 {
                 init.push_str(", ")
@@ -2391,20 +2508,23 @@ priv fn gen_bindings_go(fns: Vec<BridgeFn>) -> str {
         let is_opt = is_abi_option(f.result)
         let is_res = is_abi_result(f.result)
         let is_tup2 = is_abi_tuple2(f.result)
+        let is_tup3 = is_abi_tuple3(f.result)
         let is_str_ret = f.result == "str"
         let is_vec_ret = is_abi_vec_return(f.result)
         let val_ty = if is_opt { abi_option_inner(f.result) } else if is_res { abi_result_ok(f.result) } else if is_vec_ret { abi_vec_inner(f.result) } else { f.result.clone() }
         let is_opt_tup2 = is_opt && is_abi_tuple2(val_ty)
         let is_res_tup2 = is_res && is_abi_tuple2(val_ty)
-        let t0 = if is_tup2 { abi_tuple2_first(f.result) } else if is_opt_tup2 || is_res_tup2 { abi_tuple2_first(val_ty) } else { "" }
-        let t1 = if is_tup2 { abi_tuple2_second(f.result) } else if is_opt_tup2 || is_res_tup2 { abi_tuple2_second(val_ty) } else { "" }
+        let t0 = if is_tup2 { abi_tuple2_first(f.result) } else if is_tup3 { abi_tuple3_elem(f.result, 0) } else if is_opt_tup2 || is_res_tup2 { abi_tuple2_first(val_ty) } else { "" }
+        let t1 = if is_tup2 { abi_tuple2_second(f.result) } else if is_tup3 { abi_tuple3_elem(f.result, 1) } else if is_opt_tup2 || is_res_tup2 { abi_tuple2_second(val_ty) } else { "" }
+        let t2 = if is_tup3 { abi_tuple3_elem(f.result, 2) } else { "" }
         let zero0 = if t0 == "bool" { "false" } else { "0" }
         let zero1 = if t1 == "bool" { "false" } else { "0" }
+        let zero2 = if t2 == "bool" { "false" } else { "0" }
         let val_is_vec = is_vec_ret || is_abi_vec_return(val_ty)
         let val_vec_elem = if is_abi_vec_return(val_ty) { abi_vec_inner(val_ty) } else { val_ty.clone() }
-        let ret = if val_is_vec { "[]${abi_to_go_type(val_vec_elem)}" } else if is_tup2 || is_opt_tup2 || is_res_tup2 { "" } else { abi_to_go_type(val_ty) }
+        let ret = if val_is_vec { "[]${abi_to_go_type(val_vec_elem)}" } else if is_tup2 || is_tup3 || is_opt_tup2 || is_res_tup2 { "" } else { abi_to_go_type(val_ty) }
         let zero_ret = if val_ty == "bool" { "false" } else if val_ty == "str" { "\"\"" } else if val_is_vec { "nil" } else { "0" }
-        let err_prefix = if is_tup2 || is_res_tup2 { "${zero0},${zero1}" } else if is_opt_tup2 { "${zero0},${zero1},false" } else if is_opt { "${zero_ret},false" } else { zero_ret.clone() }
+        let err_prefix = if is_tup3 { "${zero0},${zero1},${zero2}" } else if is_tup2 || is_res_tup2 { "${zero0},${zero1}" } else if is_opt_tup2 { "${zero0},${zero1},false" } else if is_opt { "${zero_ret},false" } else { zero_ret.clone() }
         out.push_str("\nfunc ")
         out.push_str(capitalize_ascii(f.name))
         out.push_byte('(')
@@ -2477,7 +2597,9 @@ priv fn gen_bindings_go(fns: Vec<BridgeFn>) -> str {
                 call.push_byte(')')
             }
         }
-        if is_tup2 || is_res_tup2 {
+        if is_tup3 {
+            out.push_str(") (${abi_to_go_type(t0)},${abi_to_go_type(t1)},${abi_to_go_type(t2)},error) {\n    ")
+        } else if is_tup2 || is_res_tup2 {
             out.push_str(") (")
             out.push_str(abi_to_go_type(t0))
             out.push_byte(',')
@@ -2508,7 +2630,14 @@ priv fn gen_bindings_go(fns: Vec<BridgeFn>) -> str {
         out.push_str(err_prefix)
         out.push_str(",fmt.Errorf(\"Blood entry %d\",s) }\n")
         out.push_str("    defer C.blood_thread_leave()\n")
-        if is_tup2 {
+        if is_tup3 {
+            if f.args.len() > 0 { call.push_str(", ") }
+            call.push_str("&out0, 1, &out1, 1, &out2, 1")
+            out.push_str("    var out0 C.${abi_to_go_ctype(t0)}\n    var out1 C.${abi_to_go_ctype(t1)}\n    var out2 C.${abi_to_go_ctype(t2)}\n")
+            out.push_str("    _=C.ba_${f.name}(${bridge_bytes_str(move call)})\n")
+            out.push_str("    if s:=C.blood_last_trap_code(); s!=0 { return ${zero0},${zero1},${zero2},fmt.Errorf(\"Blood trap %d\",s) }\n")
+            out.push_str("    return ${abi_to_go_type(t0)}(out0),${abi_to_go_type(t1)}(out1),${abi_to_go_type(t2)}(out2),nil\n}\n")
+        } else if is_tup2 {
             if f.args.len() > 0 { call.push_str(", ") }
             call.push_str("&out0, 1, &out1, 1")
             out.push_str("    var out0 C.")
@@ -2936,11 +3065,26 @@ priv fn gen_node_addon_c(fns: Vec<BridgeFn>) -> str {
         let is_opt = is_abi_option(f.result)
         let is_res = is_abi_result(f.result)
         let is_tup2 = is_abi_tuple2(f.result)
-        let val_ty = if is_opt { abi_option_inner(f.result) } else if is_res { abi_result_ok(f.result) } else if is_tup2 { "i64" } else { f.result.clone() }
+        let is_tup3 = is_abi_tuple3(f.result)
+        let val_ty = if is_opt { abi_option_inner(f.result) } else if is_res { abi_result_ok(f.result) } else if is_tup2 || is_tup3 { "i64" } else { f.result.clone() }
         let rcty = abi_to_go_ctype(val_ty)
         let rjs = abi_to_js_type(val_ty)
         out.push_str("    CHECK(blood_thread_enter()==0);\n")
-        if is_tup2 {
+        if is_tup3 {
+            let t0 = abi_tuple3_elem(f.result, 0)
+            let t1 = abi_tuple3_elem(f.result, 1)
+            let t2 = abi_tuple3_elem(f.result, 2)
+            if n > 0 { call.push_str(", ") }
+            call.push_str("&out0, 1, &out1, 1, &out2, 1")
+            out.push_str("    ${abi_to_go_ctype(t0)} out0=0; ${abi_to_go_ctype(t1)} out1=0; ${abi_to_go_ctype(t2)} out2=0;\n")
+            out.push_str("    (void)ba_${f.name}(${bridge_bytes_str(move call)});\n    int trap=blood_last_trap_code();\n    blood_thread_leave();\n")
+            out.push_str("    if (trap) { napi_throw_error(env,NULL,\"Blood trap\"); return NULL; }\n")
+            out.push_str("    napi_value el0, el1, el2;\n    CHECK(napi_create_array_with_length(env,3,&result)==napi_ok);\n")
+            push_napi_scalar_val(mut out, t0, "out0", "el0")
+            push_napi_scalar_val(mut out, t1, "out1", "el1")
+            push_napi_scalar_val(mut out, t2, "out2", "el2")
+            out.push_str("    CHECK(napi_set_element(env,result,0,el0)==napi_ok && napi_set_element(env,result,1,el1)==napi_ok && napi_set_element(env,result,2,el2)==napi_ok);\n    return result;\n}\n")
+        } else if is_tup2 {
             let t0 = abi_tuple2_first(f.result)
             let t1 = abi_tuple2_second(f.result)
             let js0 = abi_to_js_type(t0)
@@ -3207,7 +3351,7 @@ priv fn gen_node_addon_c(fns: Vec<BridgeFn>) -> str {
             out.push_str(");\n    int trap=blood_last_trap_code();\n    blood_thread_leave();\n")
             out.push_str("    if (trap) { napi_throw_error(env,NULL,\"Blood trap\"); return NULL; }\n")
         }
-        if !is_tup2 && !(is_opt && (val_ty == "str" || is_abi_vec_return(val_ty) || is_abi_tuple2(val_ty))) && !(is_res && (val_ty == "str" || is_abi_vec_return(val_ty) || is_abi_tuple2(val_ty))) {
+        if !is_tup2 && !is_tup3 && !(is_opt && (val_ty == "str" || is_abi_vec_return(val_ty) || is_abi_tuple2(val_ty))) && !(is_res && (val_ty == "str" || is_abi_vec_return(val_ty) || is_abi_tuple2(val_ty))) {
             out.push_str("    CHECK(napi_create_")
             if rjs == "bigint" {
                 out.push_str("bigint_")
@@ -3276,6 +3420,17 @@ priv fn gen_node_dts(fns: Vec<BridgeFn>) -> str {
             out.push_str(if t0 == "bool" { "boolean" } else { abi_to_js_type(t0) })
             out.push_str(", ")
             out.push_str(if t1 == "bool" { "boolean" } else { abi_to_js_type(t1) })
+            out.push_byte(']')
+        } else if is_abi_tuple3(f.result) {
+            let t0 = abi_tuple3_elem(f.result, 0)
+            let t1 = abi_tuple3_elem(f.result, 1)
+            let t2 = abi_tuple3_elem(f.result, 2)
+            out.push_byte('[')
+            out.push_str(if t0 == "bool" { "boolean" } else { abi_to_js_type(t0) })
+            out.push_str(", ")
+            out.push_str(if t1 == "bool" { "boolean" } else { abi_to_js_type(t1) })
+            out.push_str(", ")
+            out.push_str(if t2 == "bool" { "boolean" } else { abi_to_js_type(t2) })
             out.push_byte(']')
         } else if is_abi_result(f.result) {
             let ok_t = abi_result_ok(f.result)

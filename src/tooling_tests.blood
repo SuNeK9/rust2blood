@@ -2835,7 +2835,8 @@ test "e2e wave 42b bridge verify tuple2 scalar return" {
     assert parse_abi_return_type("(i64, i64)") == "(i64, i64)"
     assert parse_abi_return_type("(usize, usize)") == "(u64, u64)"
     assert parse_abi_return_type("(i32, bool)") == "(i32, bool)"
-    assert parse_abi_return_type("(i32, i32, i32)") == ""
+    assert parse_abi_return_type("(i32, i32, i32)") == "(i32, i32, i32)"
+    assert parse_abi_return_type("(i32, i32, i32, i32)") == ""
     assert is_abi_return("(i32, bool)")
 
     provide { std.sys.Host, std.sys.Threads.Live } {
@@ -3221,5 +3222,56 @@ test "e2e wave 50b bridge verify Result<(A, B), E> return" {
         let dts_src = std.sys.Fs.read_text("${out_dir}/node/index.d.ts") catch { _ => { assert false; return } }
         assert dts_src.contains("): [bigint, bigint];")
         assert dts_src.contains("): [bigint, boolean];")
+    }
+}
+
+test "wave 51b cfg doctest and lib name override" {
+    let dt_src = "pub fn real_fn() -> i32 { 1 }\n#[cfg(doctest)]\nmod doctests;\n"
+    let decls = ws_extract_mod_decls_with_paths_ex(dt_src, Set.new<str>())
+    assert decls.is_empty()
+
+    let toml = "[package]\nname = \"my-pkg\"\n[lib]\nname = \"custom_lib\"\n"
+    assert ws_parse_cargo_lib_name(toml) == "custom_lib"
+}
+
+test "e2e wave 51b bridge verify tuple3 scalar return" {
+    assert parse_abi_return_type("(i64, i32, bool)") == "(i64, i32, bool)"
+    assert parse_abi_return_type("(usize, u32, i32)") == "(u64, u32, i32)"
+    assert parse_abi_return_type("(i32, i32, i32, i32)") == ""
+
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave51b_tup3_verify"
+        let src_path = "${base}/tup3.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        pub fn split_stats(a: i64, b: i64) -> (i64, i32, bool) {
+            (a.wrapping_add(b), if a >= b { 1 } else { -1 }, a == b)
+        }
+        pub fn clamp_info(x: usize) -> (usize, u32, i32) {
+            (x, (x % 10) as u32, if x > 100 { 1 } else { 0 })
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir.clone(), "--verify", "--count", "8", "--namespace", "t3mod"])
+        assert rc == 0
+
+        let rs_src = std.sys.Fs.read_text("${out_dir}/bindings.rs") catch { _ => { assert false; return } }
+        assert rs_src.contains("-> Result<(i64, i32, bool), i32>")
+        assert rs_src.contains("-> Result<(u64, u32, i32), i32>")
+
+        let py_src = std.sys.Fs.read_text("${out_dir}/bindings.py") catch { _ => { assert false; return } }
+        assert py_src.contains("return (_out_0[0], _out_1[0], _out_2[0])")
+
+        let go_src = std.sys.Fs.read_text("${out_dir}/bindings.go") catch { _ => { assert false; return } }
+        assert go_src.contains("(int64,int32,bool,error)")
+        assert go_src.contains("(uint64,uint32,int32,error)")
+
+        let napi_src = std.sys.Fs.read_text("${out_dir}/node/addon.c") catch { _ => { assert false; return } }
+        assert napi_src.contains("napi_create_array_with_length(env,3,&result)")
+
+        let dts_src = std.sys.Fs.read_text("${out_dir}/node/index.d.ts") catch { _ => { assert false; return } }
+        assert dts_src.contains("): [bigint, number, boolean];")
+        assert dts_src.contains("): [bigint, number, number];")
     }
 }

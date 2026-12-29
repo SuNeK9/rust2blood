@@ -269,7 +269,7 @@ pub fn ws_eval_cfg_expr(raw_expr: str, disabled: Set<str>) -> bool {
             return fam == "unix"
         }
     }
-    if e == "windows" || e == "miri" {
+    if e == "windows" || e == "miri" || e == "doctest" {
         return false
     }
     if e == "unix" {
@@ -306,6 +306,7 @@ priv fn ws_cfg_has_env_pred(cfg_inner: str) -> bool {
         || cfg_inner.contains("target_family")
         || cfg_inner.contains("windows")
         || cfg_inner.contains("miri")
+        || cfg_inner.contains("doctest")
 }
 
 priv fn ws_extract_cfg_inner(line: str) -> str {
@@ -2893,6 +2894,38 @@ pub fn ws_parse_cargo_deps(cargo_toml: str) -> Vec<str> {
     deps
 }
 
+pub fn ws_parse_cargo_lib_name(cargo_txt: str) -> str {
+    let in_lib = false
+    let lines = cargo_txt.lines()
+    for line in lines {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        if t.starts_with("[") {
+            in_lib = t == "[lib]"
+            continue
+        }
+        if in_lib && t.starts_with("name") {
+            let eq = t.find("=") catch { NotFound => continue }
+            let lhs_v: view str = t[0..eq]
+            if lhs_v.trim() != "name" { continue }
+            let rhs_v: view str = t[(eq + 1)..t.len()]
+            let val = ws_unquote_toml_val(rhs_v.to_owned())
+            if !val.is_empty() {
+                return ws_sanitize_unit_name(val)
+            }
+        }
+    }
+    ""
+}
+
+priv fn ws_parse_cargo_crate_name(cargo_txt: str) -> str {
+    let lib_nm = ws_parse_cargo_lib_name(cargo_txt)
+    if !lib_nm.is_empty() {
+        return lib_nm
+    }
+    ws_parse_cargo_pkg_name(cargo_txt)
+}
+
 priv fn ws_parse_cargo_pkg_name(cargo_txt: str) -> str {
     let in_pkg = false
     let lines = cargo_txt.lines()
@@ -5015,7 +5048,7 @@ pub fn run_workspace(
         for i in 0..members.len() {
             let mabs = std.path.join(ws_root, members[i])
             let cargo_txt = std.sys.Fs.read_text(std.path.join(mabs, "Cargo.toml"))?
-            let parsed_nm = ws_parse_cargo_pkg_name(cargo_txt)
+            let parsed_nm = ws_parse_cargo_crate_name(cargo_txt)
             let pkg = if !parsed_nm.is_empty() { parsed_nm } else { ws_sanitize_unit_name(ws_last_path_seg(members[i])) }
             member_abs_paths.push(mabs)
             member_set.insert(pkg.clone())
@@ -5059,7 +5092,7 @@ pub fn run_workspace(
                     let dsrc = std.path.join(dabs, "src")
                     if std.sys.Fs.exists(dcargo)? && std.sys.Fs.exists(dsrc)? {
                         let dtxt = std.sys.Fs.read_text(dcargo)?
-                        let dnm = ws_parse_cargo_pkg_name(dtxt)
+                        let dnm = ws_parse_cargo_crate_name(dtxt)
                         let pkg_nm = if !dnm.is_empty() { dnm } else { dname.clone() }
                         if !member_set.contains(pkg_nm) {
                             members.push(rel_p_s)
@@ -5085,7 +5118,7 @@ pub fn run_workspace(
                 let vlib = std.path.join(std.path.join(vabs, "src"), "lib.rs")
                 if std.sys.Fs.exists(vcargo)? && std.sys.Fs.exists(vlib)? {
                     let vtxt = std.sys.Fs.read_text(vcargo)?
-                    let vnm = ws_parse_cargo_pkg_name(vtxt)
+                    let vnm = ws_parse_cargo_crate_name(vtxt)
                     let key = if !vnm.is_empty() { vnm } else { ws_sanitize_unit_name(vn) }
                     if !vendor_index.contains(key) {
                         vendor_index.insert(key, vabs)

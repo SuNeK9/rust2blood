@@ -418,6 +418,22 @@ priv fn verify_tuple2_exprs(result_ty: str, orig_call: str, bind_call: str) -> (
     )
 }
 
+priv fn verify_tuple3_exprs(result_ty: str, orig_call: str, bind_call: str) -> (str, str) {
+    let a = abi_tuple3_elem(result_ty, 0)
+    let b = abi_tuple3_elem(result_ty, 1)
+    let c = abi_tuple3_elem(result_ty, 2)
+    let oa = if a.starts_with("f") { "__t.0.to_bits()" } else if a == "u64" { "__t.0 as u64" } else if a == "i64" { "__t.0 as i64" } else { "__t.0" }
+    let ob = if b.starts_with("f") { "__t.1.to_bits()" } else if b == "u64" { "__t.1 as u64" } else if b == "i64" { "__t.1 as i64" } else { "__t.1" }
+    let oc = if c.starts_with("f") { "__t.2.to_bits()" } else if c == "u64" { "__t.2 as u64" } else if c == "i64" { "__t.2 as i64" } else { "__t.2" }
+    let ba = if a.starts_with("f") { "__t.0.to_bits()" } else { "__t.0" }
+    let bb = if b.starts_with("f") { "__t.1.to_bits()" } else { "__t.1" }
+    let bc = if c.starts_with("f") { "__t.2.to_bits()" } else { "__t.2" }
+    (
+        "{ let __t = ${orig_call}; (${oa}, ${ob}, ${oc}) }",
+        "{ let __t = ${bind_call}; (${ba}, ${bb}, ${bc}) }",
+    )
+}
+
 priv fn emit_verify_main_body(
     mut out: std.bytes.Bytes,
     fns: Vec<BridgeFn>,
@@ -506,6 +522,8 @@ priv fn emit_verify_main_body(
                 let bind_call = "bindings::${f.name}(${bind_a_str}).unwrap()${bind_suffix}"
                 let (orig_expr, bind_expr) = if is_abi_tuple2(f.result) {
                     verify_tuple2_exprs(f.result, "original::${prefix}${f.name}(${orig_a_str})", "bindings::${f.name}(${bind_a_str}).unwrap()")
+                } else if is_abi_tuple3(f.result) {
+                    verify_tuple3_exprs(f.result, "original::${prefix}${f.name}(${orig_a_str})", "bindings::${f.name}(${bind_a_str}).unwrap()")
                 } else {
                     (orig_call, bind_call)
                 }
@@ -651,6 +669,8 @@ priv fn emit_verify_main_body(
             }
             let (orig_expr, bind_expr) = if is_abi_tuple2(f.result) {
                 verify_tuple2_exprs(f.result, "original::${prefix}${f.name}(${orig_args_str})", "bindings::${f.name}(${args_str}).unwrap()")
+            } else if is_abi_tuple3(f.result) {
+                verify_tuple3_exprs(f.result, "original::${prefix}${f.name}(${orig_args_str})", "bindings::${f.name}(${args_str}).unwrap()")
             } else {
                 ("original::${prefix}${f.name}(${orig_args_str})${orig_suffix}", "bindings::${f.name}(${args_str}).unwrap()${bind_suffix}")
             }
