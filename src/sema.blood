@@ -2184,10 +2184,10 @@ priv fn infer_std_method_ret(recv_t: str, method: str) -> str {
         "contains" => "bool"
         "starts_with" => "bool"
         "ends_with" => "bool"
-        "is_some" => "bool"
-        "is_none" => "bool"
-        "is_ok" => "bool"
-        "is_err" => "bool"
+        "is_some" => if recv_t.is_empty() || recv_t.starts_with("Option<") { "bool" } else { "" }
+        "is_none" => if recv_t.is_empty() || recv_t.starts_with("Option<") { "bool" } else { "" }
+        "is_ok" => if recv_t.is_empty() || recv_t.starts_with("Result<") { "bool" } else { "" }
+        "is_err" => if recv_t.is_empty() || recv_t.starts_with("Result<") { "bool" } else { "" }
         "to_string" => "str"
         "to_owned" => "str"
         "trim" => "str"

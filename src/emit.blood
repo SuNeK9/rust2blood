@@ -3007,13 +3007,22 @@ priv fn emit_param_list(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, params: Id
                 ctx.mut_vars.insert("self")
             }
             .SelfMutVal => {
-                ctx.out.push_str("mut ")
-                ctx.out.push_str(ctx.self_ident)
-                ctx.out.push_str(": ")
-                ctx.out.push_str(clean_self_ty)
-                seen_names.insert(ctx.self_ident.clone())
-                ctx.locals.insert("self", clean_self_ty.clone())
-                ctx.mut_vars.insert("self")
+                if !clean_self_ty.is_empty() && !clean_self_ty.contains("<") {
+                    ctx.out.push_str(ctx.self_ident)
+                    ctx.out.push_str(": ")
+                    ctx.out.push_str(clean_self_ty)
+                    seen_names.insert(ctx.self_ident.clone())
+                    ctx.locals.insert("self", clean_self_ty.clone())
+                    ctx.mut_vars.insert("self")
+                } else {
+                    ctx.out.push_str("mut ")
+                    ctx.out.push_str(ctx.self_ident)
+                    ctx.out.push_str(": ")
+                    ctx.out.push_str(clean_self_ty)
+                    seen_names.insert(ctx.self_ident.clone())
+                    ctx.locals.insert("self", clean_self_ty.clone())
+                    ctx.mut_vars.insert("self")
+                }
             }
             .Normal => {
                 let raw = span_str(ast.src, p.name)
@@ -3230,7 +3239,22 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
     let trait_impl_hdr = trait_base.clone()
     let matched_trait_idx: u64 = 999999
     let matched_macro_generic_trait = false
-    if !trait_base.is_empty() && !ctx.is_foreign_impl && imp.generics.len == 0 && is_simple_blood_ident(target_base) && !is_builtin_prelude_owner(target_base) && !is_rust_only_std_bound(trait_base) {
+    let allow_prim_local_trait = is_builtin_prelude_owner(target_base) && !trait_base.is_empty() && !is_rust_only_std_bound(trait_base) && trait_base != "Default" && trait_base != "Clone" && trait_base != "Copy" && trait_base != "PartialEq" && trait_base != "Eq" && trait_base != "PartialOrd" && trait_base != "Ord" && trait_base != "Hash" && trait_base != "Debug" && trait_base != "Display" && trait_base != "From" && trait_base != "Into" && trait_base != "TryFrom" && trait_base != "TryInto" && trait_base != "Drop"
+    if allow_prim_local_trait {
+        let found_local_tr = ctx.emitted_types.contains(trait_base)
+        if !found_local_tr {
+            for ti_p in 0..ast.traits.len() {
+                if escape_blood_ident(span_str(ast.src, ast.traits[ti_p].name)) == trait_base {
+                    found_local_tr = true
+                    break
+                }
+            }
+        }
+        if !found_local_tr {
+            allow_prim_local_trait = false
+        }
+    }
+    if !trait_base.is_empty() && !ctx.is_foreign_impl && imp.generics.len == 0 && is_simple_blood_ident(target_base) && (!is_builtin_prelude_owner(target_base) || allow_prim_local_trait) && !is_rust_only_std_bound(trait_base) {
         let has_assocs = ctx.trait_assocs_map.contains_str(trait_base)
         if !has_assocs {
             for ti in 0..ast.traits.len() {
@@ -3280,11 +3304,23 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
                 let norm_sp = trait_raw.replace(" < ", "<").replace("< ", "<").replace(" >", ">").replace(" ,", ",").replace(", ", ", ")
                 trait_impl_hdr = strip_self_prefix(norm_sp).replace("<usize>", "<u64>").replace("<isize>", "<i64>").replace("<usize,", "<u64,").replace("<isize,", "<i64,")
                 matched_macro_generic_trait = true
+            } else if matched_trait_idx >= ast.traits.len() && imp.generics.len == 0 && allow_prim_local_trait && !trait_raw.contains("<") && ctx.emitted_types.contains(trait_base) {
+                matched_macro_generic_trait = true
             }
         }
     }
     let saved_impl_where = std.mem.replace(mut ctx.impl_where_bounds, extract_impl_where_bounds(ast, imp.span))
     if matched_trait_idx < ast.traits.len() || matched_macro_generic_trait {
+        let impl_dup_key = "__impl__${trait_impl_hdr}_for_${target_ty}"
+        if ctx.emitted_fns.contains(impl_dup_key) {
+            ctx.impl_assoc_types = saved_assoc
+            ctx.impl_extra_generics = saved_extra_g
+            ctx.impl_where_bounds = saved_impl_where
+            ctx.current_self_ty = saved_self
+            ctx.is_foreign_impl = saved_foreign
+            return
+        }
+        ctx.emitted_fns.insert(impl_dup_key)
         for i in 0..imp.items.len {
             let idx = (imp.items.start + i).to_u64()
             if idx >= ast.id_pool.len() { continue }
@@ -3343,6 +3379,13 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
                     }
                 }
             }
+        } else if matched_macro_generic_trait && trait_base == "ConstantTimeEq" && !impl_methods.contains("ct_ne") {
+            ctx.write_indent()
+            ctx.out.push_str("fn ct_ne(val: ")
+            ctx.out.push_str(target_ty)
+            ctx.out.push_str(", other: ")
+            ctx.out.push_str(target_ty)
+            ctx.out.push_str(") -> Choice { (val.ct_eq(other)).not() }\n")
         }
         ctx.indent -= 1
         ctx.in_trait_impl = saved_in_ti
@@ -3351,6 +3394,76 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
         let hoisted = std.mem.replace(mut ctx.hoisted_fns, [])
         for hi in 0..hoisted.len() {
             ctx.out.push_str(hoisted[hi])
+        }
+        if allow_prim_local_trait && is_builtin_prelude_owner(target_base) {
+            for i in 0..imp.items.len {
+                let idx = (imp.items.start + i).to_u64()
+                if idx >= ast.id_pool.len() { continue }
+                let item_id = ast.id_pool[idx]
+                if item_id.to_u64() >= ast.items.len() { continue }
+                if ast.items[item_id.to_u64()].kind is .Fn(fid) && fid.to_u64() < ast.fns.len() {
+                    let fdw = ast.fns[fid.to_u64()]
+                    let mname_w = strip_r_hash_ident(escape_reserved_method(span_str(ast.src, fdw.name)))
+                    let flat_w = "${target_base}_${mname_w}"
+                    let wrap_k = "__wrap__${flat_w}"
+                    if ctx.builtin_impl_members.contains(flat_w) && !ctx.emitted_fns.contains(wrap_k) {
+                        ctx.emitted_fns.insert(wrap_k)
+                        let pbuf_w = std.bytes.Bytes.with_capacity(64)
+                        let saved_pw = std.mem.replace(mut ctx.out, pbuf_w)
+                        emit_param_list(mut ctx, ast, sema, fdw.params, target_ty)
+                        let pstr_w = std.mem.replace(mut ctx.out, saved_pw).to_str() catch { std.Malformed => "" }
+                        let rstr_w = if fdw.ret_ty != NO_ID {
+                            let rbuf_w = std.bytes.Bytes.with_capacity(32)
+                            let saved_rw = std.mem.replace(mut ctx.out, rbuf_w)
+                            ctx.emit_type(ast, sema, fdw.ret_ty)
+                            let rs = std.mem.replace(mut ctx.out, saved_rw).to_str() catch { std.Malformed => "" }
+                            replace_self_ty(strip_lifetimes_in_bound(rs), target_ty)
+                        } else {
+                            ""
+                        }
+                        ctx.write_indent()
+                        if fdw.vis is .Pub || fdw.vis is .PubCrate || fdw.vis is .PubSuper {
+                            ctx.out.push_str("pub fn ")
+                        } else {
+                            ctx.out.push_str("priv fn ")
+                        }
+                        ctx.out.push_str(flat_w)
+                        ctx.out.push_byte('(')
+                        ctx.out.push_str(pstr_w)
+                        ctx.out.push_byte(')')
+                        if !rstr_w.is_empty() && rstr_w != "()" {
+                            ctx.out.push_str(" -> ")
+                            ctx.out.push_str(rstr_w)
+                        }
+                        ctx.out.push_str(" { ")
+                        ctx.out.push_str(trait_base)
+                        ctx.out.push_byte('.')
+                        ctx.out.push_str(escape_reserved_method(span_str(ast.src, fdw.name)))
+                        ctx.out.push_byte('<')
+                        ctx.out.push_str(target_ty)
+                        ctx.out.push_str(">(")
+                        let arg_w: u64 = 0
+                        for pi_w in 0..fdw.params.len {
+                            let pidx_w = (fdw.params.start + pi_w).to_u64()
+                            if pidx_w >= ast.id_pool.len() { continue }
+                            let pid_w = ast.id_pool[pidx_w]
+                            if pid_w.to_u64() >= ast.params.len() { continue }
+                            let pw = ast.params[pid_w.to_u64()]
+                            if arg_w > 0 { ctx.out.push_str(", ") }
+                            arg_w += 1
+                            match pw.kind {
+                                .SelfVal | .SelfRef => ctx.out.push_str("val")
+                                .SelfMutRef | .SelfMutVal => ctx.out.push_str("mut val")
+                                .Normal => {
+                                    if is_param_mut(ast, pw) { ctx.out.push_str("mut ") }
+                                    ctx.out.push_str(escape_blood_ident(span_str(ast.src, pw.name)))
+                                }
+                            }
+                        }
+                        ctx.out.push_str(") }\n\n")
+                    }
+                }
+            }
         }
     } else {
         for i in 0..imp.items.len {
@@ -4574,6 +4687,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     }
 
     let shadow_decls: Vec<(str, str)> = []
+    let self_mut_val_clone = false
     let cursor_decls: Vec<(str, u32, str, str)> = []
     let track_cursors = owner_ty.is_empty() && !ctx.in_trait_impl && !fn_d.derives.is_test && fn_d.body != NO_ID && ctx.cursor_slice_fns.contains_str(raw_name)
     if fn_d.body != NO_ID {
@@ -4585,7 +4699,11 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
             let pid = ast.id_pool[pidx]
             if pid.to_u64() >= ast.params.len() { continue }
             let p = ast.params[pid.to_u64()]
-            if p.kind is .Normal {
+            if p.kind is .SelfMutVal && !owner_ty.is_empty() && !owner_ty.contains("<") {
+                let clean_ot = strip_lifetimes_in_bound(owner_ty)
+                shadow_decls.push((ctx.self_ident.clone(), clean_ot.clone()))
+                self_mut_val_clone = !is_copy_type(sema, clean_ot)
+            } else if p.kind is .Normal {
                 let praw = span_str(ast.src, p.name)
                 if !praw.is_empty() && praw != "_" && p.ty != NO_ID {
                     let pbty = map_rust_type(ast, sema, p.ty)
@@ -4855,6 +4973,9 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
                 ctx.out.push_str(spt)
                 ctx.out.push_str(" = ")
                 ctx.out.push_str(spn)
+                if self_mut_val_clone && spn == ctx.self_ident {
+                    ctx.out.push_str(".clone()")
+                }
                 ctx.out.push_byte('\n')
             }
             for cdi in 0..cursor_decls.len() {
@@ -4968,6 +5089,9 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
                 ctx.out.push_str(spt)
                 ctx.out.push_str(" = ")
                 ctx.out.push_str(spn)
+                if self_mut_val_clone && spn == ctx.self_ident {
+                    ctx.out.push_str(".clone()")
+                }
                 ctx.out.push_byte('\n')
             }
             let dparams = std.mem.replace(mut ctx.destructured_params, [])

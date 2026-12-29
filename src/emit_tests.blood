@@ -3879,7 +3879,7 @@ test "emit and e2e blood check issue 31 trait impl calls on str slice u8 and cst
     let out = transpile_source(src.clone(), TranspileOptions {})
     assert out.parse_errors.is_empty()
     assert out.blocked_count == 0
-    assert out.code.contains("pub fn str_check_raw(")
+    assert out.code.contains("impl Sealed for str")
     assert out.code.contains("pub fn slice_u8_check_raw(")
     assert out.code.contains("pub fn std_ffi_CStr_check_raw(")
     assert out.code.contains("str_check_raw(s)")
@@ -5908,7 +5908,7 @@ test "emit and e2e blood check wave 42a vec infer radix underscore phantomdata s
     let out = transpile_source(src.clone(), TranspileOptions {})
     assert out.parse_errors.is_empty()
     assert out.blocked_count == 0
-    assert out.code.contains("let w: Vec<u32> = Vec.filled(4, 0)")
+    assert out.code.contains("let w: Vec<u32> = Vec.filled(4, 0u32)")
     assert out.code.contains("0b01_10_11_00")
     assert !out.code.contains("PhantomData")
     assert !out.code.contains("(v).to_u64()")
@@ -5957,7 +5957,7 @@ test "emit and e2e blood check wave 43a blake3 pop_stack struct field clone let 
     assert out.blocked_count == 0
     assert out.code.contains("cv: val.cv.clone()")
     assert out.code.contains("val.stack[0].clone()")
-    assert out.code.contains("let bw: Vec<u32> = Vec.filled(8, 0)")
+    assert out.code.contains("let bw: Vec<u32> = Vec.filled(8, 0u32)")
     assert out.code.contains("src.clone()")
     provide { std.sys.Host } {
         check_emitted_pkg("wave43a_blake3_clones_and_infer", src)?
@@ -6235,7 +6235,7 @@ test "e2e blood test wave 47a range get result map tail field clone bitxor call 
     assert out.parse_errors.is_empty()
     assert out.blocked_count == 0
     assert out.code.contains("val.inner.clone()")
-    assert out.code.contains("let dst: Vec<u8> = Vec.filled(4, 0)")
+    assert out.code.contains("let dst: Vec<u8> = Vec.filled(4, 0u8)")
     assert !out.code.contains(".clone_from_slice(")
     provide { std.sys.Host } {
         test_emitted_pkg("wave47a_untrusted_sha1", src)?
@@ -6777,5 +6777,97 @@ test "emit and e2e blood check wave 56a const generic impl strip self mut clone 
     assert out.code.contains("std.u8.wrapping_neg(")
     provide { std.sys.Host } {
         check_emitted_pkg("wave56a_const_gen_impl_unwrap_u8_neg", src)?
+    }
+}
+
+test "emit and e2e blood check wave 57a base32 const builders slice rev array contains local prim trait join" {
+    let src = """
+    pub struct Enc {
+        pub table: [u8; 4],
+        pub pad: Option<u8>,
+    }
+
+    impl Enc {
+        pub const fn new(table: [u8; 4]) -> Self {
+            Self { table, pad: None }
+        }
+        pub const fn with_pad(mut self, p: u8) -> Self {
+            self.pad = Some(p);
+            self
+        }
+        pub fn write_into(&self, dst: &mut [u8]) -> Result<(), u8> {
+            if !dst.is_empty() {
+                dst[0] = self.table[0];
+            }
+            Ok(())
+        }
+        pub fn encode_all(&self) -> Result<Vec<u8>, u8> {
+            let mut ret = vec![0; 4];
+            self.write_into(&mut ret)?;
+            Ok(ret)
+        }
+    }
+
+    pub const BASE: Enc = Enc::new([1u8, 2, 3, 4]);
+    pub const PADDED: Enc = BASE.with_pad(61);
+
+    pub fn valid_pad(n: usize) -> bool {
+        ![0, 6, 4, 3, 1].contains(&n)
+    }
+
+    pub fn rev_slice(s: &mut [u8]) {
+        s.reverse();
+    }
+
+    pub fn rev_sub(v: &mut Vec<u8>, n: usize) {
+        v[0..n].reverse();
+    }
+
+    pub fn join_words(words: Vec<String>) -> String {
+        words.join("-")
+    }
+
+    pub trait CtEq {
+        fn ct_eq(&self, other: &Self) -> bool;
+        fn ct_ne(&self, other: &Self) -> bool {
+            !self.ct_eq(other)
+        }
+    }
+
+    impl CtEq for u8 {
+        fn ct_eq(&self, other: &u8) -> bool {
+            self == other
+        }
+    }
+
+    pub fn eq_bytes(a: u8, b: u8) -> bool {
+        a.ct_eq(&b)
+    }
+
+    pub struct OptWrap {
+        pub ok: u8,
+    }
+
+    impl OptWrap {
+        pub fn is_some(&self) -> u8 {
+            self.ok
+        }
+    }
+
+    pub fn wrap_bits(a: OptWrap, b: OptWrap) -> u8 {
+        a.is_some() & b.is_some()
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("pub fn Enc.with_pad(val: Enc, p: u8) -> Enc")
+    assert out.code.contains("let val: Enc = val.clone()")
+    assert out.code.contains("let ret: Vec<u8> = Vec.filled(4, 0u8)")
+    assert out.code.contains(" == (0u64) || ")
+    assert out.code.contains("impl CtEq for u8")
+    assert out.code.contains("std.text.Builder.new()")
+    assert out.code.contains("a.is_some() & b.is_some()")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave57a_base32_subtle_join", src)?
     }
 }
