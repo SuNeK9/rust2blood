@@ -337,6 +337,18 @@ pub fn ws_parse_dev_deps(cargo_toml: str) -> Set<str> {
         if t.is_empty() || t.starts_with("#") { continue }
         if t.starts_with("[") && t.ends_with("]") {
             section = t.clone()
+            if t.starts_with("[dev-dependencies.") && t.len() > 19 {
+                let sv: view str = t[18..(t.len() - 1)]
+                let nm = ws_sanitize_unit_name(sv.trim())
+                if !nm.is_empty() { let _ = deps.insert(nm) }
+            } else if t.starts_with("[target.") {
+                let dp = t.find(".dev-dependencies.") catch { NotFound { .. } => t.len() }
+                if dp < t.len() && dp + 19 < t.len() {
+                    let sv: view str = t[(dp + 18)..(t.len() - 1)]
+                    let nm = ws_sanitize_unit_name(sv.trim())
+                    if !nm.is_empty() { let _ = deps.insert(nm) }
+                }
+            }
             continue
         }
         let is_dev_sec = section == "[dev-dependencies]" || (section.starts_with("[target.") && section.ends_with(".dev-dependencies]"))
@@ -3036,8 +3048,7 @@ pub fn ws_parse_cargo_targets(cargo_txt: str) -> Vec<str> {
     targets
 }
 
-priv fn ws_extract_inline_path(rhs: str) -> str {
-    let pkey = "path"
+priv fn ws_extract_inline_key(rhs: str, pkey: str) -> str {
     let ppos = rhs.find(pkey) catch { NotFound { .. } => return "" }
     let after_v: view str = rhs[(ppos + pkey.len())..rhs.len()]
     let after = after_v.trim()
@@ -3046,6 +3057,48 @@ priv fn ws_extract_inline_path(rhs: str) -> str {
         return ws_unquote_toml_val(av2.to_owned())
     }
     ""
+}
+
+priv fn ws_extract_inline_path(rhs: str) -> str {
+    ws_extract_inline_key(rhs, "path")
+}
+
+pub fn ws_parse_cargo_dep_aliases(cargo_toml: str) -> Map<str, str> {
+    let aliases = Map.new<str, str>()
+    let in_deps = false
+    let sub_dep = ""
+    let lines = cargo_toml.lines()
+    for line in lines {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        if t.starts_with("[") && t.ends_with("]") {
+            in_deps = t == "[dependencies]"
+            if t.starts_with("[dependencies.") && t.len() > 15 {
+                let sv: view str = t[14..(t.len() - 1)]
+                sub_dep = ws_sanitize_unit_name(sv.trim())
+            } else {
+                sub_dep = ""
+            }
+            continue
+        }
+        let eq = t.find("=") catch { NotFound { .. } => continue }
+        let lhs_v: view str = t[0..eq]
+        let rhs_v: view str = t[(eq + 1)..t.len()]
+        let lhs = lhs_v.trim()
+        let rhs = rhs_v.trim()
+        if in_deps {
+            let pkg = ws_extract_inline_key(rhs, "package")
+            if !pkg.is_empty() {
+                aliases.insert(ws_sanitize_unit_name(lhs), ws_sanitize_unit_name(pkg))
+            }
+        } else if !sub_dep.is_empty() && lhs == "package" {
+            let pkg = ws_unquote_toml_val(rhs)
+            if !pkg.is_empty() {
+                aliases.insert(sub_dep.clone(), ws_sanitize_unit_name(pkg))
+            }
+        }
+    }
+    aliases
 }
 
 pub fn ws_parse_cargo_path_deps(cargo_toml: str) -> Map<str, str> {

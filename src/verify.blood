@@ -350,6 +350,12 @@ priv fn verify_result_suffixes(result_ty: str) -> (str, str) {
             } else {
                 ""
             }
+        } else if is_abi_tuple2(ok_t) {
+            let a = abi_tuple2_first(ok_t)
+            let b = abi_tuple2_second(ok_t)
+            let oa = if a.starts_with("f") { "__t.0.to_bits()" } else if a == "u64" { "__t.0 as u64" } else if a == "i64" { "__t.0 as i64" } else { "__t.0" }
+            let ob = if b.starts_with("f") { "__t.1.to_bits()" } else if b == "u64" { "__t.1 as u64" } else if b == "i64" { "__t.1 as i64" } else { "__t.1" }
+            ".map(|__t| (${oa}, ${ob}))"
         } else if ok_t.starts_with("f") {
             ".map(|v| v.to_bits())"
         } else if ok_t == "u64" {
@@ -361,6 +367,12 @@ priv fn verify_result_suffixes(result_ty: str) -> (str, str) {
         }
         let bind_ok_map = if ok_t.starts_with("f") {
             ".map(|v| v.to_bits())"
+        } else if is_abi_tuple2(ok_t) {
+            let a = abi_tuple2_first(ok_t)
+            let b = abi_tuple2_second(ok_t)
+            let ba = if a.starts_with("f") { "__t.0.to_bits()" } else { "__t.0" }
+            let bb = if b.starts_with("f") { "__t.1.to_bits()" } else { "__t.1" }
+            ".map(|__t| (${ba}, ${bb}))"
         } else if is_abi_vec_return(ok_t) && abi_vec_inner(ok_t).starts_with("f") {
             ".map(|v| v.into_iter().map(|x| x.to_bits()).collect::<Vec<_>>())"
         } else {

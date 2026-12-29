@@ -3178,3 +3178,48 @@ test "wave 49b multiline cfg env strip and dependencies subtable" {
     let deps = ws_parse_cargo_deps(m_toml)
     assert ws_contains(deps, "bit_vec")
 }
+
+test "wave 50b dev-deps subtable and cargo package rename aliases" {
+    let m_toml = "[package]\nname = \"app\"\n[dependencies]\nmy-hash = { package = \"rustc-hash\", path = \"../rustc-hash\" }\n[dependencies.my-vec]\npackage = \"bit-vec\"\npath = \"../vec\"\n[dev-dependencies.criterion]\nversion = \"0.5\"\n[target.'cfg(unix)'.dev-dependencies.nix]\nversion = \"0.27\"\n"
+    let aliases = ws_parse_cargo_dep_aliases(m_toml)
+    assert aliases.get_view("my_hash") is .Some(a1) && a1 == "rustc_hash"
+    assert aliases.get_view("my_vec") is .Some(a2) && a2 == "bit_vec"
+    let devs = ws_parse_dev_deps(m_toml)
+    assert devs.contains("criterion")
+    assert devs.contains("nix")
+}
+
+test "e2e wave 50b bridge verify Result<(A, B), E> return" {
+    assert parse_abi_return_type("Result<(i64, i64), i32>") == "Result<(i64, i64), i32>"
+    assert parse_abi_return_type("Result<(usize, bool), &'static str>") == "Result<(u64, bool), str>"
+
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave50b_res_tup2_verify"
+        let src_path = "${base}/res_tup2.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        pub fn div_rem_err(a: i64, b: i64) -> Result<(i64, i64), i32> {
+            if b == 0 { Err(-1) } else { Ok((a / b, a % b)) }
+        }
+        pub fn check_pair_msg(n: usize) -> Result<(usize, bool), &'static str> {
+            if n == 0 { Err("zero") } else { Ok((n, n % 2 == 0)) }
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir.clone(), "--verify", "--count", "8", "--namespace", "rt2mod"])
+        assert rc == 0
+
+        let rs_src = std.sys.Fs.read_text("${out_dir}/bindings.rs") catch { _ => { assert false; return } }
+        assert rs_src.contains("-> Result<Result<(i64, i64), i32>, i32>")
+        assert rs_src.contains("-> Result<Result<(u64, bool), String>, i32>")
+
+        let go_src = std.sys.Fs.read_text("${out_dir}/bindings.go") catch { _ => { assert false; return } }
+        assert go_src.contains("(int64,int64,error)")
+        assert go_src.contains("(uint64,bool,error)")
+
+        let dts_src = std.sys.Fs.read_text("${out_dir}/node/index.d.ts") catch { _ => { assert false; return } }
+        assert dts_src.contains("): [bigint, bigint];")
+        assert dts_src.contains("): [bigint, boolean];")
+    }
+}
