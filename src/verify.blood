@@ -160,26 +160,42 @@ pub fn sample_literal_for(ty: str, index: u64, edges: bool, mut rng: Rng) -> str
     "${n}${ty}"
 }
 
-pub fn generate_verify_rs(
-    rust_src: str,
+priv fn verify_result_suffixes(result_ty: str) -> (str, str) {
+    if is_abi_option(result_ty) {
+        let inner = abi_option_inner(result_ty)
+        if inner.starts_with("f") {
+            return (".map(|v| v.to_bits())", ".map(|v| v.to_bits())")
+        }
+        return ("", "")
+    }
+    if is_abi_result(result_ty) {
+        let ok_t = abi_result_ok(result_ty)
+        let err_t = abi_result_err(result_ty)
+        let ok_map = if ok_t.starts_with("f") { ".map(|v| v.to_bits())" } else { "" }
+        if err_t == "str" {
+            return ("${ok_map}.map_err(|e| e.to_string())", ok_map)
+        }
+        let err_map = if err_t.starts_with("f") { ".map_err(|e| e.to_bits())" } else { "" }
+        return ("${ok_map}${err_map}", "${ok_map}${err_map}")
+    }
+    if result_ty.starts_with("f") {
+        return (".to_bits()", ".to_bits()")
+    }
+    ("", "")
+}
+
+priv fn emit_verify_main_body(
+    mut out: std.bytes.Bytes,
     fns: Vec<BridgeFn>,
     opts: VerifyOptions,
     batch_fns: Vec<str>,
     prefix: str,
-    workspace_mode: bool,
-) -> str {
+) {
     let rng = Rng.new(opts.seed)
-    let out = std.bytes.Bytes.with_capacity(4096)
-    if workspace_mode {
-        out.push_str("pub use original::*;\n")
-    }
-    out.push_str("mod bindings;\nmod original {\n")
-    out.push_str(rust_src)
-    out.push_str("\n}\nfn main() {\n")
+    out.push_str("fn main() {\n")
     for i in 0..fns.len() {
         let f = fns[i]
-        let is_float = f.result.starts_with("f")
-        let suffix = if is_float { ".to_bits()" } else { "" }
+        let (orig_suffix, bind_suffix) = verify_result_suffixes(f.result)
         let is_batch = verify_contains_str(batch_fns, f.name)
         let vectors: Vec<str> = []
         for s in 0..opts.count {
@@ -201,13 +217,13 @@ pub fn generate_verify_rs(
             out.push_byte('(')
             out.push_str(args_str)
             out.push_byte(')')
-            out.push_str(suffix)
+            out.push_str(orig_suffix)
             out.push_str(", bindings::")
             out.push_str(f.name)
             out.push_byte('(')
             out.push_str(args_str)
             out.push_str(").unwrap()")
-            out.push_str(suffix)
+            out.push_str(bind_suffix)
             out.push_str(", \"")
             out.push_str(f.name)
             out.push_str(" sample ")
@@ -234,9 +250,9 @@ pub fn generate_verify_rs(
             out.push_str(prefix)
             out.push_str(f.name)
             out.push_str("(src[idx])")
-            out.push_str(suffix)
+            out.push_str(orig_suffix)
             out.push_str(", dst[idx]")
-            out.push_str(suffix)
+            out.push_str(bind_suffix)
             out.push_str(");\n    }\n")
             out.push_str("    assert!(bindings::")
             out.push_str(f.name)
@@ -247,6 +263,39 @@ pub fn generate_verify_rs(
         }
     }
     out.push_str("}\n")
+}
+
+pub fn generate_verify_rs(
+    rust_src: str,
+    fns: Vec<BridgeFn>,
+    opts: VerifyOptions,
+    batch_fns: Vec<str>,
+    prefix: str,
+    workspace_mode: bool,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    if workspace_mode {
+        out.push_str("pub use original::*;\n")
+    }
+    out.push_str("mod bindings;\nmod original {\n")
+    out.push_str(rust_src)
+    out.push_str("\n}\n")
+    emit_verify_main_body(mut out, fns, opts, batch_fns, prefix)
+    verify_bytes_str(move out)
+}
+
+pub fn generate_verify_rs_for_path(
+    orig_file_path: str,
+    fns: Vec<BridgeFn>,
+    opts: VerifyOptions,
+    batch_fns: Vec<str>,
+    prefix: str,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_str("pub use original::*;\nmod bindings;\n#[path = ")
+    ws_escape_json_into(mut out, orig_file_path)
+    out.push_str("]\nmod original;\n")
+    emit_verify_main_body(mut out, fns, opts, batch_fns, prefix)
     verify_bytes_str(move out)
 }
 
@@ -380,6 +429,46 @@ pub fn generate_timing_rs(
     verify_bytes_str(move out)
 }
 
+pub fn run_verify_workspace_crate(
+    verify_dir: str,
+    ns: str,
+    orig_lib_rs: str,
+    fns: Vec<BridgeFn>,
+    opts: VerifyOptions,
+) -> VerifyResult needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, BridgeError } {
+    let header_path = std.path.join(verify_dir, "bridge.h")
+    let static_path = std.path.join(verify_dir, "libba_bridge.a")
+    let cmd_static = std.sys.command("blood")
+    cmd_static.args = ["--db", ".blood-db", "build", ns.clone(), "--release", "--emit", "staticlib", "--emit-header", header_path.clone(), "-o", static_path]
+    cmd_static.cwd = verify_dir.clone()
+    let _out1 = std.sys.Process.run(cmd_static)?
+    let header_text = std.sys.Fs.read_text(header_path) catch {
+        std.Malformed { .. } => fail BridgeError { message: "bridge.h is not valid UTF-8" }
+        std.sys.IoError { .. } => fail BridgeError { message: "failed to read bridge.h" }
+    }
+    check_generated_header(header_text, fns, [])?
+    let verify_code = generate_verify_rs_for_path(orig_lib_rs, fns, opts, [], "")
+    let verify_rs_path = std.path.join(verify_dir, "verify.rs")
+    let verify_bin = std.path.join(verify_dir, "verify_bin")
+    std.sys.write_text(verify_rs_path, verify_code)?
+    let rustc_cmd = std.sys.command(opts.compiler)
+    rustc_cmd.args = ["--edition", opts.edition.clone(), "-C", "overflow-checks=yes", "verify.rs", "-L", ".", "-o", verify_bin.clone()]
+    rustc_cmd.cwd = verify_dir.clone()
+    let _c = std.sys.Process.run(rustc_cmd)?
+    let run_cmd = std.sys.command(verify_bin)
+    run_cmd.cwd = verify_dir.clone()
+    let _r = std.sys.Process.run(run_cmd)?
+    let total_samples = fns.len() * opts.count
+    let report = "{\"passed\":true,\"verified_fns\":${fns.len()},\"total_samples\":${total_samples}}"
+    VerifyResult {
+        passed: true,
+        verified_fns: fns.len(),
+        total_samples: total_samples,
+        report_json: report,
+        error: "",
+    }
+}
+
 pub fn run_verify(
     pkg_dir: str,
     ns: str,
@@ -395,7 +484,7 @@ pub fn run_verify(
     let verify_rs_path = std.path.join(pkg_dir, "verify.rs")
     let verify_bin = std.path.join(pkg_dir, "verify_bin")
     std.sys.write_text(verify_rs_path, verify_code)?
-    let rustc_cmd = std.sys.command(opts.compiler.clone())
+    let rustc_cmd = std.sys.command(opts.compiler)
     rustc_cmd.args = ["--edition", opts.edition.clone(), "-C", "overflow-checks=yes", "verify.rs", "-L", ".", "-o", verify_bin.clone()]
     rustc_cmd.cwd = pkg_dir.clone()
     let _c = std.sys.Process.run(rustc_cmd)?

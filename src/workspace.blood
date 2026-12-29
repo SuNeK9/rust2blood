@@ -39,6 +39,9 @@ pub struct WorkspaceReport {
     pub total_blocked: u64
     pub check_ok: bool
     pub check_output: str
+    pub verify_ok: bool = true
+    pub verified_fns: u64 = 0
+    pub verify_output: str = ""
 }
 
 priv fn ws_write_text_fast(path: str, move text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -168,6 +171,10 @@ pub fn format_workspace_report_json(report: WorkspaceReport) -> str {
     out.push_u64(report.total_blocked)
     out.push_str(",\n  \"check_ok\": ")
     out.push_str(if report.check_ok { "true" } else { "false" })
+    out.push_str(",\n  \"verify_ok\": ")
+    out.push_str(if report.verify_ok { "true" } else { "false" })
+    out.push_str(",\n  \"verified_fns\": ")
+    out.push_u64(report.verified_fns)
     out.push_str(",\n  \"files\": [\n")
     for i in 0..report.files.len() {
         let f = report.files[i]
@@ -238,7 +245,8 @@ pub fn ws_discover_rs_files(input_path: str) -> (str, Vec<str>) needs { std.sys.
     let root_dir = input_path.clone()
     if input_path.ends_with("Cargo.toml") {
         let p = std.path.parent(input_path) catch { NotFound { .. } => "." }
-        root_dir = std.path.join(p, "src")
+        let p_src = std.path.join(p, "src")
+        root_dir = if std.sys.Fs.exists(p_src)? { p_src } else { p }
     } else if (std.sys.Fs.exists(std.path.join(input_path, "Cargo.toml"))?)
         && (std.sys.Fs.exists(std.path.join(input_path, "src"))?)
     {
@@ -677,7 +685,7 @@ priv fn ws_emit_workspace_blood(members: Vec<str>) -> str {
 
 priv fn ws_run_blood_check(out_dir: str) -> (bool, str) needs { std.sys.Process } {
     let cmd = std.sys.command("blood")
-    cmd.args = ["check"]
+    cmd.args = ["--db", ".blood-db", "check"]
     cmd.cwd = out_dir.clone()
     let ok = true
     let msg = try {
@@ -694,6 +702,117 @@ priv fn ws_run_blood_check(out_dir: str) -> (bool, str) needs { std.sys.Process 
         }
     }
     (ok, msg)
+}
+
+priv fn ws_emit_verify_package_blood(name: str, deps: Vec<str>, symbols: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("Package {\n    name: \"")
+    out.push_str(name)
+    out.push_str("\"\n    version: \"0.1.0\"\n")
+    if !deps.is_empty() {
+        out.push_str("    deps: [\n")
+        for i in 0..deps.len() {
+            out.push_str("        Dep { name: \"")
+            out.push_str(deps[i])
+            out.push_str("\", source: .Path { path: \"../../")
+            out.push_str(deps[i])
+            out.push_str("\" } }\n")
+        }
+        out.push_str("    ]\n")
+    }
+    out.push_str("    ffi: .Some { value: Ffi { symbols: [")
+    for i in 0..symbols.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_byte('"')
+        out.push_str(symbols[i])
+        out.push_byte('"')
+    }
+    out.push_str("] } }\n}\n")
+    ws_bytes_str(move out)
+}
+
+priv fn ws_verify_crate(
+    crate_in_dir: str,
+    crate_out_dir: str,
+    pkg_name: str,
+    dep_crates: Vec<str>,
+    verify_root: str,
+    opts: WorkspaceOptions,
+) -> (bool, u64, str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let (src_root, rel_files) = ws_discover_rs_files(crate_in_dir)?
+    let entry_rel = ""
+    for i in 0..rel_files.len() {
+        if rel_files[i] == "lib.rs" {
+            entry_rel = "lib.rs"
+            break
+        }
+    }
+    if entry_rel.is_empty() && !rel_files.is_empty() {
+        entry_rel = rel_files[0].clone()
+    }
+    if entry_rel.is_empty() {
+        return (true, 0, "")
+    }
+    let entry_src = std.sys.Fs.read_text(std.path.join(src_root, entry_rel))?
+    let fns = parse_bridge_signatures(entry_src, true) catch {
+        BridgeError { .. } => return (true, 0, "")
+    }
+    if fns.is_empty() {
+        return (true, 0, "")
+    }
+    let b_cfg = BridgeConfig {
+        namespace_name: pkg_name.clone(),
+        origin: entry_rel.clone(),
+        source_sha256: "",
+        batch: false,
+    }
+    let bundle = generate_bridge_bundle(entry_src, true, b_cfg) catch {
+        BridgeError { message } => return (false, 0, message)
+    }
+    let vdir = std.path.join(verify_root, pkg_name)
+    let vsrc = std.path.join(vdir, "src")
+    let vorig = std.path.join(vdir, "orig_src")
+    std.sys.Fs.make_dir_all(vsrc)?
+    std.sys.Fs.make_dir_all(vorig)?
+    // Copy translated .blood files into vdir/src/.
+    let out_src_dir = std.path.join(crate_out_dir, "src")
+    let bentries = std.sys.Fs.list(out_src_dir)?
+    for i in 0..bentries.len() {
+        let bname = bentries[i].name
+        if bname.ends_with(".blood") {
+            let btxt = std.sys.Fs.read_text(std.path.join(out_src_dir, bname))?
+            std.sys.write_text(std.path.join(vsrc, bname), btxt)?
+        }
+    }
+    // Copy original .rs files into vdir/orig_src/ preserving relative paths.
+    for i in 0..rel_files.len() {
+        let rel = rel_files[i]
+        let dst = std.path.join(vorig, rel)
+        let parent = std.path.parent(dst) catch { NotFound { .. } => "" }
+        if parent.len() > 0 {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+        let rtxt = std.sys.Fs.read_text(std.path.join(src_root, rel))?
+        std.sys.write_text(dst, rtxt)?
+    }
+    std.sys.write_text(std.path.join(vsrc, "exports.blood"), bundle.exports_blood)?
+    std.sys.write_text(std.path.join(vdir, "bindings.rs"), bundle.bindings_rs)?
+    std.sys.write_text(std.path.join(vdir, "package.blood"), ws_emit_verify_package_blood(pkg_name, dep_crates, bundle.symbols))?
+    let v_opts = VerifyOptions {
+        count: opts.count,
+        seed: opts.seed,
+        edges: opts.edges,
+        bench: false,
+        edition: "2024",
+        compiler: "rustc",
+    }
+    let orig_entry_rel = "orig_src/${entry_rel}"
+    let vres = run_verify_workspace_crate(vdir, pkg_name, orig_entry_rel, fns, v_opts) catch {
+        BridgeError { message } => return (false, 0, "verify bridge failed (${pkg_name}): ${message}")
+        std.sys.IoError { .. } => return (false, 0, "verify io failed (${pkg_name})")
+        std.sys.Nonzero { .. } => return (false, 0, "verify differential mismatch or build failed (${pkg_name})")
+    }
+    (vres.passed, vres.verified_fns, "")
 }
 
 priv fn ws_collect_index_item(
@@ -1710,6 +1829,25 @@ priv fn run_single_crate_into(
     let seen_fns = Set.new<str>()
     let seen_types = Set.new<str>()
     let seen_consts = Set.new<str>()
+    let local_mods: Vec<str> = []
+    let lm_seen = Set.new<str>()
+    for ri in 0..rel_files.len() {
+        let rel_f = rel_files[ri]
+        let sl: u64 = 0
+        for ci in 0..rel_f.len() {
+            if rel_f.byte(ci) == '/' { sl = ci + 1 }
+        }
+        let base_v: view str = rel_f[sl..rel_f.len()]
+        let base = base_v.to_owned()
+        if base.ends_with(".rs") && base.len() > 3 {
+            let sv: view str = base[0..(base.len() - 3)]
+            let stem = sv.to_owned()
+            if !stem.is_empty() && stem != "lib" && stem != "main" && stem != "mod" && !lm_seen.contains(stem) {
+                let _ = lm_seen.insert(stem.clone())
+                local_mods.push(stem)
+            }
+        }
+    }
     let crate_t_opts = TranspileOptions {
         namespace_name: pkg_name.clone(),
         emit_tests: opts.emit_tests,
@@ -1727,6 +1865,7 @@ priv fn run_single_crate_into(
         known_trait_assocs: known_trait_assocs.clone(),
         mod_reexports: mod_reexports.clone(),
         local_defs: local_defs.clone(),
+        local_mods: local_mods,
     }
     let ctx = EmitCtx.new(crate_t_opts)
 
@@ -1787,10 +1926,7 @@ pub fn run_workspace(
 ) -> WorkspaceReport needs { std.sys.Fs, std.sys.Process, std.sys.Threads } fails { std.sys.IoError, std.Malformed } {
     let ws_root = input_path.clone()
     if input_path.ends_with("Cargo.toml") {
-        let content = std.sys.Fs.read_text(input_path)?
-        if content.contains("[workspace]") {
-            ws_root = std.path.parent(input_path) catch { NotFound { .. } => "." }
-        }
+        ws_root = std.path.parent(input_path) catch { NotFound { .. } => "." }
     }
     let members = ws_discover_workspace_members(ws_root)?
     if !members.is_empty() {
@@ -3361,10 +3497,32 @@ pub fn run_workspace(
         ws_write_text_fast(std.path.join(out_dir, "workspace.blood"), ws_emit_workspace_blood(member_pkgs))?
         let check_ok = true
         let check_output = ""
-        if opts.check {
+        if opts.check || opts.verify {
             let (ok, msg) = ws_run_blood_check(out_dir)
             check_ok = ok
             check_output = msg
+        }
+        let verify_ok = check_ok
+        let verified_fns: u64 = 0
+        let verify_output = ""
+        if opts.verify && check_ok {
+            let verify_root = std.path.join(out_dir, ".r2b_verify")
+            for wi in 0..member_pkgs.len() {
+                let mpkg = member_pkgs[wi].clone()
+                let mabs = member_abs_paths[wi].clone()
+                let mout = std.path.join(out_dir, mpkg)
+                let vdeps: Vec<str> = []
+                if dep_graph.get_view(mpkg) is .Some(ds) {
+                    for di in 0..ds.len() { vdeps.push(ds[di].clone()) }
+                }
+                let (vok, vcnt, vmsg) = ws_verify_crate(mabs, mout, mpkg, vdeps, verify_root, opts)?
+                verified_fns += vcnt
+                if !vok {
+                    verify_ok = false
+                    verify_output = vmsg
+                    break
+                }
+            }
         }
         let report = WorkspaceReport {
             files: move reports,
@@ -3373,6 +3531,9 @@ pub fn run_workspace(
             total_blocked: total_blocked,
             check_ok: check_ok,
             check_output: check_output,
+            verify_ok: verify_ok,
+            verified_fns: verified_fns,
+            verify_output: verify_output,
         }
         std.sys.write_text(std.path.join(out_dir, "translation.json"), format_workspace_report_json(report))?
         return report
@@ -3395,10 +3556,20 @@ pub fn run_workspace(
 
     let check_ok: bool = true
     let check_output: str = ""
-    if opts.check {
+    if opts.check || opts.verify {
         let (ok, msg) = ws_run_blood_check(out_dir)
         check_ok = ok
         check_output = msg
+    }
+    let verify_ok = check_ok
+    let verified_fns: u64 = 0
+    let verify_output = ""
+    if opts.verify && check_ok {
+        let verify_root = std.path.join(out_dir, ".r2b_verify")
+        let (vok, vcnt, vmsg) = ws_verify_crate(input_path, out_dir, opts.namespace_name, [], verify_root, opts)?
+        verify_ok = vok
+        verified_fns = vcnt
+        verify_output = vmsg
     }
 
     let report = WorkspaceReport {
@@ -3408,6 +3579,9 @@ pub fn run_workspace(
         total_blocked: total_blocked,
         check_ok: check_ok,
         check_output: check_output,
+        verify_ok: verify_ok,
+        verified_fns: verified_fns,
+        verify_output: verify_output,
     }
     let json = format_workspace_report_json(report)
     std.sys.write_text(std.path.join(out_dir, "translation.json"), json)?

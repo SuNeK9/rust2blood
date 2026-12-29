@@ -372,7 +372,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.sys.Threads } {
         }
         if cfg.do_check {
             let cmd = std.sys.command("blood")
-            cmd.args = ["check"]
+            cmd.args = ["--db", ".blood-db", "check"]
             cmd.cwd = cfg.out_dir
             let _cr = std.sys.Process.run(cmd) catch {
                 std.sys.IoError { .. } => {
@@ -478,8 +478,11 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.sys.Threads } {
         } else {
             let summary = "workspace: ${report.total_files} files, ${report.total_translated} translated, ${report.total_blocked} blocked\n"
             cli_write_out(summary) catch { std.sys.IoError { .. } => return 1 }
+            if cfg.do_verify && !report.verify_ok && report.verify_output.len() > 0 {
+                std.sys.Stdio.eprintln("error: ${report.verify_output}")
+            }
         }
-        return if cfg.do_check && !report.check_ok { 1 } else { 0 }
+        return if (cfg.do_check && !report.check_ok) || (cfg.do_verify && (!report.check_ok || !report.verify_ok)) { 1 } else { 0 }
     }
 
     if cfg.command == "bench" {

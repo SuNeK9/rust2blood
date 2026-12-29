@@ -1653,3 +1653,164 @@ test "e2e wave 61b struct shadowing enum variant in for binder" {
         assert rep.check_ok
     }
 }
+
+test "bridge filters attributes non-abi items and supports Option and Result" {
+    let src = """
+    #![allow(dead_code)]
+    /* block comment allowed */
+    #[derive(Debug, Clone, Copy)]
+    pub struct Helper {
+        pub x: i32,
+    }
+    impl Helper {
+        pub fn get(&self) -> i32 {
+            self.x
+        }
+    }
+    #[inline]
+    pub fn opt_pos(x: i32) -> Option<i32> {
+        if x > 0 { Some(x) } else { None }
+    }
+    #[allow(unused)]
+    pub fn res_msg(
+        x: i32,
+    ) -> Result<i32, &'static str> {
+        if x >= 0 { Ok(x + 1) } else { Err("negative") }
+    }
+    pub fn res_code(x: i64) -> Result<i64, i64> {
+        if x != 0 { Ok(x * 2) } else { Err(-1) }
+    }
+    pub fn skip_generic<T>(v: T) -> T { v }
+    pub fn skip_struct(h: Helper) -> Helper { h }
+    #[test]
+    pub fn skip_test() -> i32 { 0 }
+    """
+    let fns = parse_bridge_signatures(src, true) catch {
+        BridgeError { message } => fail BridgeError { message: message }
+    }
+    assert fns.len() == 3
+    assert fns[0].name == "opt_pos"
+    assert fns[0].result == "Option<i32>"
+    assert fns[1].name == "res_msg"
+    assert fns[1].result == "Result<i32, str>"
+    assert fns[2].name == "res_code"
+    assert fns[2].result == "Result<i64, i64>"
+
+    let bundle = generate_bridge_bundle(src, true, BridgeConfig {
+        namespace_name: "optres",
+        origin: "optres.rs",
+        batch: true,
+    }) catch {
+        BridgeError { message } => fail BridgeError { message: message }
+    }
+    assert bundle.batch_fns.is_empty()
+    assert bundle.exports_blood.contains("mut out_val: [i32]")
+    assert bundle.exports_blood.contains("mut out_err: [u8], mut out_err_len: [u64]")
+    assert bundle.bindings_rs.contains("Result<Option<i32>, i32>")
+    assert bundle.bindings_rs.contains("Result<Result<i32, String>, i32>")
+    assert bundle.bindings_rs.contains("Result<Result<i64, i64>, i32>")
+    check_generated_header(bundle.bindings_h, fns, bundle.batch_fns) catch {
+        BridgeError { message } => fail BridgeError { message: message }
+    }
+}
+
+test "e2e translate --verify with attributes Option and Result against rustc" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave1_opt_res_verify"
+        let src_path = "${base}/opt_res.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        #[derive(Debug, Clone, Copy)]
+        pub struct Meta {
+            pub tag: i32,
+        }
+        #[inline]
+        pub fn opt_pos(x: i32) -> Option<i32> {
+            if x > 0 { Some(x * 2) } else { None }
+        }
+        pub fn opt_flag(x: i32) -> Option<bool> {
+            if x == 0 { None } else { Some(x > 0) }
+        }
+        pub fn res_msg(x: i32) -> Result<i32, &'static str> {
+            if x >= 0 { Ok(x + 10) } else { Err("neg") }
+        }
+        pub fn res_i64(x: i64) -> Result<i64, i64> {
+            if x >= 0 { Ok(x + 1) } else { Err(-7) }
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir, "--verify", "--count", "8", "--namespace", "optres"])
+        assert rc == 0
+    }
+}
+
+test "e2e workspace single-crate Cargo.toml and real --verify" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_issue37_single_cargo"
+        let in_dir = "${base}/mycrate"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all("${in_dir}/src") catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[package]\nname = \"mycrate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/math.rs", "pub fn double_n(n: i32) -> i32 { n * 2 }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/lib.rs", "pub mod math;\npub fn compute(n: i32) -> i32 { math::double_n(n) + 1 }\n") catch { _ => {} }
+
+        let rep = run_workspace("${in_dir}/Cargo.toml", out_dir, WorkspaceOptions {
+            namespace_name: "mycrate",
+            check: true,
+            verify: true,
+            count: 8,
+        }) catch { _ => { assert false; return } }
+        assert rep.total_files == 2
+        assert rep.check_ok
+        assert rep.verify_ok
+        assert rep.verified_fns == 1
+    }
+}
+
+test "e2e workspace --verify fails cleanly when blood check fails" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_issue37_verify_fail"
+        let in_dir = "${base}/in"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all("${in_dir}/bad/src") catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[workspace]\nmembers = [\"bad\"]\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/bad/Cargo.toml", "[package]\nname = \"bad\"\nversion = \"0.1.0\"\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/bad/src/lib.rs", "pub fn broken(n: i32) -> i32 { missing_fn(n) }\n") catch { _ => {} }
+
+        let rc = run_cli(["workspace", "${in_dir}/Cargo.toml", out_dir.clone(), "--verify", "--count", "4"])
+        assert rc != 0
+        let rep_json = std.sys.Fs.read_text("${out_dir}/translation.json") catch { _ => "" }
+        assert rep_json.contains("\"check_ok\": false")
+        assert rep_json.contains("\"verify_ok\": false")
+    }
+}
+
+test "e2e issue 37 workspace use as alias across crate super self and grouped imports" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_issue37_use_alias"
+        let in_dir = "${base}/in"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all("${in_dir}/shop/src") catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[workspace]\nmembers = [\"shop\"]\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/shop/Cargo.toml", "[package]\nname = \"shop\"\nversion = \"0.1.0\"\nedition = \"2021\"\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/shop/src/prices.rs", "pub fn discount(n: i32) -> i32 { if n > 1 { 1 } else { 0 } }\npub fn fee(n: i32) -> i32 { if n > 10 { 2 } else { 0 } }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/shop/src/helper.rs", "use super::prices::discount as super_rebate;\npub fn adjusted(n: i32) -> i32 { n - super_rebate(n) }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/shop/src/lib.rs", "pub mod prices;\npub mod helper;\nuse crate::prices::{discount as rebate, fee as surcharge};\nuse self::helper::adjusted as calc;\npub fn total(n: i32) -> i32 { calc(n) + surcharge(n) - rebate(n) }\n") catch { _ => {} }
+
+        let rep = run_workspace("${in_dir}/Cargo.toml", out_dir, WorkspaceOptions {
+            namespace_name: "ws_root",
+            check: true,
+            verify: true,
+            count: 8,
+        }) catch { _ => { assert false; return } }
+        let lib_blood = std.sys.Fs.read_text("${out_dir}/shop/src/lib.blood") catch { _ => "" }
+        assert lib_blood.contains("discount(n)")
+        assert lib_blood.contains("fee(n)")
+        assert lib_blood.contains("adjusted(n)")
+        assert !lib_blood.contains("rebate(")
+        assert rep.check_ok
+        assert rep.verify_ok
+        assert rep.verified_fns == 1
+    }
+}
