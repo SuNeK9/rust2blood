@@ -1696,16 +1696,66 @@ priv fn format_with_rust_spec(arg_str: str, arg_ty: str, spec: str) -> str {
     if s == "+" {
         return "{ let _sv = ${arg_str}; if _sv >= 0 { \"+$${_sv}\" } else { \"$${_sv}\" } }"
     }
-    if s.starts_with(".") && s.len() > 1 {
-        let pv: view str = s[1..s.len()]
-        let ps = pv.trim()
-        if is_fmt_digits(ps) {
-            let prec = std.num.parse_u64(ps) catch { _ => 0 }
-            let val_expr = if arg_ty == "f32" || arg_ty.starts_with("i") || arg_ty.starts_with("u") { "(${arg_str}).to_f64()" } else { arg_str.clone() }
-            if prec == 0 {
-                return "{ let _fv: f64 = ${val_expr}; let _neg = _fv < 0.0; let _fa = if _neg { -_fv } else { _fv }; let _ip = (_fa + 0.5).to_u64(); if _neg { \"-$${_ip}\" } else { \"$${_ip}\" } }"
+    let dot_pos = s.find(".") catch { NotFound => s.len() }
+    if dot_pos < s.len() {
+        let lp_v: view str = s[0..dot_pos]
+        let rp_v: view str = s[(dot_pos + 1)..s.len()]
+        let lp = lp_v.trim()
+        let rp = rp_v.trim()
+        if is_fmt_digits(rp) {
+            let prec = std.num.parse_u64(rp) catch { _ => 0 }
+            let is_str_arg = arg_ty == "str" || arg_ty == "&str" || arg_ty == "String" || arg_ty == "view str" || arg_str.starts_with("\"") || arg_str.starts_with("r\"")
+            let inner_expr = if is_str_arg {
+                "{ let _sv = ${arg_str}; let _so = \"\"; let _sc: u64 = 0; for _ch in _sv.chars() { if _sc >= ${prec} { break }; std.text.push_scalar(mut _so, _ch); _sc += 1 }; _so }"
+            } else {
+                let val_expr = if arg_ty == "f32" || arg_ty.starts_with("i") || arg_ty.starts_with("u") { "(${arg_str}).to_f64()" } else { arg_str.clone() }
+                if prec == 0 {
+                    "{ let _fv: f64 = ${val_expr}; let _neg = _fv < 0.0; let _fa = if _neg { -_fv } else { _fv }; let _ip = (_fa + 0.5).to_u64(); if _neg { \"-$${_ip}\" } else { \"$${_ip}\" } }"
+                } else {
+                    "{ let _fv: f64 = ${val_expr}; let _neg = _fv < 0.0; let _fa = if _neg { -_fv } else { _fv }; let _scale: f64 = 1.0; for _ in 0..${prec} { _scale = _scale * 10.0 }; let _scaled = (_fa * _scale + 0.5).to_u64(); let _sp: u64 = 1; for _ in 0..${prec} { _sp = _sp * 10 }; let _ip = _scaled / _sp; let _fp = _scaled % _sp; let _fb = std.text.Builder.new(); if _neg { _fb.push_byte('-') }; _fb.push_u64(_ip); _fb.push_byte('.'); let _fs = \"$${_fp}\"; let _fpz: u64 = 0; while _fpz + _fs.len() < ${prec} { _fb.push_byte('0'); _fpz += 1 }; _fb.push_str(_fs); _fb.finish() }"
+                }
             }
-            return "{ let _fv: f64 = ${val_expr}; let _neg = _fv < 0.0; let _fa = if _neg { -_fv } else { _fv }; let _scale: f64 = 1.0; for _ in 0..${prec} { _scale = _scale * 10.0 }; let _scaled = (_fa * _scale + 0.5).to_u64(); let _sp: u64 = 1; for _ in 0..${prec} { _sp = _sp * 10 }; let _ip = _scaled / _sp; let _fp = _scaled % _sp; let _fb = std.text.Builder.new(); if _neg { _fb.push_byte('-') }; _fb.push_u64(_ip); _fb.push_byte('.'); let _fs = \"$${_fp}\"; let _fpz: u64 = 0; while _fpz + _fs.len() < ${prec} { _fb.push_byte('0'); _fpz += 1 }; _fb.push_str(_fs); _fb.finish() }"
+            if lp.is_empty() {
+                return inner_expr
+            }
+            let a_pos = lp.len()
+            let a_ch: u8 = 0
+            for ai in 0..lp.len() {
+                let c = lp.byte(ai)
+                if c == '<' || c == '>' || c == '^' {
+                    a_pos = ai
+                    a_ch = c
+                    break
+                }
+            }
+            if a_pos < lp.len() {
+                let wv: view str = lp[(a_pos + 1)..lp.len()]
+                let ws = wv.trim()
+                if is_fmt_digits(ws) {
+                    let width = std.num.parse_u64(ws) catch { _ => 0 }
+                    let fill_ch: u8 = if a_pos > 0 { lp.byte(a_pos - 1) } else { ' ' }
+                    if a_ch == '>' {
+                        return "{ let _fs = ${inner_expr}; let _fb = std.text.Builder.new(); while _fb.len() + _fs.len() < ${width} { _fb.push_byte(${fill_ch}) }; _fb.push_str(_fs); _fb.finish() }"
+                    } else if a_ch == '<' {
+                        return "{ let _fs = ${inner_expr}; let _fb = std.text.Builder.new(); _fb.push_str(_fs); while _fb.len() < ${width} { _fb.push_byte(${fill_ch}) }; _fb.finish() }"
+                    } else {
+                        return "{ let _fs = ${inner_expr}; let _pad = if ${width} > _fs.len() { ${width} - _fs.len() } else { 0 }; let _lp = _pad / 2; let _rp = _pad - _lp; let _fb = std.text.Builder.new(); for _ in 0.._lp { _fb.push_byte(${fill_ch}) }; _fb.push_str(_fs); for _ in 0.._rp { _fb.push_byte(${fill_ch}) }; _fb.finish() }"
+                    }
+                }
+            } else if lp.starts_with("0") && lp.len() > 1 {
+                let wv: view str = lp[1..lp.len()]
+                let ws = wv.trim()
+                if is_fmt_digits(ws) {
+                    let width = std.num.parse_u64(ws) catch { _ => 0 }
+                    return "{ let _fs = ${inner_expr}; let _fb = std.text.Builder.new(); if _fs.starts_with(\"-\") { _fb.push_byte('-'); let _rest: view str = _fs[1.._fs.len()]; while _fb.len() + _rest.len() < ${width} { _fb.push_byte('0') }; _fb.push_str(_rest) } else { while _fb.len() + _fs.len() < ${width} { _fb.push_byte('0') }; _fb.push_str(_fs) }; _fb.finish() }"
+                }
+            } else if is_fmt_digits(lp) {
+                let width = std.num.parse_u64(lp) catch { _ => 0 }
+                if is_str_arg {
+                    return "{ let _fs = ${inner_expr}; let _fb = std.text.Builder.new(); _fb.push_str(_fs); while _fb.len() < ${width} { _fb.push_byte(' ') }; _fb.finish() }"
+                }
+                return "{ let _fs = ${inner_expr}; let _fb = std.text.Builder.new(); while _fb.len() + _fs.len() < ${width} { _fb.push_byte(' ') }; _fb.push_str(_fs); _fb.finish() }"
+            }
         }
     }
     if s.starts_with("0") && s.len() > 1 {

@@ -4084,6 +4084,76 @@ priv fn infer_chain_elem_ty(ast: Ast, sema: SemaResult, locals: Map<str, str>, c
                 }
                 base = nt
             }
+            .FilterMap { closure } | .MapWhile { closure } => {
+                let (pn, body_id) = unpack_closure1(ast, closure)
+                if body_id == NO_ID || pn.is_empty() {
+                    return ""
+                }
+                let tl = locals.clone()
+                tl.insert(pn.clone(), base.clone())
+                let opt_annot = infer_from_fn_opt_annot(ast, sema, tl, body_id, "")
+                if opt_annot.starts_with(": Option<") && opt_annot.ends_with(">") && opt_annot.len() > 10 {
+                    let inner_v: view str = opt_annot[9..(opt_annot.len() - 1)]
+                    let inner = inner_v.to_owned().trim()
+                    if inner.is_empty() || has_infer_placeholder(inner) {
+                        return ""
+                    }
+                    base = inner
+                } else {
+                    let nt = unwrap_result_or_option_inner(infer_expr_type(ast, sema, tl, body_id))
+                    if nt.is_empty() || has_infer_placeholder(nt) {
+                        return ""
+                    }
+                    base = nt
+                }
+            }
+            .Zip { other } => {
+                let o_id = unwrap_parens_id(ast, other)
+                let o_el = ""
+                if o_id != NO_ID && o_id.to_u64() < ast.exprs.len() {
+                    if ast.exprs[o_id.to_u64()].kind is .MethodCall { receiver: cr, method: cm, turbofish: _, args: ca } && ca.len == 0 {
+                        let mname = span_str(ast.src, cm)
+                        if mname == "chars" {
+                            o_el = "u32"
+                        } else if mname == "bytes" {
+                            o_el = "u8"
+                        } else if mname == "iter" || mname == "into_iter" || mname == "iter_mut" {
+                            o_el = seq_elem_ty(infer_expr_type(ast, sema, locals, cr))
+                        }
+                    } else if ast.exprs[o_id.to_u64()].kind is .Range { lo, hi, inclusive: _ } {
+                        let rt = if lo != NO_ID { infer_expr_type(ast, sema, locals, lo) } else { "" }
+                        if rt.is_empty() && hi != NO_ID { rt = infer_expr_type(ast, sema, locals, hi) }
+                        o_el = if rt.is_empty() || has_infer_placeholder(rt) { "u64" } else { rt }
+                    } else {
+                        o_el = seq_elem_ty(infer_expr_type(ast, sema, locals, o_id))
+                    }
+                }
+                if o_el.is_empty() || has_infer_placeholder(o_el) {
+                    return ""
+                }
+                base = "(${base}, ${o_el})"
+            }
+            .FlatMap { closure } => {
+                let (pn, body_id) = unpack_closure1(ast, closure)
+                if body_id == NO_ID || pn.is_empty() {
+                    return ""
+                }
+                let tl = locals.clone()
+                tl.insert(pn.clone(), base.clone())
+                let bu = unwrap_parens_id(ast, body_id)
+                let nt = ""
+                if bu != NO_ID && bu.to_u64() < ast.exprs.len() && ast.exprs[bu.to_u64()].kind is .Range { lo, hi, inclusive: _ } {
+                    let rt = if lo != NO_ID { infer_expr_type(ast, sema, tl, lo) } else { "" }
+                    if rt.is_empty() && hi != NO_ID { rt = infer_expr_type(ast, sema, tl, hi) }
+                    nt = rt
+                } else {
+                    nt = seq_elem_ty(infer_expr_type(ast, sema, tl, body_id))
+                }
+                if nt.is_empty() || has_infer_placeholder(nt) {
+                    return ""
+                }
+                base = nt
+            }
             _ => return ""
         }
     }
@@ -4409,6 +4479,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
     let zip_count: u64 = 0
     let has_chain = false
     let has_cycle = false
+    let has_nested_loop = false
     let chain_other_id = NO_ID
     let take_end_var = ctx.fresh_tmp("tend")
     let sw_vars: Vec<str> = []
@@ -4434,10 +4505,12 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             }
             .FlatMap { closure: _ } => {
                 has_filter_like = true
+                has_nested_loop = true
                 last_transform_idx = si.to_i64()
             }
             .Flatten => {
                 has_filter_like = true
+                has_nested_loop = true
                 last_transform_idx = si.to_i64()
             }
             .Scan { init, closure: _ } => {
@@ -4867,6 +4940,12 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
 
     let needs_idx = has_skip || (has_step && !direct_range_step)
     let needs_pos = chain.terminal == "position" || chain.terminal == "rposition"
+    let nested_short_circuit = has_nested_loop && (has_take || chain.terminal == "any" || chain.terminal == "all" || chain.terminal == "find" || chain.terminal == "position" || chain.terminal == "nth" || chain.terminal == "try_fold" || chain.terminal == "try_for_each" || chain.terminal == "find_map" || chain.terminal == "eq" || chain.terminal == "ne" || chain.terminal == "cmp")
+    let nested_done_var = ctx.fresh_tmp("ndone")
+    let brk_stmt = if nested_short_circuit { "${nested_done_var} = true; break" } else { "break" }
+    if nested_short_circuit {
+        ctx.push_line("let ${nested_done_var} = false")
+    }
     if needs_idx {
         ctx.push_line("let ${idx_var}: u64 = 0")
     }
@@ -5476,7 +5555,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
     }
 
     let cur_elem = elem.clone()
-    let open_ifs: u64 = 0
+    let open_is_loop: Vec<bool> = []
     let zip_pos: u64 = 0
     let sw_pos: u64 = 0
     let en_pos: u64 = 0
@@ -5491,22 +5570,29 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                     emit_closure_pred_if(mut ctx, ast, sema, body_id, false)
                     ctx.out.push_str(" {\n")
                     ctx.indent += 1
-                    open_ifs += 1
+                    open_is_loop.push(false)
                 } else {
                     ctx.write_indent()
                     ctx.out.push_str("if ")
                     emit_unary_fn_call(mut ctx, ast, sema, closure, cur_elem)
                     ctx.out.push_str(" {\n")
                     ctx.indent += 1
-                    open_ifs += 1
+                    open_is_loop.push(false)
                 }
             }
             .FilterMap { closure } => {
-                let (_, body_id) = unpack_closure1(ast, closure)
+                let (pn, body_id) = unpack_closure1(ast, closure)
                 let opt_var = ctx.fresh_tmp("fmopt")
                 let val_var = ctx.fresh_tmp("fm")
                 let fm_ty = if si.to_i64() == last_transform_idx && !collect_elem_ty.is_empty() {
                     ": Option<${collect_elem_ty}>"
+                } else if body_id != NO_ID {
+                    let tl = ctx.locals.clone()
+                    let src_el = infer_for_chain_elem_ty(ast, sema, ctx.locals, chain.source, chain.src_kind, [])
+                    if !pn.is_empty() && pn != "_" && !src_el.is_empty() {
+                        tl.insert(escape_blood_ident(pn), src_el)
+                    }
+                    infer_from_fn_opt_annot(ast, sema, tl, body_id, "")
                 } else {
                     ""
                 }
@@ -5524,7 +5610,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                 }
                 ctx.push_line("if ${opt_var} is .Some(${val_var}) {")
                 ctx.indent += 1
-                open_ifs += 1
+                open_is_loop.push(false)
                 cur_elem = val_var
             }
             .MapWhile { closure } => {
@@ -5570,14 +5656,14 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                     ctx.out.push_str(" {\n")
                 }
                 ctx.indent += 1
-                open_ifs += 1
+                open_is_loop.push(true)
                 cur_elem = flat_var
             }
             .Flatten => {
                 let flat_var = ctx.fresh_tmp("flat")
                 ctx.push_line("for ${flat_var} in ${cur_elem} {")
                 ctx.indent += 1
-                open_ifs += 1
+                open_is_loop.push(true)
                 cur_elem = flat_var
             }
             .Scan { init: _, closure } => {
@@ -5734,7 +5820,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         } else {
             emit_expr(mut ctx, ast, sema, take_expr)
         }
-        ctx.out.push_str(" { break }\n")
+        ctx.out.push_str(" { ${brk_stmt} }\n")
         ctx.push_line("${taken_var} += 1")
     }
 
@@ -5776,7 +5862,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             } else {
                 ctx.out.push_byte('0')
             }
-            ctx.out.push_str(" { ${acc} = .Some(${cur_elem}); break }\n")
+            ctx.out.push_str(" { ${acc} = .Some(${cur_elem}); ${brk_stmt} }\n")
             ctx.push_line("${nth_idx_var} += 1")
         }
         "last" => {
@@ -5809,9 +5895,9 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                     ctx.out.push_byte('\n')
                 }
                 if try_fold_is_result {
-                    ctx.push_line("match ${tfv} { .Ok(${tv}) => { ${acc} = ${tv}; ${try_fold_res_var} = .Ok(${tv}) }, .Err(_te) => { ${try_fold_res_var} = .Err(_te); break } }")
+                    ctx.push_line("match ${tfv} { .Ok(${tv}) => { ${acc} = ${tv}; ${try_fold_res_var} = .Ok(${tv}) }, .Err(_te) => { ${try_fold_res_var} = .Err(_te); ${brk_stmt} } }")
                 } else {
-                    ctx.push_line("if ${tfv} is .Some(${tv}) { ${acc} = ${tv} } else { ${try_fold_ok_var} = false; break }")
+                    ctx.push_line("if ${tfv} is .Some(${tv}) { ${acc} = ${tv} } else { ${try_fold_ok_var} = false; ${brk_stmt} }")
                 }
             }
         }
@@ -5840,9 +5926,9 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                     ctx.out.push_byte('\n')
                 }
                 if try_fold_is_result {
-                    ctx.push_line("match ${tfv} { .Ok(_) => {}, .Err(_te) => { ${try_fold_res_var} = .Err(_te); break } }")
+                    ctx.push_line("match ${tfv} { .Ok(_) => {}, .Err(_te) => { ${try_fold_res_var} = .Err(_te); ${brk_stmt} } }")
                 } else {
-                    ctx.push_line("if ${tfv} is .None { ${try_fold_ok_var} = false; break }")
+                    ctx.push_line("if ${tfv} is .None { ${try_fold_ok_var} = false; ${brk_stmt} }")
                 }
             }
         }
@@ -5855,14 +5941,14 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                     emit_closure_pred_if(mut ctx, ast, sema, b, false)
                     ctx.out.push_str(" { ")
                     ctx.out.push_str(acc)
-                    ctx.out.push_str(" = true; break }\n")
+                    ctx.out.push_str(" = true; ${brk_stmt} }\n")
                 } else {
                     ctx.write_indent()
                     ctx.out.push_str("if ")
                     emit_unary_fn_call(mut ctx, ast, sema, cb, cur_elem)
                     ctx.out.push_str(" { ")
                     ctx.out.push_str(acc)
-                    ctx.out.push_str(" = true; break }\n")
+                    ctx.out.push_str(" = true; ${brk_stmt} }\n")
                 }
             }
         }
@@ -5875,14 +5961,14 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                     emit_closure_pred_if(mut ctx, ast, sema, b, true)
                     ctx.out.push_str(" { ")
                     ctx.out.push_str(acc)
-                    ctx.out.push_str(" = false; break }\n")
+                    ctx.out.push_str(" = false; ${brk_stmt} }\n")
                 } else {
                     ctx.write_indent()
                     ctx.out.push_str("if !(")
                     emit_unary_fn_call(mut ctx, ast, sema, cb, cur_elem)
                     ctx.out.push_str(") { ")
                     ctx.out.push_str(acc)
-                    ctx.out.push_str(" = false; break }\n")
+                    ctx.out.push_str(" = false; ${brk_stmt} }\n")
                 }
             }
         }
@@ -5897,7 +5983,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                     ctx.out.push_str(acc)
                     ctx.out.push_str(" = .Some(")
                     ctx.out.push_str(cur_elem)
-                    ctx.out.push_str("); break }\n")
+                    ctx.out.push_str("); ${brk_stmt} }\n")
                 } else {
                     ctx.write_indent()
                     ctx.out.push_str("if ")
@@ -5906,7 +5992,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                     ctx.out.push_str(acc)
                     ctx.out.push_str(" = .Some(")
                     ctx.out.push_str(cur_elem)
-                    ctx.out.push_str("); break }\n")
+                    ctx.out.push_str("); ${brk_stmt} }\n")
                 }
             }
         }
@@ -5921,7 +6007,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                     ctx.out.push_str(acc)
                     ctx.out.push_str(" = .Some(")
                     ctx.out.push_str(pos_var)
-                    ctx.out.push_str("); break }\n")
+                    ctx.out.push_str("); ${brk_stmt} }\n")
                 } else {
                     ctx.write_indent()
                     ctx.out.push_str("if ")
@@ -5930,7 +6016,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                     ctx.out.push_str(acc)
                     ctx.out.push_str(" = .Some(")
                     ctx.out.push_str(pos_var)
-                    ctx.out.push_str("); break }\n")
+                    ctx.out.push_str("); ${brk_stmt} }\n")
                 }
                 ctx.push_line("${pos_var} += 1")
             }
@@ -5994,21 +6080,21 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                     emit_unary_fn_call(mut ctx, ast, sema, cb, cur_elem)
                     ctx.out.push_byte('\n')
                 }
-                ctx.push_line("if ${fmv} is .Some(${fmv_val}) { ${acc} = .Some(${fmv_val}); break }")
+                ctx.push_line("if ${fmv} is .Some(${fmv_val}) { ${acc} = .Some(${fmv_val}); ${brk_stmt} }")
             }
         }
         "eq" => {
-            ctx.push_line("if ${acc}_idx >= ${acc}_other.len() || ${cur_elem} != ${acc}_other[${acc}_idx] { ${acc} = false; break }")
+            ctx.push_line("if ${acc}_idx >= ${acc}_other.len() || ${cur_elem} != ${acc}_other[${acc}_idx] { ${acc} = false; ${brk_stmt} }")
             ctx.push_line("${acc}_idx += 1")
         }
         "ne" => {
-            ctx.push_line("if ${acc}_idx >= ${acc}_other.len() || ${cur_elem} != ${acc}_other[${acc}_idx] { ${acc} = true; break }")
+            ctx.push_line("if ${acc}_idx >= ${acc}_other.len() || ${cur_elem} != ${acc}_other[${acc}_idx] { ${acc} = true; ${brk_stmt} }")
             ctx.push_line("${acc}_idx += 1")
         }
         "cmp" => {
-            ctx.push_line("if ${acc}_idx >= ${acc}_other.len() { ${acc} = Ordering.Greater; break }")
-            ctx.push_line("if ${cur_elem} < ${acc}_other[${acc}_idx] { ${acc} = Ordering.Less; break }")
-            ctx.push_line("if ${cur_elem} > ${acc}_other[${acc}_idx] { ${acc} = Ordering.Greater; break }")
+            ctx.push_line("if ${acc}_idx >= ${acc}_other.len() { ${acc} = Ordering.Greater; ${brk_stmt} }")
+            ctx.push_line("if ${cur_elem} < ${acc}_other[${acc}_idx] { ${acc} = Ordering.Less; ${brk_stmt} }")
+            ctx.push_line("if ${cur_elem} > ${acc}_other[${acc}_idx] { ${acc} = Ordering.Greater; ${brk_stmt} }")
             ctx.push_line("${acc}_idx += 1")
         }
         "reduce" => {
@@ -6104,9 +6190,14 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         _ => {}
     }
 
-    for _ in 0..open_ifs {
+    let oki = open_is_loop.len()
+    while oki > 0 {
+        oki -= 1
         ctx.indent -= 1
         ctx.push_line("}")
+        if nested_short_circuit && open_is_loop[oki] {
+            ctx.push_line("if ${nested_done_var} { break }")
+        }
     }
 
     if needs_idx {
@@ -8994,5 +9085,59 @@ test "iter wave52d for filter_map inspect map keys values copied range chain and
     assert(!out.code.contains(".chain("))
     provide { std.sys.Host } {
         check_iter_e2e("wave52d_fm_inspect_map_prec", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave53d nested flat_map short circuit filter_map terminals zip chain and fmt width prec e2e" {
+    let src = """
+    pub fn zip_chain_terms(a: &[i64], b: &[i64]) -> (bool, bool, i64, usize, i64, i64) {
+        let za = a.iter().zip(b.iter()).any(|(x, y)| *x + *y == 6);
+        let zall = a.iter().zip(b.iter()).all(|(x, y)| *x < *y);
+        let zf = match a.iter().zip(b.iter()).find(|(x, y)| *x == 2 && *y == 5) {
+            Some((x, y)) => *x * 10 + *y,
+            None => -1,
+        };
+        let zp = a.iter().zip(b.iter()).position(|(x, y)| *x == 3).unwrap_or(99);
+        let cs: i64 = a.iter().chain(b.iter()).sum();
+        let cp: i64 = a.iter().chain(b.iter()).product();
+        (za, zall, zf, zp, cs, cp)
+    }
+
+    pub fn fm_flat_terms(xs: &[i64]) -> (bool, bool, i64, usize, i64, i64, usize, i64) {
+        let fma = xs.iter().filter_map(|x| if *x > 0 { Some(*x * 2) } else { None }).any(|v| v == 6);
+        let fmall = xs.iter().filter_map(|x| if *x > 0 { Some(*x) } else { None }).all(|v| v < 10);
+        let fmf = xs.iter().filter_map(|x| if *x % 2 == 0 { Some(*x) } else { None }).find(|v| *v > 0).unwrap_or(-1);
+        let fmp = xs.iter().filter_map(|x| if *x > 0 { Some(*x) } else { None }).position(|v| v == 3).unwrap_or(99);
+        let fms: i64 = xs.iter().filter_map(|x| if *x > 0 { Some(*x) } else { None }).sum();
+        let fmx: i64 = xs.iter().filter_map(|x| if *x > 0 { Some(*x) } else { None }).product();
+        let flp = [1i64, 2].iter().flat_map(|n| 1..=*n).position(|v| v == 1).unwrap_or(99);
+        let flf = [1i64, 2].iter().flat_map(|n| 1..=*n).find(|v| *v == 2).unwrap_or(-1);
+        (fma, fmall, fmf, fmp, fms, fmx, flp, flf)
+    }
+
+    pub fn fmt_str_and_width_prec(s: &str, x: f64) -> String {
+        format!("{:.5}|{:.0}|{:.3}|{:>8.2}|{:<8.2}|{:^8.2}|{:08.2}|{:8.2}|{:>8.3}", s, s, "hi", x, x, x, -x, x, s)
+    }
+
+    #[test]
+    fn test_wave53d_runtime() {
+        let a = [1i64, 2, 3];
+        let b = [4i64, 5, 6];
+        let r_zc = zip_chain_terms(&a, &b);
+        assert_eq!((r_zc.0, r_zc.1, r_zc.2, r_zc.3), (false, true, 25, 2));
+        assert_eq!((r_zc.4, r_zc.5), (21, 720));
+        let xs = [-2i64, 1, 3, 4];
+        let fm = fm_flat_terms(&xs);
+        assert_eq!((fm.0, fm.1, fm.2, fm.3), (true, true, 4, 1));
+        assert_eq!((fm.4, fm.5, fm.6, fm.7), (8, 12, 0, 2));
+        assert_eq!(fmt_str_and_width_prec("hello world", 3.14159), "hello||hi|    3.14|3.14    |  3.14  |-0003.14|    3.14|     hel");
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(out.code.contains("if _ndone"))
+    assert(!out.code.contains(".flat_map("))
+    assert(!out.code.contains(".filter_map("))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave53d_nested_sc_fmt_wp", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }
