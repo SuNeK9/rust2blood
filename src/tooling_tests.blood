@@ -3167,3 +3167,14 @@ test "wave 48b cli --lib flag skips main and bin targets when lib exists" {
         assert !(std.sys.Fs.exists("${out_dir}/src/bin_repl.blood") catch { _ => false })
     }
 }
+
+test "wave 49b multiline cfg env strip and dependencies subtable" {
+    let simd_mod = "mod swar;\n#[cfg(all(\n    not(miri),\n    target_arch = \"aarch64\",\n    target_feature = \"neon\",\n))]\nmod neon;\n"
+    let decls = ws_extract_mod_decls_with_paths_ex(simd_mod, Set.new<str>())
+    assert decls.len() == 1
+    assert decls[0].name == "swar"
+
+    let m_toml = "[package]\nname = \"bit-matrix\"\n[dependencies.bit-vec]\npath = \"../vec/\"\nversion = \"0.10.2\"\n"
+    let deps = ws_parse_cargo_deps(m_toml)
+    assert ws_contains(deps, "bit_vec")
+}

@@ -269,13 +269,43 @@ pub fn ws_eval_cfg_expr(raw_expr: str, disabled: Set<str>) -> bool {
             return fam == "unix"
         }
     }
-    if e == "windows" {
+    if e == "windows" || e == "miri" {
         return false
     }
     if e == "unix" {
         return true
     }
     true
+}
+
+priv fn ws_accumulate_cfg_line(lines: Vec<str>, i: u64) -> (str, u64) {
+    let cfg_line = lines[i].trim()
+    let next_i = i + 1
+    if cfg_line.starts_with("#[cfg(") && ws_paren_delta(cfg_line) > 0 {
+        let acc = std.bytes.Bytes.with_capacity(128)
+        acc.push_str(cfg_line)
+        let depth = ws_paren_delta(cfg_line)
+        while next_i < lines.len() && depth > 0 {
+            acc.push_byte(' ')
+            let nxt = lines[next_i].trim()
+            acc.push_str(nxt)
+            depth += ws_paren_delta(nxt)
+            next_i += 1
+        }
+        return (ws_bytes_str(move acc), next_i)
+    }
+    (cfg_line, next_i)
+}
+
+priv fn ws_cfg_has_env_pred(cfg_inner: str) -> bool {
+    cfg_inner.contains("target_arch")
+        || cfg_inner.contains("target_feature")
+        || cfg_inner.contains("target_os")
+        || cfg_inner.contains("target_endian")
+        || cfg_inner.contains("target_pointer_width")
+        || cfg_inner.contains("target_family")
+        || cfg_inner.contains("windows")
+        || cfg_inner.contains("miri")
 }
 
 priv fn ws_extract_cfg_inner(line: str) -> str {
@@ -755,25 +785,17 @@ pub fn ws_strip_disabled_features(src: str, disabled: Set<str>) -> str {
     let out = std.bytes.Bytes.with_capacity(src.len())
     let i: u64 = 0
     while i < lines.len() {
-        let cfg_inner = ws_extract_cfg_inner(lines[i])
+        let (cfg_line, next_i) = ws_accumulate_cfg_line(lines, i)
+        let cfg_inner = ws_extract_cfg_inner(cfg_line)
         let drop_item = false
-        if !cfg_inner.is_empty() && ws_cfg_refs_any_feature(cfg_inner) {
-            if !disabled.is_empty()
-                || cfg_inner.contains("target_arch")
-                || cfg_inner.contains("target_feature")
-                || cfg_inner.contains("target_os")
-                || cfg_inner.contains("target_endian")
-                || cfg_inner.contains("target_pointer_width")
-                || cfg_inner.contains("target_family")
-                || cfg_inner.contains("windows")
-            {
-                if !ws_eval_cfg_expr(cfg_inner, disabled) {
-                    drop_item = true
-                }
+        let has_env = ws_cfg_has_env_pred(cfg_inner)
+        if !cfg_inner.is_empty() && (has_env || (!disabled.is_empty() && ws_cfg_refs_any_feature(cfg_inner))) {
+            if !ws_eval_cfg_expr(cfg_inner, disabled) {
+                drop_item = true
             }
         }
         if drop_item {
-            let j = i + 1
+            let j = next_i
             while j < lines.len() {
                 let tj = lines[j].trim()
                 if tj.is_empty() || tj.starts_with("#[") || tj.starts_with("///") || tj.starts_with("//") {
@@ -1226,23 +1248,9 @@ priv fn ws_collect_disabled_mod_names(src: str, disabled: Set<str>, mut excluded
     let lines = src.lines()
     let i: u64 = 0
     while i < lines.len() {
-        let cfg_line = lines[i].trim()
-        let next_i = i + 1
-        if cfg_line.starts_with("#[cfg(") && ws_paren_delta(cfg_line) > 0 {
-            let acc = std.bytes.Bytes.with_capacity(128)
-            acc.push_str(cfg_line)
-            let depth = ws_paren_delta(cfg_line)
-            while next_i < lines.len() && depth > 0 {
-                acc.push_byte(' ')
-                let nxt = lines[next_i].trim()
-                acc.push_str(nxt)
-                depth += ws_paren_delta(nxt)
-                next_i += 1
-            }
-            cfg_line = ws_bytes_str(move acc)
-        }
+        let (cfg_line, next_i) = ws_accumulate_cfg_line(lines, i)
         let cfg_inner = ws_extract_cfg_inner(cfg_line)
-        if !cfg_inner.is_empty() && (ws_cfg_refs_any_feature(cfg_inner) || cfg_inner.contains("target_feature")) && !ws_eval_cfg_expr(cfg_inner, disabled) {
+        if !cfg_inner.is_empty() && (ws_cfg_refs_any_feature(cfg_inner) || ws_cfg_has_env_pred(cfg_inner)) && !ws_eval_cfg_expr(cfg_inner, disabled) {
             let j = next_i
             let pending_path = ""
             while j < lines.len() {
@@ -2839,6 +2847,14 @@ pub fn ws_parse_cargo_deps(cargo_toml: str) -> Vec<str> {
         }
         if t.starts_with("[") && t.ends_with("]") {
             in_deps = t == "[dependencies]"
+            if t.starts_with("[dependencies.") && t.len() > 15 {
+                let sv: view str = t[14..(t.len() - 1)]
+                let norm = ws_sanitize_unit_name(sv.trim())
+                if !norm.is_empty() && !seen.contains(norm) {
+                    seen.insert(norm.clone())
+                    deps.push(norm)
+                }
+            }
             continue
         }
         if !in_deps {
