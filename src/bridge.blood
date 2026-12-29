@@ -13,6 +13,47 @@ pub struct BridgeStructField {
     pub ty: str
     pub orig_ty: str = ""
     pub enum_variants: Vec<str> = []
+    pub parent_name: str = ""
+    pub parent_ty: str = ""
+    pub leaf_name: str = ""
+}
+
+pub fn bridge_sf_access(sf: BridgeStructField) -> str {
+    if sf.parent_name.is_empty() {
+        sf.name.clone()
+    } else {
+        "${sf.parent_name}.${sf.leaf_name}"
+    }
+}
+
+priv fn push_blood_struct_ctor(mut out: std.bytes.Bytes, sname: str, sfs: Vec<BridgeStructField>, arg_i: u64, is_mut_slice_in: bool) {
+    out.push_str("${sname} { ")
+    let fi: u64 = 0
+    while fi < sfs.len() {
+        if fi > 0 { out.push_str(", ") }
+        let p = sfs[fi].parent_name
+        if p.is_empty() {
+            let zlit = if sfs[fi].ty == "bool" { "false" } else if sfs[fi].ty.starts_with("f") { "0.0" } else { "0" }
+            let expr = if is_mut_slice_in { "if x${arg_i}_f${fi}.len() > 0 { x${arg_i}_f${fi}[0] } else { ${zlit} }" } else { "x${arg_i}_f${fi}" }
+            out.push_str("${sfs[fi].name}: ")
+            push_struct_field_to_blood(mut out, sfs[fi], expr)
+            fi += 1
+        } else {
+            out.push_str("${p}: ${sfs[fi].parent_ty} { ")
+            let inner_i: u64 = 0
+            while fi < sfs.len() && sfs[fi].parent_name == p {
+                if inner_i > 0 { out.push_str(", ") }
+                let zlit = if sfs[fi].ty == "bool" { "false" } else if sfs[fi].ty.starts_with("f") { "0.0" } else { "0" }
+                let expr = if is_mut_slice_in { "if x${arg_i}_f${fi}.len() > 0 { x${arg_i}_f${fi}[0] } else { ${zlit} }" } else { "x${arg_i}_f${fi}" }
+                out.push_str("${sfs[fi].leaf_name}: ")
+                push_struct_field_to_blood(mut out, sfs[fi], expr)
+                fi += 1
+                inner_i += 1
+            }
+            out.push_str(" }")
+        }
+    }
+    out.push_str(" }")
 }
 
 pub struct BridgeArg {
@@ -1007,6 +1048,9 @@ pub fn parse_flat_structs(src: str) -> Map<str, Vec<BridgeStructField>> {
 
 pub fn parse_flat_structs_with_enums(src: str, enums: Map<str, Vec<str>>) -> Map<str, Vec<BridgeStructField>> {
     let structs = Map.new<str, Vec<BridgeStructField>>()
+    let raw_names: Vec<str> = []
+    let raw_fnames: Vec<Vec<str>> = []
+    let raw_ftys: Vec<Vec<str>> = []
     let cleaned = strip_comments(src)
     let lines = cleaned.lines()
     let i: u64 = 0
@@ -1037,7 +1081,8 @@ pub fn parse_flat_structs_with_enums(src: str, enums: Map<str, Vec<str>>) -> Map
                         let body_v: view str = full[(ob + 1)..cb]
                         let body = body_v.to_owned()
                         let parts = body.split(",")
-                        let fs: Vec<BridgeStructField> = []
+                        let fns_v: Vec<str> = []
+                        let ftys_v: Vec<str> = []
                         let ok = true
                         for pi in 0..parts.len() {
                             let fp = parts[pi].trim()
@@ -1053,27 +1098,17 @@ pub fn parse_flat_structs_with_enums(src: str, enums: Map<str, Vec<str>>) -> Map
                             let ft_v: view str = fp[(cp + 1)..fp.len()]
                             let fname = fn_v.trim()
                             let fraw = normalize_spaces(ft_v.to_owned())
-                            let fty = normalize_abi_scalar_or_size(fraw)
-                            let orig = ""
-                            let fevs: Vec<str> = []
-                            if !bridge_is_valid_id(fname) {
+                            if !bridge_is_valid_id(fname) || fraw.is_empty() {
                                 ok = false
                                 break
                             }
-                            if !fty.is_empty() {
-                                if fraw == "usize" || fraw == "isize" { orig = fraw }
-                            } else if enums.get_view(fraw) is .Some(evs) {
-                                fty = "u32"
-                                orig = "enum:${fraw}"
-                                for ei in 0..evs.len() { fevs.push(evs[ei].clone()) }
-                            } else {
-                                ok = false
-                                break
-                            }
-                            fs.push(BridgeStructField { name: fname, ty: fty, orig_ty: orig, enum_variants: move fevs })
+                            fns_v.push(fname)
+                            ftys_v.push(fraw)
                         }
-                        if ok && fs.len() >= 1 && fs.len() <= 8 {
-                            structs.insert(nm, move fs)
+                        if ok && fns_v.len() >= 1 && fns_v.len() <= 8 {
+                            raw_names.push(nm)
+                            raw_fnames.push(move fns_v)
+                            raw_ftys.push(move ftys_v)
                         }
                     }
                     i += 1
@@ -1084,6 +1119,80 @@ pub fn parse_flat_structs_with_enums(src: str, enums: Map<str, Vec<str>>) -> Map
         depth += count_line_brace_delta(t)
         if depth < 0 { depth = 0 }
         i += 1
+    }
+    // Pass 1: pure flat structs (scalars, usize/isize, unit enums).
+    for ri in 0..raw_names.len() {
+        let fs: Vec<BridgeStructField> = []
+        let ok = true
+        for fi in 0..raw_fnames[ri].len() {
+            let fname = raw_fnames[ri][fi]
+            let fraw = raw_ftys[ri][fi]
+            let fty = normalize_abi_scalar_or_size(fraw)
+            let orig = ""
+            let fevs: Vec<str> = []
+            if !fty.is_empty() {
+                if fraw == "usize" || fraw == "isize" { orig = fraw.clone() }
+            } else if enums.get_view(fraw) is .Some(evs) {
+                fty = "u32"
+                orig = "enum:${fraw}"
+                for ei in 0..evs.len() { fevs.push(evs[ei].clone()) }
+            } else {
+                ok = false
+                break
+            }
+            fs.push(BridgeStructField { name: fname.clone(), ty: fty, orig_ty: orig, enum_variants: move fevs })
+        }
+        if ok && fs.len() >= 1 && fs.len() <= 8 {
+            structs.insert(raw_names[ri].clone(), move fs)
+        }
+    }
+    // Pass 2: 1-level nested flat structs (flattened to <= 8 leaf fields).
+    for ri in 0..raw_names.len() {
+        let nm = raw_names[ri]
+        if structs.contains_str(nm) {
+            continue
+        }
+        let fs: Vec<BridgeStructField> = []
+        let ok = true
+        for fi in 0..raw_fnames[ri].len() {
+            let fname = raw_fnames[ri][fi]
+            let fraw = raw_ftys[ri][fi]
+            let fty = normalize_abi_scalar_or_size(fraw)
+            if !fty.is_empty() {
+                let orig = if fraw == "usize" || fraw == "isize" { fraw.clone() } else { "" }
+                fs.push(BridgeStructField { name: fname.clone(), ty: fty, orig_ty: orig, enum_variants: [] })
+            } else if enums.get_view(fraw) is .Some(evs) {
+                let fevs: Vec<str> = []
+                for ei in 0..evs.len() { fevs.push(evs[ei].clone()) }
+                fs.push(BridgeStructField { name: fname.clone(), ty: "u32", orig_ty: "enum:${fraw}", enum_variants: move fevs })
+            } else if structs.get_view(fraw) is .Some(sub_fs) {
+                let all_direct = true
+                for si in 0..sub_fs.len() {
+                    if !sub_fs[si].parent_name.is_empty() { all_direct = false; break }
+                }
+                if !all_direct { ok = false; break }
+                for si in 0..sub_fs.len() {
+                    let sf = sub_fs[si]
+                    let sevs: Vec<str> = []
+                    for ei in 0..sf.enum_variants.len() { sevs.push(sf.enum_variants[ei].clone()) }
+                    fs.push(BridgeStructField {
+                        name: "${fname}_${sf.name}",
+                        ty: sf.ty.clone(),
+                        orig_ty: sf.orig_ty.clone(),
+                        enum_variants: move sevs,
+                        parent_name: fname.clone(),
+                        parent_ty: fraw.clone(),
+                        leaf_name: sf.name.clone(),
+                    })
+                }
+            } else {
+                ok = false
+                break
+            }
+        }
+        if ok && fs.len() >= 1 && fs.len() <= 8 {
+            structs.insert(nm.clone(), move fs)
+        }
     }
     structs
 }
@@ -1657,14 +1766,7 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
             } else if f.args[i].struct_fields.len() > 0 {
                 let off: u64 = if f.args[i].orig_size.starts_with("ref_struct:") { 11 } else { 7 }
                 let sname_v: view str = f.args[i].orig_size[off..f.args[i].orig_size.len()]
-                let sname = sname_v.to_owned()
-                call_buf.push_str("${sname} { ")
-                for fi in 0..f.args[i].struct_fields.len() {
-                    if fi > 0 { call_buf.push_str(", ") }
-                    call_buf.push_str("${f.args[i].struct_fields[fi].name}: ")
-                    push_struct_field_to_blood(mut call_buf, f.args[i].struct_fields[fi], "x${i}_f${fi}")
-                }
-                call_buf.push_str(" }")
+                push_blood_struct_ctor(mut call_buf, sname_v.to_owned(), f.args[i].struct_fields, i, false)
             } else if f.args[i].orig_size.starts_with("enum:") && f.args[i].enum_variants.len() > 0 {
                 let ename_v: view str = f.args[i].orig_size[5..f.args[i].orig_size.len()]
                 let ename = ename_v.to_owned()
@@ -1706,14 +1808,9 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
                     let ms_name_v: view str = f.args[mi].orig_size[11..f.args[mi].orig_size.len()]
                     let ms_name = ms_name_v.to_owned()
                     let sfs = f.args[mi].struct_fields
-                    out.push_str("let _ms${mi} = ${ms_name} { ")
-                    for fi in 0..sfs.len() {
-                        if fi > 0 { out.push_str(", ") }
-                        let zlit = if sfs[fi].ty == "bool" { "false" } else if sfs[fi].ty.starts_with("f") { "0.0" } else { "0" }
-                        out.push_str("${sfs[fi].name}: ")
-                        push_struct_field_to_blood(mut out, sfs[fi], "if x${mi}_f${fi}.len() > 0 { x${mi}_f${fi}[0] } else { ${zlit} }")
-                    }
-                    out.push_str(" }\n    ")
+                    out.push_str("let _ms${mi} = ")
+                    push_blood_struct_ctor(mut out, ms_name, sfs, mi, true)
+                    out.push_str("\n    ")
                 }
             }
             out.push_str("let _ret = {\n    ")
@@ -1723,7 +1820,7 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
                 out.push_str("match ${call_str} {\n        .Some(_s) => {\n")
                 for fi in 0..f.ret_struct_fields.len() {
                     out.push_str("            if out_${fi}.len() > 0 { out_${fi}[0] = ")
-                    push_struct_field_from_blood(mut out, f.ret_struct_fields[fi], "_s.${f.ret_struct_fields[fi].name}")
+                    push_struct_field_from_blood(mut out, f.ret_struct_fields[fi], "_s.${bridge_sf_access(f.ret_struct_fields[fi])}")
                     out.push_str(" }\n")
                 }
                 out.push_str("            1\n        }\n        .None => 0\n    }")
@@ -1732,7 +1829,7 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
                 out.push_str("match ${call_str} {\n        .Ok(_s) => {\n")
                 for fi in 0..f.ret_struct_fields.len() {
                     out.push_str("            if out_${fi}.len() > 0 { out_${fi}[0] = ")
-                    push_struct_field_from_blood(mut out, f.ret_struct_fields[fi], "_s.${f.ret_struct_fields[fi].name}")
+                    push_struct_field_from_blood(mut out, f.ret_struct_fields[fi], "_s.${bridge_sf_access(f.ret_struct_fields[fi])}")
                     out.push_str(" }\n")
                 }
                 out.push_str("            1\n        }\n")
@@ -1745,7 +1842,7 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
                 out.push_str("let _s = ${call_str}\n")
                 for fi in 0..f.ret_struct_fields.len() {
                     out.push_str("    if out_${fi}.len() > 0 { out_${fi}[0] = ")
-                    push_struct_field_from_blood(mut out, f.ret_struct_fields[fi], "_s.${f.ret_struct_fields[fi].name}")
+                    push_struct_field_from_blood(mut out, f.ret_struct_fields[fi], "_s.${bridge_sf_access(f.ret_struct_fields[fi])}")
                     out.push_str(" }\n")
                 }
                 out.push_str("    1")
@@ -1828,7 +1925,7 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
                     let sfs = f.args[mi].struct_fields
                     for fi in 0..sfs.len() {
                         out.push_str("    if x${mi}_f${fi}.len() > 0 { x${mi}_f${fi}[0] = ")
-                        push_struct_field_from_blood(mut out, sfs[fi], "_ms${mi}.${sfs[fi].name}")
+                        push_struct_field_from_blood(mut out, sfs[fi], "_ms${mi}.${bridge_sf_access(sfs[fi])}")
                         out.push_str(" }\n")
                     }
                 }

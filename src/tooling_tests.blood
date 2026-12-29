@@ -3627,3 +3627,53 @@ test "e2e wave 57b bridge verify 8-field struct and unit-enum struct fields" {
         assert dts_src.contains("{ kind: number; val: bigint }")
     }
 }
+
+test "e2e wave 58b bridge verify 1-level nested flat structs" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave58b_nested_struct"
+        let src_path = "${base}/rect.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        pub struct Rect {
+            pub origin: Point,
+            pub size: Point,
+        }
+        pub struct Point {
+            pub x: i64,
+            pub y: i64,
+        }
+        pub fn area(r: Rect) -> i64 {
+            r.size.x.wrapping_mul(r.size.y)
+        }
+        pub fn move_rect(r: &mut Rect, dx: i64, dy: i64) -> i64 {
+            r.origin.x = r.origin.x.wrapping_add(dx);
+            r.origin.y = r.origin.y.wrapping_add(dy);
+            r.origin.x.wrapping_add(r.origin.y)
+        }
+        pub fn shift_rect(r: &Rect, dx: i64, dy: i64) -> Option<Rect> {
+            if dx == 0 && dy == 0 {
+                None
+            } else {
+                Some(Rect {
+                    origin: Point { x: r.origin.x.wrapping_add(dx), y: r.origin.y.wrapping_add(dy) },
+                    size: Point { x: r.size.x, y: r.size.y },
+                })
+            }
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir.clone(), "--verify", "--count", "8", "--namespace", "rectmod"])
+        assert rc == 0
+
+        let h_src = std.sys.Fs.read_text("${out_dir}/bindings.h") catch { _ => { assert false; return } }
+        assert h_src.contains("int64_t x0_f0, int64_t x0_f1, int64_t x0_f2, int64_t x0_f3")
+
+        let rs_src = std.sys.Fs.read_text("${out_dir}/bindings.rs") catch { _ => { assert false; return } }
+        assert rs_src.contains("-> Result<Option<(i64, i64, i64, i64)>, i32>")
+        assert rs_src.contains("x0_f0: &mut i64, x0_f1: &mut i64, x0_f2: &mut i64, x0_f3: &mut i64")
+
+        let dts_src = std.sys.Fs.read_text("${out_dir}/node/index.d.ts") catch { _ => { assert false; return } }
+        assert dts_src.contains("{ origin_x: bigint; origin_y: bigint; size_x: bigint; size_y: bigint }")
+    }
+}
