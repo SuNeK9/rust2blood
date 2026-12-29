@@ -1218,9 +1218,9 @@ priv fn is_iter_terminal(m: str) -> bool {
     match m {
         "sum" | "product" | "count" | "fold" | "rfold" | "try_fold" | "try_for_each" | "reduce"
         | "any" | "all" | "find" | "find_map" | "position" | "rposition"
-        | "min" | "max" | "min_by_key" | "max_by_key"
+        | "min" | "max" | "min_by" | "max_by" | "min_by_key" | "max_by_key"
         | "nth" | "last" | "collect" | "partition" | "unzip" | "for_each"
-        | "eq" | "ne" | "cmp" => true
+        | "eq" | "ne" | "cmp" | "lt" | "le" | "gt" | "ge" => true
         _ => false
     }
 }
@@ -4711,7 +4711,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         }
         "any" => ctx.push_line("let ${acc} = false")
         "all" => ctx.push_line("let ${acc} = true")
-        "eq" | "ne" | "cmp" => {
+        "eq" | "ne" | "cmp" | "lt" | "le" | "gt" | "ge" => {
             if chain.terminal == "eq" {
                 ctx.push_line("let ${acc} = true")
             } else if chain.terminal == "ne" {
@@ -4759,7 +4759,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                 ctx.push_line("let ${acc}_other = []")
             }
         }
-        "find" | "find_map" | "reduce" | "min" | "max" | "min_by_key" | "max_by_key" | "nth" | "last" => {
+        "find" | "find_map" | "reduce" | "min" | "max" | "min_by" | "max_by" | "min_by_key" | "max_by_key" | "nth" | "last" => {
             let el_ty = if chain.terminal != "find_map" {
                 infer_chain_elem_ty(ast, sema, ctx.locals, chain)
             } else {
@@ -4940,7 +4940,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
 
     let needs_idx = has_skip || (has_step && !direct_range_step)
     let needs_pos = chain.terminal == "position" || chain.terminal == "rposition"
-    let nested_short_circuit = has_nested_loop && (has_take || chain.terminal == "any" || chain.terminal == "all" || chain.terminal == "find" || chain.terminal == "position" || chain.terminal == "nth" || chain.terminal == "try_fold" || chain.terminal == "try_for_each" || chain.terminal == "find_map" || chain.terminal == "eq" || chain.terminal == "ne" || chain.terminal == "cmp")
+    let nested_short_circuit = has_nested_loop && (has_take || chain.terminal == "any" || chain.terminal == "all" || chain.terminal == "find" || chain.terminal == "position" || chain.terminal == "nth" || chain.terminal == "try_fold" || chain.terminal == "try_for_each" || chain.terminal == "find_map" || chain.terminal == "eq" || chain.terminal == "ne" || chain.terminal == "cmp" || chain.terminal == "lt" || chain.terminal == "le" || chain.terminal == "gt" || chain.terminal == "ge")
     let nested_done_var = ctx.fresh_tmp("ndone")
     let brk_stmt = if nested_short_circuit { "${nested_done_var} = true; break" } else { "break" }
     if nested_short_circuit {
@@ -6091,7 +6091,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             ctx.push_line("if ${acc}_idx >= ${acc}_other.len() || ${cur_elem} != ${acc}_other[${acc}_idx] { ${acc} = true; ${brk_stmt} }")
             ctx.push_line("${acc}_idx += 1")
         }
-        "cmp" => {
+        "cmp" | "lt" | "le" | "gt" | "ge" => {
             ctx.push_line("if ${acc}_idx >= ${acc}_other.len() { ${acc} = Ordering.Greater; ${brk_stmt} }")
             ctx.push_line("if ${cur_elem} < ${acc}_other[${acc}_idx] { ${acc} = Ordering.Less; ${brk_stmt} }")
             ctx.push_line("if ${cur_elem} > ${acc}_other[${acc}_idx] { ${acc} = Ordering.Greater; ${brk_stmt} }")
@@ -6117,6 +6117,33 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                     emit_binary_fn_call(mut ctx, ast, sema, cb, rp, cur_elem)
                     ctx.out.push_str(")\n")
                 }
+                ctx.indent -= 1
+                ctx.push_line("} else { ${acc} = .Some(${cur_elem}) }")
+            }
+        }
+        "min_by" | "max_by" => {
+            if chain.term_args.len == 1 && chain.term_args.start.to_u64() < ast.id_pool.len() {
+                let cb = ast.id_pool[chain.term_args.start.to_u64()]
+                let (_, _, b) = unpack_closure2(ast, cb)
+                let best = ctx.fresh_tmp("mb")
+                let ord = ctx.fresh_tmp("mbo")
+                let want_pat = if chain.terminal == "min_by" { ".Less" } else { ".Greater" }
+                ctx.push_line("if ${acc} is .Some(${best}) {")
+                ctx.indent += 1
+                if b != NO_ID {
+                    emit_closure_param_pat(mut ctx, ast, sema, cb, 0, cur_elem)
+                    emit_closure_param_pat(mut ctx, ast, sema, cb, 1, best)
+                    ctx.write_indent()
+                    ctx.out.push_str("let ${ord}: Ordering = ")
+                    emit_closure_body_expr(mut ctx, ast, sema, b, false)
+                    ctx.out.push_byte('\n')
+                } else {
+                    ctx.write_indent()
+                    ctx.out.push_str("let ${ord}: Ordering = ")
+                    emit_binary_fn_call(mut ctx, ast, sema, cb, cur_elem, best)
+                    ctx.out.push_byte('\n')
+                }
+                ctx.push_line("if ${ord} is ${want_pat} { ${acc} = .Some(${cur_elem}) }")
                 ctx.indent -= 1
                 ctx.push_line("} else { ${acc} = .Some(${cur_elem}) }")
             }
@@ -6223,7 +6250,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         ctx.push_line("if ${acc}_idx != ${acc}_other.len() { ${acc} = false }")
     } else if chain.terminal == "ne" {
         ctx.push_line("if ${acc}_idx != ${acc}_other.len() { ${acc} = true }")
-    } else if chain.terminal == "cmp" {
+    } else if chain.terminal == "cmp" || chain.terminal == "lt" || chain.terminal == "le" || chain.terminal == "gt" || chain.terminal == "ge" {
         ctx.push_line("if ${acc} is .Equal && ${acc}_idx < ${acc}_other.len() { ${acc} = Ordering.Less }")
     }
 
@@ -6239,6 +6266,14 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         } else {
             ctx.push_line("if ${try_fold_ok_var} { .Some(()) } else { .None }")
         }
+    } else if chain.terminal == "lt" {
+        ctx.push_line("${acc} is .Less")
+    } else if chain.terminal == "le" {
+        ctx.push_line("!(${acc} is .Greater)")
+    } else if chain.terminal == "gt" {
+        ctx.push_line("${acc} is .Greater")
+    } else if chain.terminal == "ge" {
+        ctx.push_line("!(${acc} is .Less)")
     } else if chain.terminal == "partition" || chain.terminal == "unzip" {
         ctx.push_line("(${acc}_a, ${acc}_b)")
     } else if chain.terminal != "for_each" {
@@ -9139,5 +9174,58 @@ test "iter wave53d nested flat_map short circuit filter_map terminals zip chain 
     assert(!out.code.contains(".filter_map("))
     provide { std.sys.Host } {
         check_iter_e2e("wave53d_nested_sc_fmt_wp", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave54d cmp lt le gt ge min_by max_by chunks windows map and sci fmt e2e" {
+    let src = """
+    pub fn iter_ord_ext(a: &[i64], b: &[i64]) -> (bool, bool, bool, bool, i64, i64) {
+        let lt = a.iter().lt(b.iter());
+        let le = a.iter().le(b.iter());
+        let gt = b.iter().gt(a.iter());
+        let ge = a.iter().ge(a.iter());
+        let mn = b.iter().min_by(|x, y| x.cmp(y)).copied().unwrap_or(0);
+        let mx = b.iter().max_by(|x, y| x.cmp(y)).copied().unwrap_or(0);
+        (lt, le, gt, ge, mn, mx)
+    }
+
+    pub fn chunks_win_map(xs: &[i64]) -> (Vec<i64>, Vec<i64>) {
+        let ce: Vec<i64> = xs.chunks_exact(2).map(|c| c[0] + c[1]).collect();
+        let w: Vec<i64> = xs.windows(3).map(|c| c[0] + c[1] + c[2]).collect();
+        (ce, w)
+    }
+
+    pub fn fmt_sci_and_dbg(x: f64, y: f64, n: i64) -> String {
+        format!("{:.2e}|{:.2E}|{:.2e}|{:.2e}|{:.2e}|{:e}|{:#?}", x, x, y, 999.9, 0.0, x, n)
+    }
+
+    #[test]
+    fn test_wave54d_runtime() {
+        let a = [1i64, 2];
+        let b = [1i64, 3, 2];
+        let r = iter_ord_ext(&a, &b);
+        assert_eq!((r.0, r.1, r.2, r.3), (true, true, true, true));
+        assert_eq!((r.4, r.5), (1, 3));
+        assert_eq!(iter_ord_ext(&b, &a).0, false);
+        assert_eq!(iter_ord_ext(&a, &a).0, false);
+        assert_eq!(iter_ord_ext(&a, &a).1, true);
+        let xs = [1i64, 2, 3, 4, 5];
+        let (ce, w) = chunks_win_map(&xs);
+        assert_eq!((ce[0], ce[1], ce.len()), (3, 7, 2));
+        assert_eq!((w[0], w[1], w[2], w.len()), (6, 9, 12, 3));
+        assert_eq!(fmt_sci_and_dbg(1234.5, 0.00456, 42), "1.23e3|1.23E3|4.56e-3|1.00e3|0.00e0|1.2345e3|42");
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(!out.code.contains(".lt("))
+    assert(!out.code.contains(".le("))
+    assert(!out.code.contains(".gt("))
+    assert(!out.code.contains(".ge("))
+    assert(!out.code.contains(".min_by("))
+    assert(!out.code.contains(".max_by("))
+    assert(!out.code.contains(".chunks_exact("))
+    assert(!out.code.contains(".windows("))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave54d_ord_by_cw_sci", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }

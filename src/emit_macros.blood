@@ -1696,6 +1696,30 @@ priv fn format_with_rust_spec(arg_str: str, arg_ty: str, spec: str) -> str {
     if s == "+" {
         return "{ let _sv = ${arg_str}; if _sv >= 0 { \"+$${_sv}\" } else { \"$${_sv}\" } }"
     }
+    if last == 'e' || last == 'E' {
+        let exp_ch = if last == 'E' { "E" } else { "e" }
+        let rest_v: view str = s[0..(s.len() - 1)]
+        let rest = rest_v.trim()
+        let has_prec = false
+        let prec: u64 = 6
+        if rest.starts_with(".") && rest.len() > 1 {
+            let pv: view str = rest[1..rest.len()]
+            let ps = pv.trim()
+            if is_fmt_digits(ps) {
+                has_prec = true
+                prec = std.num.parse_u64(ps) catch { _ => 0 }
+            }
+        }
+        let val_expr = if arg_ty == "f32" || arg_ty.starts_with("i") || arg_ty.starts_with("u") { "(${arg_str}).to_f64()" } else { arg_str.clone() }
+        let frac_code = if prec == 0 {
+            ""
+        } else if !has_prec {
+            "let _fs = \"$${_fp}\"; let _fz = \"\"; let _fpz: u64 = 0; while _fpz + _fs.len() < ${prec} { _fz.push(\"0\"); _fpz += 1 }; _fz.push(_fs); let _end = _fz.len(); while _end > 0 && _fz.byte(_end - 1) == '0' { _end -= 1 }; if _end > 0 { _fb.push_byte('.'); let _fv2: view str = _fz[0.._end]; _fb.push_str(_fv2) }; "
+        } else {
+            "let _fs = \"$${_fp}\"; let _fz = \"\"; let _fpz: u64 = 0; while _fpz + _fs.len() < ${prec} { _fz.push(\"0\"); _fpz += 1 }; _fz.push(_fs); _fb.push_byte('.'); _fb.push_str(_fz); "
+        }
+        return "{ let _fv: f64 = ${val_expr}; let _neg = _fv < 0.0; let _fa = if _neg { -_fv } else { _fv }; let _exp: i64 = 0; if _fa > 0.0 { while _fa >= 10.0 { _fa = _fa / 10.0; _exp += 1 }; while _fa < 1.0 { _fa = _fa * 10.0; _exp -= 1 } }; let _scale: f64 = 1.0; for _ in 0..${prec} { _scale = _scale * 10.0 }; let _scaled = (_fa * _scale + 0.5).to_u64(); let _sp: u64 = 1; for _ in 0..${prec} { _sp = _sp * 10 }; if _scaled >= _sp * 10 { _scaled = _scaled / 10; _exp += 1 }; let _ip = _scaled / _sp; let _fp = _scaled % _sp; let _fb = std.text.Builder.new(); if _neg { _fb.push_byte('-') }; _fb.push_u64(_ip); ${frac_code}_fb.push_str(\"${exp_ch}\"); _fb.push_i64(_exp); _fb.finish() }"
+    }
     let dot_pos = s.find(".") catch { NotFound => s.len() }
     if dot_pos < s.len() {
         let lp_v: view str = s[0..dot_pos]
