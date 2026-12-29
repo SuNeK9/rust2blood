@@ -120,6 +120,27 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
             ctx.out.push_str("assert(false)")
             return
         }
+        "try" | "r#try" => {
+            if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                ctx.out.push_byte('(')
+                emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
+                ctx.out.push_str(")?")
+            } else {
+                let inner_raw = span_str(ast.src, Span { start: body_start, end: body_end }).trim()
+                let tsrc = inner_raw.clone()
+                let ttoks = lex(tsrc)
+                let tp = Parser { toks: ttoks, pos: 0, ast: Ast.new(move tsrc), no_struct_lit: false }
+                let parsed = tp.parse_expr(0)
+                if tp.ast.parse_errors.is_empty() && parsed != NO_ID {
+                    ctx.out.push_byte('(')
+                    emit_expr(mut ctx, tp.ast, sema, parsed)
+                    ctx.out.push_str(")?")
+                } else {
+                    ctx.out.push_str("(${inner_raw.replace("::", ".")})?")
+                }
+            }
+            return
+        }
         "dbg" => {
             if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
                 ctx.out.push_str("dbg(")
@@ -1551,8 +1572,14 @@ priv fn has_top_level_semi(s: str) -> bool {
 priv fn emit_vec_macro(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, body_start: u32, body_end: u32, args: IdRange) {
     let raw = span_str(ast.src, Span { start: body_start, end: body_end })
     if args.len == 2 && (args.start + 1).to_u64() < ast.id_pool.len() && has_top_level_semi(raw) {
+        let count_id = ast.id_pool[(args.start + 1).to_u64()]
+        let c_ty = infer_expr_type(ast, sema, ctx.locals, count_id)
+        let (c_unsuf, _) = int_lit_is_unsuffixed(ast, count_id)
+        let need_u64 = !c_unsuf && (c_ty == "i8" || c_ty == "i16" || c_ty == "i32" || c_ty == "i64" || c_ty == "u8" || c_ty == "u16" || c_ty == "u32")
         ctx.out.push_str("Vec.filled(")
-        emit_expr(mut ctx, ast, sema, ast.id_pool[(args.start + 1).to_u64()])
+        if need_u64 { ctx.out.push_byte('(') }
+        emit_expr(mut ctx, ast, sema, count_id)
+        if need_u64 { ctx.out.push_str(").to_u64()") }
         ctx.out.push_str(", ")
         emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
         ctx.out.push_byte(')')

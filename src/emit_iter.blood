@@ -518,7 +518,7 @@ pub fn try_emit_iter_chain_typed(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, e
     if term == "collect" && term_turbofish.len == 1 && term_turbofish.start.to_u64() < ast.id_pool.len() {
         let tid = ast.id_pool[term_turbofish.start.to_u64()]
         let mapped = map_rust_type(ast, sema, tid)
-        if !mapped.is_empty() && mapped != "_" && !mapped.starts_with("Vec<") && !mapped.starts_with("Set<") && !mapped.starts_with("Map<") && !mapped.starts_with("Option<Vec<") && !mapped.starts_with("Result<Vec<") && mapped != "str" && mapped != "Vec" && mapped != "Set" && mapped != "Map" {
+        if !mapped.is_empty() && mapped != "_" && !mapped.starts_with("Vec<") && !mapped.starts_with("Set<") && !mapped.starts_with("Map<") && !mapped.starts_with("Option<Vec<") && !mapped.starts_with("Result<Vec<") && mapped != "Option<str>" && mapped != "Option<()>" && !mapped.starts_with("Result<str,") && !mapped.starts_with("Result<(),") && mapped != "str" && mapped != "Vec" && mapped != "Set" && mapped != "Map" {
             return false
         }
     }
@@ -4676,6 +4676,12 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
     let collect_is_map = chain.terminal == "collect" && is_collect_map_ty(collect_ty)
     let collect_is_opt_vec = chain.terminal == "collect" && collect_ty.starts_with("Option<Vec<") && collect_ty.ends_with(">>")
     let collect_is_res_vec = chain.terminal == "collect" && collect_ty.starts_with("Result<Vec<") && collect_ty.ends_with(">")
+    let collect_is_opt_str = chain.terminal == "collect" && collect_ty == "Option<str>"
+    let collect_is_res_str = chain.terminal == "collect" && collect_ty.starts_with("Result<str,") && collect_ty.ends_with(">")
+    let collect_is_opt_unit = chain.terminal == "collect" && collect_ty == "Option<()>"
+    let collect_is_res_unit = chain.terminal == "collect" && collect_ty.starts_with("Result<(),") && collect_ty.ends_with(">")
+    let collect_is_fallible_opt = collect_is_opt_vec || collect_is_opt_str || collect_is_opt_unit
+    let collect_is_fallible_res = collect_is_res_vec || collect_is_res_str || collect_is_res_unit
     let collect_inner_vec_ty = ""
     let collect_map_item_ty = ""
     if collect_is_opt_vec {
@@ -4702,14 +4708,27 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         }
         if collect_inner_vec_ty.is_empty() {
             collect_is_res_vec = false
+            collect_is_fallible_res = collect_is_res_str || collect_is_res_unit
         } else {
             let inner_el = vec_elem_ty(collect_inner_vec_ty)
             if !inner_el.is_empty() && !err_ty.is_empty() && !has_infer_placeholder(inner_el) {
                 collect_map_item_ty = "Result<${inner_el}, ${err_ty}>"
             }
         }
+    } else if collect_is_opt_str {
+        collect_map_item_ty = "Option<u32>"
+    } else if collect_is_res_str {
+        let ev: view str = collect_ty[11..(collect_ty.len() - 1)]
+        let err_ty = ev.to_owned().trim()
+        if !err_ty.is_empty() { collect_map_item_ty = "Result<u32, ${err_ty}>" }
+    } else if collect_is_opt_unit {
+        collect_map_item_ty = "Option<()>"
+    } else if collect_is_res_unit {
+        let ev: view str = collect_ty[10..(collect_ty.len() - 1)]
+        let err_ty = ev.to_owned().trim()
+        if !err_ty.is_empty() { collect_map_item_ty = "Result<(), ${err_ty}>" }
     }
-    let collect_elem_ty = if chain.terminal == "collect" && !collect_is_opt_vec && !collect_is_res_vec { vec_elem_ty(collect_ty) } else { "" }
+    let collect_elem_ty = if chain.terminal == "collect" && !collect_is_fallible_opt && !collect_is_fallible_res { vec_elem_ty(collect_ty) } else { "" }
 
     let src_unwrap = unwrap_parens_id(ast, chain.source)
     let src_is_range = (chain.src_kind is .Normal) && src_unwrap != NO_ID && src_unwrap.to_u64() < ast.exprs.len() && ast.exprs[src_unwrap.to_u64()].kind is .Range { .. }
@@ -4801,6 +4820,18 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                 ctx.push_line("let ${acc}: ${collect_inner_vec_ty} = []")
                 ctx.push_line("let ${try_fold_ok_var} = true")
                 ctx.push_line("let ${try_fold_res_var}: ${collect_ty} = .Ok([])")
+            } else if collect_is_opt_str {
+                ctx.push_line("let ${acc} = \"\"")
+                ctx.push_line("let ${try_fold_ok_var} = true")
+            } else if collect_is_res_str {
+                ctx.push_line("let ${acc} = \"\"")
+                ctx.push_line("let ${try_fold_ok_var} = true")
+                ctx.push_line("let ${try_fold_res_var}: ${collect_ty} = .Ok(\"\")")
+            } else if collect_is_opt_unit {
+                ctx.push_line("let ${try_fold_ok_var} = true")
+            } else if collect_is_res_unit {
+                ctx.push_line("let ${try_fold_ok_var} = true")
+                ctx.push_line("let ${try_fold_res_var}: ${collect_ty} = .Ok(())")
             } else if collect_is_str {
                 ctx.push_line("let ${acc} = \"\"")
             } else if collect_is_set {
@@ -5016,11 +5047,17 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             } else {
                 ctx.push_line("if ${try_fold_ok_var} { .Some(()) } else { .None }")
             }
-        } else if collect_is_opt_vec {
+        } else if collect_is_opt_vec || collect_is_opt_str {
         ctx.push_line("let ${try_fold_res_var}: ${collect_ty} = if ${try_fold_ok_var} { .Some(${acc}) } else { .None }")
         ctx.push_line(try_fold_res_var)
-    } else if collect_is_res_vec {
+    } else if collect_is_opt_unit {
+        ctx.push_line("let ${try_fold_res_var}: ${collect_ty} = if ${try_fold_ok_var} { .Some(()) } else { .None }")
+        ctx.push_line(try_fold_res_var)
+    } else if collect_is_res_vec || collect_is_res_str {
         ctx.push_line("if ${try_fold_ok_var} { ${try_fold_res_var} = .Ok(${acc}) }")
+        ctx.push_line(try_fold_res_var)
+    } else if collect_is_res_unit {
+        ctx.push_line("if ${try_fold_ok_var} { ${try_fold_res_var} = .Ok(()) }")
         ctx.push_line(try_fold_res_var)
     } else if chain.terminal == "partition" || chain.terminal == "unzip" {
             ctx.push_line("(${acc}_a, ${acc}_b)")
@@ -5107,7 +5144,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
 
     let needs_idx = has_skip || (has_step && !direct_range_step)
     let needs_pos = chain.terminal == "position" || chain.terminal == "rposition"
-    let nested_short_circuit = has_nested_loop && (has_take || collect_is_opt_vec || collect_is_res_vec || chain.terminal == "any" || chain.terminal == "all" || chain.terminal == "find" || chain.terminal == "rfind" || chain.terminal == "position" || chain.terminal == "nth" || chain.terminal == "nth_back" || chain.terminal == "try_fold" || chain.terminal == "try_rfold" || chain.terminal == "try_reduce" || chain.terminal == "try_for_each" || chain.terminal == "find_map" || chain.terminal == "eq" || chain.terminal == "eq_by" || chain.terminal == "ne" || chain.terminal == "cmp" || chain.terminal == "cmp_by" || chain.terminal == "lt" || chain.terminal == "le" || chain.terminal == "gt" || chain.terminal == "ge" || chain.terminal == "partial_cmp" || chain.terminal == "is_sorted" || chain.terminal == "is_sorted_by" || chain.terminal == "is_sorted_by_key")
+    let nested_short_circuit = has_nested_loop && (has_take || collect_is_fallible_opt || collect_is_fallible_res || chain.terminal == "any" || chain.terminal == "all" || chain.terminal == "find" || chain.terminal == "rfind" || chain.terminal == "position" || chain.terminal == "nth" || chain.terminal == "nth_back" || chain.terminal == "try_fold" || chain.terminal == "try_rfold" || chain.terminal == "try_reduce" || chain.terminal == "try_for_each" || chain.terminal == "find_map" || chain.terminal == "eq" || chain.terminal == "eq_by" || chain.terminal == "ne" || chain.terminal == "cmp" || chain.terminal == "cmp_by" || chain.terminal == "lt" || chain.terminal == "le" || chain.terminal == "gt" || chain.terminal == "ge" || chain.terminal == "partial_cmp" || chain.terminal == "is_sorted" || chain.terminal == "is_sorted_by" || chain.terminal == "is_sorted_by_key")
     let handled_take_rev = has_rev && take_before_rev && !has_skip && !has_filter_like && !has_step && !has_chain && zip_count == 0
     let handled_skip_rev = has_rev && skip_before_rev && !has_take && !has_filter_like && !has_step && !has_chain && zip_count == 0
     let zip_rev_mode = has_rev && zip_count == 1 && zip_vars.len() == 1 && !zip_is_range[0] && !has_filter_like && !has_skip && !has_take && !has_step && !has_chain && !src_is_range && (chain.src_kind is .Normal)
@@ -6066,6 +6103,18 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                 let cv = ctx.fresh_tmp("cv")
                 let ce = ctx.fresh_tmp("ce")
                 ctx.push_line("match ${cur_elem} { .Ok(${cv}) => ${acc}.push(${cv}), .Err(${ce}) => { ${try_fold_res_var} = .Err(${ce}); ${try_fold_ok_var} = false; ${brk_stmt} } }")
+            } else if collect_is_opt_str {
+                let cv = ctx.fresh_tmp("cv")
+                ctx.push_line("if ${cur_elem} is .Some(${cv}) { std.text.push_scalar(mut ${acc}, ${cv}) } else { ${try_fold_ok_var} = false; ${brk_stmt} }")
+            } else if collect_is_res_str {
+                let cv = ctx.fresh_tmp("cv")
+                let ce = ctx.fresh_tmp("ce")
+                ctx.push_line("match ${cur_elem} { .Ok(${cv}) => std.text.push_scalar(mut ${acc}, ${cv}), .Err(${ce}) => { ${try_fold_res_var} = .Err(${ce}); ${try_fold_ok_var} = false; ${brk_stmt} } }")
+            } else if collect_is_opt_unit {
+                ctx.push_line("if ${cur_elem} is .None { ${try_fold_ok_var} = false; ${brk_stmt} }")
+            } else if collect_is_res_unit {
+                let ce = ctx.fresh_tmp("ce")
+                ctx.push_line("if ${cur_elem} is .Err(${ce}) { ${try_fold_res_var} = .Err(${ce}); ${try_fold_ok_var} = false; ${brk_stmt} }")
             } else if collect_is_str {
                 if source_is_bytes && last_transform_idx < 0 {
                     ctx.push_line("std.text.push_scalar(mut ${acc}, (${cur_elem}).to_u32())")
@@ -6685,11 +6734,17 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         ctx.push_line("${acc} is .Greater")
     } else if chain.terminal == "ge" {
         ctx.push_line("!(${acc} is .Less)")
-    } else if collect_is_opt_vec {
+    } else if collect_is_opt_vec || collect_is_opt_str {
         ctx.push_line("let ${try_fold_res_var}: ${collect_ty} = if ${try_fold_ok_var} { .Some(${acc}) } else { .None }")
         ctx.push_line(try_fold_res_var)
-    } else if collect_is_res_vec {
+    } else if collect_is_opt_unit {
+        ctx.push_line("let ${try_fold_res_var}: ${collect_ty} = if ${try_fold_ok_var} { .Some(()) } else { .None }")
+        ctx.push_line(try_fold_res_var)
+    } else if collect_is_res_vec || collect_is_res_str {
         ctx.push_line("if ${try_fold_ok_var} { ${try_fold_res_var} = .Ok(${acc}) }")
+        ctx.push_line(try_fold_res_var)
+    } else if collect_is_res_unit {
+        ctx.push_line("if ${try_fold_ok_var} { ${try_fold_res_var} = .Ok(()) }")
         ctx.push_line(try_fold_res_var)
     } else if chain.terminal == "partition" || chain.terminal == "unzip" {
         ctx.push_line("(${acc}_a, ${acc}_b)")
@@ -9848,5 +9903,76 @@ test "iter wave58d fallible collect take skip rev float sum product alt0 fmt and
     assert(!out.code.contains(".product("))
     provide { std.sys.Host } {
         check_iter_e2e("wave58d_fallible_collect_de_env", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave59d fallible str unit collect partition unzip stringify macro vec filled e2e" {
+    let src = """
+    macro_rules! name_of {
+        ($$x:expr) => { stringify!($$x) };
+    }
+
+    pub fn fallible_str_and_unit(s: &str, xs: &[i64]) -> (Option<String>, Result<String, &'static str>, Option<()>, Result<(), &'static str>) {
+        let os = s.chars().map(|c| if c != 'x' { Some(c) } else { None }).collect::<Option<String>>();
+        let rs = s.chars().map(|c| if c != 'z' { Ok(c) } else { Err("bad") }).collect::<Result<String, &'static str>>();
+        let ou = xs.iter().map(|x| if *x > 0 { Some(()) } else { None }).collect::<Option<()>>();
+        let ru = xs.iter().map(|x| if *x < 10 { Ok(()) } else { Err("big") }).collect::<Result<(), &'static str>>();
+        (os, rs, ou, ru)
+    }
+
+    pub fn part_unzip_adapted(n: i64) -> ((Vec<i64>, Vec<i64>), (Vec<usize>, Vec<i64>)) {
+        let (evens, odds): (Vec<i64>, Vec<i64>) = (0..n).map(|x| x + 1).partition(|x| *x % 2 == 0);
+        let (idxs, vals): (Vec<usize>, Vec<i64>) = (0..n).filter(|x| *x % 2 == 0).enumerate().unzip();
+        ((evens, odds), (idxs, vals))
+    }
+
+    pub fn macro_str_and_vec(n: i64) -> (&'static str, Vec<i64>) {
+        let nm = name_of!(1 + 2);
+        let v = vec![7i64; n];
+        (nm, v)
+    }
+
+    fn checked_double(x: i64) -> Result<i64, &'static str> {
+        if x > 0 { Ok(x * 2) } else { Err("neg") }
+    }
+
+    pub fn try_macro_helper(x: i64) -> Result<i64, &'static str> {
+        let a = r#try!(checked_double(x));
+        Ok(a + 1)
+    }
+
+    #[test]
+    fn test_wave59d_runtime() {
+        let ok_xs = [1i64, 2, 3];
+        let r1 = fallible_str_and_unit("abc", &ok_xs);
+        assert_eq!(r1.0, Some("abc".to_string()));
+        assert_eq!(r1.1, Ok("abc".to_string()));
+        assert_eq!(r1.2, Some(()));
+        assert_eq!(r1.3, Ok(()));
+        let bad_xs = [1i64, -1, 20];
+        let r2 = fallible_str_and_unit("axz", &bad_xs);
+        assert_eq!(r2.0, None);
+        assert_eq!(r2.1, Err("bad"));
+        assert_eq!(r2.2, None);
+        assert_eq!(r2.3, Err("big"));
+        let ((ev, od), (ix, vl)) = part_unzip_adapted(5);
+        assert_eq!(ev, vec![2, 4]);
+        assert_eq!(od, vec![1, 3, 5]);
+        assert_eq!(ix, vec![0, 1, 2]);
+        assert_eq!(vl, vec![0, 2, 4]);
+        let (nm, v) = macro_str_and_vec(4);
+        assert_eq!(nm, "1 + 2");
+        assert_eq!(v, vec![7, 7, 7, 7]);
+        assert_eq!(try_macro_helper(5), Ok(11));
+        assert_eq!(try_macro_helper(-1), Err("neg"));
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(out.code.contains("\"1 + 2\""))
+    assert(out.code.contains("Vec.filled("))
+    assert(!out.code.contains(".partition("))
+    assert(!out.code.contains(".unzip("))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave59d_fallible_str_unit_part_vec", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }
