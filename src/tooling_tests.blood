@@ -2562,3 +2562,29 @@ test "wave 32c target-scoped cargo dependencies and dev-dependencies parsing" {
     let missing = ws_parse_unavailable_features(toml, Set.new<str>())
     assert missing.contains("extra")
 }
+
+test "e2e wave 33b cross-file mut call arg rewrite" {
+    let mp = Map.new<str, Vec<u64>>()
+    ws_collect_fn_mut_params("pub fn write_integer(mut out: [u8], pos: u64, val: u64) {\n}\npub fn fill(src: [u8], mut dst: [u8]) {\n}\n", mut mp)
+    assert mp.contains("write_integer")
+    assert mp.contains("fill")
+    let rw = ws_rewrite_fn_mut_call_args("write_integer(buf, 0, val)\nfill(src, dst)\nfill(src, mut dst)\n", mp)
+    assert rw.contains("write_integer(mut buf, 0, val)")
+    assert rw.contains("fill(src, mut dst)")
+    assert !rw.contains("mut mut ")
+
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave33b_mut_call"
+        let in_dir = "${base}/pkg"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all("${in_dir}/src") catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[package]\nname = \"mutcall\"\nedition = \"2021\"\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/writer.rs", "pub fn write_one(out: &mut [u8], v: u8) { out[0] = v; }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/lib.rs", "pub mod writer;\npub fn run() -> u8 { let mut buf = [0u8; 4]; writer::write_one(&mut buf, 9); buf[0] }\n") catch { _ => {} }
+        let rep = run_workspace(in_dir, out_dir, WorkspaceOptions {
+            namespace_name: "mutcall",
+            check: true,
+        }) catch { _ => { assert false; return } }
+        assert rep.check_ok
+    }
+}
