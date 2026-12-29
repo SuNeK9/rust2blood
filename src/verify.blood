@@ -884,6 +884,54 @@ priv fn emit_verify_main_body(
                 let aty = f.args[j].ty
                 let osz = f.args[j].orig_size
                 let lit = sample_literal_for(aty, s, opts.edges, mut rng)
+                if osz.starts_with("opt_struct:") && f.args[j].struct_fields.len() > 0 {
+                    let sfs = f.args[j].struct_fields
+                    let sname_v: view str = osz[11..osz.len()]
+                    let sname = sname_v.to_owned()
+                    if s % 3 == 0 {
+                        orig_args.push_str("None")
+                        bind_args.push_str("None")
+                    } else {
+                        let leaf_exprs: Vec<str> = []
+                        let b_buf = std.bytes.Bytes.with_capacity(48)
+                        if sfs.len() > 1 { b_buf.push_byte('(') }
+                        for fi in 0..sfs.len() {
+                            if fi > 0 { b_buf.push_str(", ") }
+                            if sfs[fi].orig_ty.starts_with("enum:") && sfs[fi].enum_variants.len() > 0 {
+                                let evs = sfs[fi].enum_variants
+                                let ename_v: view str = sfs[fi].orig_ty[5..sfs[fi].orig_ty.len()]
+                                let idx = (s + fi) % evs.len()
+                                leaf_exprs.push("original::${ename_v.to_owned()}::${evs[idx]}")
+                                b_buf.push_str("${idx}u32")
+                            } else {
+                                let lit_f = sample_literal_for(sfs[fi].ty, s + fi, opts.edges, mut rng)
+                                if sfs[fi].orig_ty == "usize" || sfs[fi].orig_ty == "isize" {
+                                    leaf_exprs.push("(${lit_f}) as ${sfs[fi].orig_ty}")
+                                } else {
+                                    leaf_exprs.push(lit_f.clone())
+                                }
+                                b_buf.push_str(lit_f)
+                            }
+                        }
+                        if sfs.len() > 1 { b_buf.push_byte(')') }
+                        orig_args.push_str("Some(${verify_rust_struct_ctor(sname, sfs, leaf_exprs, false, false)})")
+                        bind_args.push_str("Some(${verify_bytes_str(move b_buf)})")
+                    }
+                    continue
+                }
+                if osz.starts_with("opt_enum:") && f.args[j].enum_variants.len() > 0 {
+                    let evs = f.args[j].enum_variants
+                    let ename_v: view str = osz[9..osz.len()]
+                    if s % 3 == 0 {
+                        orig_args.push_str("None")
+                        bind_args.push_str("None")
+                    } else {
+                        let idx = s % evs.len()
+                        orig_args.push_str("Some(original::${ename_v.to_owned()}::${evs[idx]})")
+                        bind_args.push_str("Some(${idx}u32)")
+                    }
+                    continue
+                }
                 if f.args[j].struct_fields.len() > 0 {
                     let sfs = f.args[j].struct_fields
                     let is_ref_s = osz.starts_with("ref_struct:")

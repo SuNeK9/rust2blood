@@ -3907,3 +3907,48 @@ test "e2e wave 62b bridge verify Option<&str> and Option<String> params" {
         assert dts_src.contains("x0: string | null")
     }
 }
+
+test "e2e wave 63b bridge verify Option<UnitEnum> and Option<Struct> params" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave63b_opt_enum_struct_param"
+        let src_path = "${base}/oes.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        pub enum Mode { Fast, Balanced, Strict }
+        pub struct Point {
+            pub x: i64,
+            pub y: i64,
+        }
+        pub fn mode_code(m: Option<Mode>) -> i32 {
+            match m {
+                Some(Mode::Fast) => 1,
+                Some(Mode::Balanced) => 2,
+                Some(Mode::Strict) => 3,
+                None => 0,
+            }
+        }
+        pub fn opt_point_sum(p: Option<Point>) -> i64 {
+            match p {
+                Some(pt) => pt.x.wrapping_add(pt.y),
+                None => -1,
+            }
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir.clone(), "--verify", "--count", "8", "--namespace", "oesmod"])
+        assert rc == 0
+
+        let h_src = std.sys.Fs.read_text("${out_dir}/bindings.h") catch { _ => { assert false; return } }
+        assert h_src.contains("uint8_t x0_has, int64_t x0_f0, int64_t x0_f1")
+
+        let rs_src = std.sys.Fs.read_text("${out_dir}/bindings.rs") catch { _ => { assert false; return } }
+        assert rs_src.contains("x0: Option<(i64, i64)>")
+
+        let go_src = std.sys.Fs.read_text("${out_dir}/bindings.go") catch { _ => { assert false; return } }
+        assert go_src.contains("x0_has bool, x0_f0 int64, x0_f1 int64")
+
+        let dts_src = std.sys.Fs.read_text("${out_dir}/node/index.d.ts") catch { _ => { assert false; return } }
+        assert dts_src.contains("{ x: bigint; y: bigint } | null")
+    }
+}
