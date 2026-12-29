@@ -2830,3 +2830,59 @@ test "e2e wave 40b bridge verify option params char return and dev-dep test stri
         assert napi_src.contains("x0_val")
     }
 }
+
+test "e2e wave 42b bridge verify tuple2 scalar return" {
+    assert parse_abi_return_type("(i64, i64)") == "(i64, i64)"
+    assert parse_abi_return_type("(usize, usize)") == "(u64, u64)"
+    assert parse_abi_return_type("(i32, bool)") == "(i32, bool)"
+    assert parse_abi_return_type("(i32, i32, i32)") == ""
+    assert is_abi_return("(i32, bool)")
+
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave42b_tuple2_verify"
+        let src_path = "${base}/tup2.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        pub fn div_rem(a: i64, b: i64) -> (i64, i64) {
+            if b == 0 {
+                (0, a)
+            } else {
+                (a / b, a % b)
+            }
+        }
+        pub fn minmax_usize(a: usize, b: usize) -> (usize, usize) {
+            if a <= b { (a, b) } else { (b, a) }
+        }
+        pub fn abs_flag(x: i32) -> (i32, bool) {
+            if x == i32::MIN { (i32::MIN, true) } else if x < 0 { (-x, true) } else { (x, false) }
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir.clone(), "--verify", "--count", "8", "--namespace", "tup2mod"])
+        assert rc == 0
+
+        let h_src = std.sys.Fs.read_text("${out_dir}/bindings.h") catch { _ => { assert false; return } }
+        assert h_src.contains("extern uint8_t ba_div_rem(int64_t x0, int64_t x1, int64_t *out_0_ptr, size_t out_0_len, int64_t *out_1_ptr, size_t out_1_len);")
+        assert h_src.contains("bool *out_1_ptr, size_t out_1_len);")
+
+        let rs_src = std.sys.Fs.read_text("${out_dir}/bindings.rs") catch { _ => { assert false; return } }
+        assert rs_src.contains("-> Result<(i64, i64), i32>")
+        assert rs_src.contains("-> Result<(i32, bool), i32>")
+
+        let py_src = std.sys.Fs.read_text("${out_dir}/bindings.py") catch { _ => { assert false; return } }
+        assert py_src.contains("return (_out_0[0], _out_1[0])")
+
+        let go_src = std.sys.Fs.read_text("${out_dir}/bindings.go") catch { _ => { assert false; return } }
+        assert go_src.contains("(int64,int64,error)")
+        assert go_src.contains("(int32,bool,error)")
+
+        let napi_src = std.sys.Fs.read_text("${out_dir}/node/addon.c") catch { _ => { assert false; return } }
+        assert napi_src.contains("napi_create_array_with_length(env,2,&result)")
+        assert napi_src.contains("napi_get_boolean(env,out1!=0,&el1)")
+
+        let dts_src = std.sys.Fs.read_text("${out_dir}/node/index.d.ts") catch { _ => { assert false; return } }
+        assert dts_src.contains("[bigint, bigint]")
+        assert dts_src.contains("[number, boolean]")
+    }
+}
