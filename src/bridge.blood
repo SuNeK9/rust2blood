@@ -1068,6 +1068,237 @@ priv fn push_enum_from_tag_match(mut out: std.bytes.Bytes, expr: str, ename: str
     out.push_str(" })")
 }
 
+priv fn is_tenum_tag(s: str) -> bool {
+    s.starts_with("tenum:")
+}
+
+priv fn tenum_zero_blood(ty: str) -> str {
+    if ty == "bool" { "false" } else if ty == "f32" || ty == "f64" { "0.0" } else { "0" }
+}
+
+priv fn parse_tagged_enums(src: str) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    let cleaned = strip_comments(src)
+    let lines = cleaned.lines()
+    let i: u64 = 0
+    let depth: i64 = 0
+    while i < lines.len() {
+        let t = lines[i].trim()
+        if depth == 0 && t.starts_with("pub enum ") && !t.contains("<") {
+            let after_v: view str = t[9..t.len()]
+            let after = after_v.trim()
+            let bp = after.find("{") catch { NotFound { .. } => after.len() }
+            if bp > 0 {
+                let nm_v: view str = after[0..bp]
+                let nm = nm_v.trim()
+                if bridge_is_valid_type_id(nm) {
+                    let acc = std.bytes.Bytes.with_capacity(96)
+                    acc.push_str(after)
+                    let cur = after.clone()
+                    while !cur.contains("}") && i + 1 < lines.len() {
+                        let prev_end = if cur.len() > 0 { cur.byte(cur.len() - 1) } else { 0 }
+                        i += 1
+                        cur = lines[i].trim()
+                        let next_start = if cur.len() > 0 { cur.byte(0) } else { 0 }
+                        let need_sep = prev_end != 0 && prev_end != ',' && prev_end != ';' && prev_end != '{' && prev_end != '(' && next_start != 0 && next_start != '}' && next_start != ')' && next_start != ',' && next_start != ';'
+                        acc.push_byte(if need_sep { ';' } else { ' ' })
+                        acc.push_str(cur)
+                    }
+                    let full = bridge_bytes_str(move acc)
+                    let ob = full.find("{") catch { NotFound { .. } => full.len() }
+                    let cb = full.find("}") catch { NotFound { .. } => full.len() }
+                    if ob < cb && cb < full.len() {
+                        let body_v: view str = full[(ob + 1)..cb]
+                        let body = body_v.to_owned()
+                        if body.contains("(") && !body.contains("{") && !body.contains("=") {
+                            let vparts: Vec<str> = []
+                            let start: u64 = 0
+                            let pdepth: i64 = 0
+                            for bi in 0..body.len() {
+                                let ch = body.byte(bi)
+                                if ch == '(' { pdepth += 1 }
+                                else if ch == ')' { pdepth -= 1 }
+                                else if (ch == ',' || ch == ';') && pdepth == 0 {
+                                    let pv: view str = body[start..bi]
+                                    vparts.push(pv.trim())
+                                    start = bi + 1
+                                }
+                            }
+                            if start < body.len() {
+                                let pv: view str = body[start..body.len()]
+                                vparts.push(pv.trim())
+                            }
+                            let spec_buf = std.bytes.Bytes.with_capacity(96)
+                            spec_buf.push_str("tenum:${nm}|")
+                            let ok = true
+                            let vcount: u64 = 0
+                            let total_slots: u64 = 0
+                            for pi in 0..vparts.len() {
+                                let vt = vparts[pi].trim()
+                                if vt.is_empty() { continue }
+                                if vcount > 0 { spec_buf.push_byte(';') }
+                                let lp = vt.find("(") catch { NotFound { .. } => vt.len() }
+                                if lp == vt.len() {
+                                    if !bridge_is_valid_type_id(vt) { ok = false; break }
+                                    spec_buf.push_str("${vt}:")
+                                    vcount += 1
+                                } else {
+                                    let rp = vt.find(")") catch { NotFound { .. } => { ok = false; break } }
+                                    if rp + 1 != vt.len() || rp <= lp { ok = false; break }
+                                    let vn_v: view str = vt[0..lp]
+                                    let vn = vn_v.trim()
+                                    if !bridge_is_valid_type_id(vn) { ok = false; break }
+                                    spec_buf.push_str("${vn}:")
+                                    let fbody_v: view str = vt[(lp + 1)..rp]
+                                    let fbody = fbody_v.trim()
+                                    let fparts = split_bridge_params(fbody)
+                                    let fcount: u64 = 0
+                                    for fi in 0..fparts.len() {
+                                        let fraw = normalize_spaces(fparts[fi])
+                                        if fraw.is_empty() { continue }
+                                        let fabi = normalize_abi_scalar_or_size(fraw)
+                                        if fabi.is_empty() { ok = false; break }
+                                        if fcount > 0 { spec_buf.push_byte(',') }
+                                        spec_buf.push_str(fraw)
+                                        fcount += 1
+                                        total_slots += 1
+                                    }
+                                    if !ok || total_slots > 8 { ok = false; break }
+                                    vcount += 1
+                                }
+                            }
+                            if ok && vcount > 0 && total_slots > 0 {
+                                out.insert(nm, bridge_bytes_str(move spec_buf))
+                            }
+                        }
+                    }
+                    i += 1
+                    continue
+                }
+            }
+        }
+        depth += count_line_brace_delta(t)
+        if depth < 0 { depth = 0 }
+        i += 1
+    }
+    out
+}
+
+priv fn build_tenum_struct_fields(spec: str) -> Vec<BridgeStructField> {
+    let out: Vec<BridgeStructField> = []
+    let bar = spec.find("|") catch { NotFound { .. } => return out }
+    if bar + 1 >= spec.len() { return out }
+    let body_v: view str = spec[(bar + 1)..spec.len()]
+    let body = body_v.to_owned()
+    out.push(BridgeStructField { name: "tag", ty: "u32", orig_ty: "tenum_tag", is_tuple: false })
+    let vars = body.split(";")
+    for vi in 0..vars.len() {
+        let vt = vars[vi]
+        let col = vt.find(":") catch { NotFound { .. } => continue }
+        if col + 1 >= vt.len() { continue }
+        let fs_v: view str = vt[(col + 1)..vt.len()]
+        let fs_s = fs_v.to_owned()
+        let fparts = fs_s.split(",")
+        for fi in 0..fparts.len() {
+            let fraw = fparts[fi].trim()
+            if fraw.is_empty() { continue }
+            let fabi = normalize_abi_scalar_or_size(fraw)
+            if fabi.is_empty() { return [] }
+            let oty = if fraw == "usize" || fraw == "isize" { fraw } else { "" }
+            out.push(BridgeStructField { name: "v${vi}_${fi}", ty: fabi, orig_ty: oty, is_tuple: false })
+        }
+    }
+    out
+}
+
+priv fn push_blood_tenum_from_slots(mut out: std.bytes.Bytes, spec: str, arg_i: u64) {
+    let bar = spec.find("|") catch { NotFound { .. } => return }
+    let ename_v: view str = spec[6..bar]
+    let ename = ename_v.to_owned()
+    let body_v: view str = spec[(bar + 1)..spec.len()]
+    let body = body_v.to_owned()
+    let vars = body.split(";")
+    out.push_str("(match x${arg_i}_f0 { ")
+    let slot: u64 = 1
+    for vi in 0..vars.len() {
+        if vi > 0 { out.push_str(", ") }
+        if vi + 1 == vars.len() {
+            out.push_str("_ => ")
+        } else {
+            out.push_u64(vi)
+            out.push_str(" => ")
+        }
+        let vt = vars[vi]
+        let col = vt.find(":") catch { NotFound { .. } => continue }
+        let vn_v: view str = vt[0..col]
+        let vn = vn_v.to_owned()
+        out.push_str("${ename}.${vn}")
+        if col + 1 < vt.len() {
+            let fs_v: view str = vt[(col + 1)..vt.len()]
+            let fs_s = fs_v.to_owned()
+            let fparts = fs_s.split(",")
+            out.push_byte('(')
+            let cnt: u64 = 0
+            for fi in 0..fparts.len() {
+                let fraw = fparts[fi].trim()
+                if fraw.is_empty() { continue }
+                if cnt > 0 { out.push_str(", ") }
+                out.push_str("x${arg_i}_f${slot}")
+                slot += 1
+                cnt += 1
+            }
+            out.push_byte(')')
+        }
+    }
+    out.push_str(" })")
+}
+
+priv fn push_blood_tenum_to_slots(mut out: std.bytes.Bytes, spec: str, sfs: Vec<BridgeStructField>, call_str: str) {
+    let bar = spec.find("|") catch { NotFound { .. } => return }
+    let body_v: view str = spec[(bar + 1)..spec.len()]
+    let body = body_v.to_owned()
+    let vars = body.split(";")
+    out.push_str("match ${call_str} {\n")
+    let slot: u64 = 1
+    for vi in 0..vars.len() {
+        let vt = vars[vi]
+        let col = vt.find(":") catch { NotFound { .. } => continue }
+        let vn_v: view str = vt[0..col]
+        let vn = vn_v.to_owned()
+        let v_start = slot
+        let v_cnt: u64 = 0
+        out.push_str("        .${vn}")
+        if col + 1 < vt.len() {
+            let fs_v: view str = vt[(col + 1)..vt.len()]
+            let fs_s = fs_v.to_owned()
+            let fparts = fs_s.split(",")
+            out.push_byte('(')
+            for fi in 0..fparts.len() {
+                let fraw = fparts[fi].trim()
+                if fraw.is_empty() { continue }
+                if v_cnt > 0 { out.push_str(", ") }
+                out.push_str("_p${v_cnt}")
+                v_cnt += 1
+                slot += 1
+            }
+            out.push_byte(')')
+        }
+        out.push_str(" => {\n")
+        out.push_str("            if out_0.len() > 0 { out_0[0] = ${vi} }\n")
+        for si in 1..sfs.len() {
+            out.push_str("            if out_${si}.len() > 0 { out_${si}[0] = ")
+            if si >= v_start && si < v_start + v_cnt {
+                out.push_str("_p${si - v_start}")
+            } else {
+                out.push_str(tenum_zero_blood(sfs[si].ty))
+            }
+            out.push_str(" }\n")
+        }
+        out.push_str("            1\n        }\n")
+    }
+    out.push_str("    }")
+}
+
 priv fn push_struct_field_to_blood(mut out: std.bytes.Bytes, sf: BridgeStructField, expr: str) {
     if sf.orig_ty.starts_with("enum:") && sf.enum_variants.len() > 0 {
         let ev: view str = sf.orig_ty[5..sf.orig_ty.len()]
@@ -2046,7 +2277,7 @@ priv fn has_enum_slice_arg(f: BridgeFn) -> bool {
     false
 }
 
-priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str, enums: Map<str, Vec<str>>, structs: Map<str, Vec<BridgeStructField>>) -> BridgeArg fails { BridgeError } {
+priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str, enums: Map<str, Vec<str>>, structs: Map<str, Vec<BridgeStructField>>, tenums: Map<str, str>) -> BridgeArg fails { BridgeError } {
     let trimmed = raw.trim()
     let colon_pos: u64 = trimmed.find(":") catch {
         NotFound { .. } => fail BridgeError { message: "${fn_name}: invalid argument '$trimmed'" }
@@ -2087,6 +2318,13 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str, enums: Map<str
             for ei in 0..evs.len() { enum_vs.push(evs[ei].clone()) }
             orig_size = "ref_enum:${ref_inner}"
             ty = "u32"
+        } else if tenums.get_view(rnorm) is .Some(tspec) {
+            let tfs = build_tenum_struct_fields(tspec)
+            if tfs.len() >= 2 {
+                struct_fs = move tfs
+                orig_size = tspec.to_owned()
+                ty = "struct:${rnorm}"
+            }
         } else if structs.get_view(rnorm) is .Some(sfs) {
             for si in 0..sfs.len() { struct_fs.push(sfs[si].clone()) }
             orig_size = "struct:${rnorm}"
@@ -2367,6 +2605,13 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str, enums: Map<str
             for ei in 0..evs.len() { enum_vs.push(evs[ei].clone()) }
             orig_size = if is_mut { "mut_enum:${norm}" } else { "enum:${norm}" }
             ty = if is_mut { "mut [u32]" } else { "u32" }
+        } else if tenums.get_view(norm) is .Some(tspec) {
+            let tfs = build_tenum_struct_fields(tspec)
+            if tfs.len() >= 2 {
+                struct_fs = move tfs
+                orig_size = tspec.to_owned()
+                ty = "struct:${norm}"
+            }
         } else if structs.get_view(norm) is .Some(sfs) {
             for si in 0..sfs.len() { struct_fs.push(sfs[si].clone()) }
             orig_size = if is_mut { "mut_struct:${norm}" } else { "struct:${norm}" }
@@ -2632,7 +2877,7 @@ priv fn parse_res_err_ty(err_raw_in: str, enums: Map<str, Vec<str>>) -> (str, st
     ("", "", [])
 }
 
-priv fn parse_pub_fn_line_impl(line: str, is_rust: bool, enums: Map<str, Vec<str>>, structs: Map<str, Vec<BridgeStructField>>, impl_struct_in: str) -> Option<BridgeFn> fails { BridgeError } {
+priv fn parse_pub_fn_line_impl(line: str, is_rust: bool, enums: Map<str, Vec<str>>, structs: Map<str, Vec<BridgeStructField>>, tenums: Map<str, str>, impl_struct_in: str) -> Option<BridgeFn> fails { BridgeError } {
     let trimmed = line.trim()
     let after_kw_s: str = ""
     if trimmed.starts_with("pub fn ") {
@@ -2878,6 +3123,13 @@ priv fn parse_pub_fn_line_impl(line: str, is_rust: bool, enums: Map<str, Vec<str
             orig_ret = "res_enum:${ename}${es_sfx}"
             ret_ty = "Result<u32, ${es_ty}>"
         }
+    } else if tenums.get_view(ret_norm) is .Some(tspec) {
+        let tfs = build_tenum_struct_fields(tspec)
+        if tfs.len() >= 2 {
+            ret_struct_fs = move tfs
+            orig_ret = tspec.to_owned()
+            ret_ty = "struct:${ret_norm}"
+        }
     } else if structs.get_view(ret_norm) is .Some(sfs) {
         for si in 0..sfs.len() { ret_struct_fs.push(sfs[si].clone()) }
         orig_ret = "struct:${ret_norm}"
@@ -2982,7 +3234,7 @@ priv fn parse_pub_fn_line_impl(line: str, is_rust: bool, enums: Map<str, Vec<str
                         p = bridge_replace_self_ty(p, impl_struct)
                     }
                 }
-                let parsed = parse_single_param(p, is_rust, fn_name, enums, structs) catch {
+                let parsed = parse_single_param(p, is_rust, fn_name, enums, structs, tenums) catch {
                     BridgeError { .. } => return .None
                 }
                 for j in 0..args.len() {
@@ -2999,6 +3251,7 @@ priv fn parse_pub_fn_line_impl(line: str, is_rust: bool, enums: Map<str, Vec<str
 
 pub fn parse_bridge_signatures(src: str, is_rust: bool) -> Vec<BridgeFn> fails { BridgeError } {
     let enums = parse_unit_enums(src)
+    let tenums = parse_tagged_enums(src)
     let structs = parse_flat_structs_with_enums(src, enums)
     let cleaned = strip_comments(src)
     let lines = cleaned.lines()
@@ -3054,7 +3307,7 @@ pub fn parse_bridge_signatures(src: str, is_rust: bool) -> Vec<BridgeFn> fails {
                 depth += count_line_brace_delta(joined)
                 if depth < 0 { depth = 0 }
                 let impl_arg = if in_impl_body { cur_impl.clone() } else { "" }
-                if parse_pub_fn_line_impl(joined, is_rust, enums, structs, impl_arg)? is .Some(sig) {
+                if parse_pub_fn_line_impl(joined, is_rust, enums, structs, tenums, impl_arg)? is .Some(sig) {
                     if bridge_has_fn_name(fns, sig.name) {
                         fail BridgeError { message: "${sig.name}: duplicate function" }
                     }
@@ -3509,6 +3762,8 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
                 call_buf.push_str("(x${i}_f0, x${i}_f1)")
             } else if is_mut_struct_arg(f.args[i]) {
                 call_buf.push_str("mut _ms${i}")
+            } else if is_tenum_tag(f.args[i].orig_size) {
+                push_blood_tenum_from_slots(mut call_buf, f.args[i].orig_size, i)
             } else if f.args[i].struct_fields.len() > 0 {
                 let off: u64 = if f.args[i].orig_size.starts_with("ref_struct:") { 11 } else { 7 }
                 let sname_v: view str = f.args[i].orig_size[off..f.args[i].orig_size.len()]
@@ -3732,6 +3987,8 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
                 } else {
                     out.push_str("        .Err(e) => {\n            if out_err.len() > 0 { out_err[0] = e }\n            0\n        }\n    }")
                 }
+            } else if is_tenum_tag(f.orig_ret) {
+                push_blood_tenum_to_slots(mut out, f.orig_ret, f.ret_struct_fields, call_str)
             } else {
                 out.push_str("let _s = ${call_str}\n")
                 for fi in 0..f.ret_struct_fields.len() {

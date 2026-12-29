@@ -5081,3 +5081,45 @@ test "e2e wave 83b bridge verify string HashSet/BTreeSet and HashMap/BTreeMap<St
         assert dts_src.contains("export function make_ss_map(x0: number): Array<[string, string]>;")
     }
 }
+
+test "e2e wave 84b bridge verify tagged payload enum params and returns" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave84b_tenum"
+        let src_path = "${base}/shape.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        pub enum Shape {
+            Point,
+            Circle(f64),
+            Rect(f64, f64),
+        }
+        pub fn area(s: Shape) -> f64 {
+            match s {
+                Shape::Point => 0.0,
+                Shape::Circle(r) => 3.14 * r * r,
+                Shape::Rect(w, h) => w * h,
+            }
+        }
+        pub fn make_shape(k: u32, x: f64) -> Shape {
+            if k % 3 == 0 { Shape::Point }
+            else if k % 3 == 1 { Shape::Circle(x) }
+            else { Shape::Rect(x, x + 1.0) }
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir.clone(), "--verify", "--count", "9", "--namespace", "shapemod"])
+        assert rc == 0
+
+        let rs_src = std.sys.Fs.read_text("${out_dir}/bindings.rs") catch { _ => { assert false; return } }
+        assert rs_src.contains("pub fn area(x0_f0: u32, x0_f1: f64, x0_f2: f64, x0_f3: f64) -> Result<f64, i32>")
+        assert rs_src.contains("pub fn make_shape(x0: u32, x1: f64) -> Result<(u32, f64, f64, f64), i32>")
+
+        let h_src = std.sys.Fs.read_text("${out_dir}/bindings.h") catch { _ => { assert false; return } }
+        assert h_src.contains("extern double ba_area(uint32_t x0_f0, double x0_f1, double x0_f2, double x0_f3);")
+        assert h_src.contains("uint32_t *out_0_ptr, size_t out_0_len, double *out_1_ptr, size_t out_1_len, double *out_2_ptr, size_t out_2_len, double *out_3_ptr, size_t out_3_len")
+
+        let dts_src = std.sys.Fs.read_text("${out_dir}/node/index.d.ts") catch { _ => { assert false; return } }
+        assert dts_src.contains("{ tag: number; v1_0: number; v2_0: number; v2_1: number }")
+    }
+}
