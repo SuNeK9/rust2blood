@@ -214,7 +214,7 @@ priv fn is_iter_chain_expr(ast: Ast, expr_id: u32) -> bool {
                 let m = span_str(ast.src, msp)
                 return match m {
                     "iter" | "into_iter" | "iter_mut" | "bytes" | "chars" | "encode_utf16" | "char_indices"
-                    | "lines" | "split" | "split_inclusive" | "split_terminator" | "splitn" | "rsplit" | "rsplitn" | "split_whitespace" | "split_ascii_whitespace" | "matches" | "match_indices" | "rmatches" | "rmatch_indices" | "chunks" | "chunks_mut" | "chunks_exact" | "chunks_exact_mut" | "array_chunks" | "rchunks" | "rchunks_exact" | "windows" | "array_windows" | "chunk_by" | "chunk_by_mut" | "drain" | "extract_if" | "splice"
+                    | "lines" | "split" | "split_inclusive" | "split_terminator" | "splitn" | "rsplit" | "rsplitn" | "split_whitespace" | "split_ascii_whitespace" | "matches" | "match_indices" | "rmatches" | "rmatch_indices" | "chunks" | "chunks_mut" | "chunks_exact" | "chunks_exact_mut" | "array_chunks" | "rchunks" | "rchunks_mut" | "rchunks_exact" | "rchunks_exact_mut" | "windows" | "array_windows" | "chunk_by" | "chunk_by_mut" | "drain" | "extract_if" | "splice"
                     | "keys" | "into_keys" | "values" | "into_values"
                     | "copied" | "cloned" | "by_ref" | "fuse"
                     | "filter" | "filter_map" | "map_while" | "flat_map" | "flatten" | "scan" | "inspect" | "map" | "enumerate"
@@ -842,12 +842,12 @@ priv fn collect_iter_chain(ast: Ast, start_expr: u32) -> (bool, u32, IterSrcKind
                     src_kind = .Chunks { size: NO_ID, exact: true, size_span: turbofish_const_size_span(ast, mtf) }
                     found_source = true
                     break
-                } else if m == "rchunks" && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
+                } else if (m == "rchunks" || m == "rchunks_mut") && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
                     source_expr = next_recv
                     src_kind = .RChunks { size: ast.id_pool[margs.start.to_u64()], exact: false }
                     found_source = true
                     break
-                } else if m == "rchunks_exact" && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
+                } else if (m == "rchunks_exact" || m == "rchunks_exact_mut") && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
                     source_expr = next_recv
                     src_kind = .RChunks { size: ast.id_pool[margs.start.to_u64()], exact: true }
                     found_source = true
@@ -2720,7 +2720,7 @@ pub fn try_emit_chunks_exact_let(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, p
         return false
     }
     let cm = span_str(ast.src, method)
-    if (cm != "chunks_exact" && cm != "chunks_exact_mut" && cm != "rchunks_exact") || args.len != 1 || args.start.to_u64() >= ast.id_pool.len() {
+    if (cm != "chunks_exact" && cm != "chunks_exact_mut" && cm != "rchunks_exact" && cm != "rchunks_exact_mut") || args.len != 1 || args.start.to_u64() >= ast.id_pool.len() {
         return false
     }
     let sz_expr = ast.id_pool[args.start.to_u64()]
@@ -2734,7 +2734,7 @@ pub fn try_emit_chunks_exact_let(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, p
     ctx.out.push_str("let ${sz_var}: u64 = ")
     emit_expr(mut ctx, ast, sema, sz_expr)
     ctx.out.push_byte('\n')
-    let tag = if cm == "rchunks_exact" { "__rce__:" } else { "__ce__:" }
+    let tag = if cm == "rchunks_exact" || cm == "rchunks_exact_mut" { "__rce__:" } else { "__ce__:" }
     ctx.locals.insert(var_raw.clone(), "${tag}${sz_var}")
     true
 }
@@ -2764,14 +2764,14 @@ pub fn try_emit_chunks_exact_remainder(mut ctx: EmitCtx, ast: Ast, sema: SemaRes
     }
     if ast.exprs[r.to_u64()].kind is .MethodCall { receiver: cr, method: cm, turbofish: ctf, args } {
         let mn = span_str(ast.src, cm)
-        if (mn == "chunks_exact" || mn == "chunks_exact_mut" || mn == "rchunks_exact") && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+        if (mn == "chunks_exact" || mn == "chunks_exact_mut" || mn == "rchunks_exact" || mn == "rchunks_exact_mut") && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
             let cv = ctx.fresh_tmp("cer")
             let sv = ctx.fresh_tmp("ces")
             ctx.out.push_str("{ let ${cv} = ")
             emit_expr(mut ctx, ast, sema, cr)
             ctx.out.push_str("; let ${sv}: u64 = ")
             emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
-            if mn == "rchunks_exact" {
+            if mn == "rchunks_exact" || mn == "rchunks_exact_mut" {
                 ctx.out.push_str("; ${cv}[0..(${cv}.len() % ${sv})] }")
             } else {
                 ctx.out.push_str("; ${cv}[(${cv}.len() - (${cv}.len() % ${sv}))..${cv}.len()] }")
@@ -3260,13 +3260,15 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                 src_expr = receiver
                 matched_any = true
                 break
-            } else if m == "rchunks" && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+            } else if (m == "rchunks" || m == "rchunks_mut") && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
                 src_kind = .RChunks { size: ast.id_pool[args.start.to_u64()], exact: false }
+                is_chunks_mut = m == "rchunks_mut"
                 src_expr = receiver
                 matched_any = true
                 break
-            } else if m == "rchunks_exact" && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+            } else if (m == "rchunks_exact" || m == "rchunks_exact_mut") && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
                 src_kind = .RChunks { size: ast.id_pool[args.start.to_u64()], exact: true }
+                is_chunks_mut = m == "rchunks_exact_mut"
                 src_expr = receiver
                 matched_any = true
                 break
@@ -4580,14 +4582,25 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
             }
         }
         .RChunks { size, exact } => {
+            let single_enum = has_enum && for_stages_rev.len() == 1 && for_stages_rev[0] is .Enumerate
+            let wb_pat_id = if !has_enum && !has_zip {
+                pat
+            } else if single_enum && !has_zip && pat != NO_ID && pat.to_u64() < ast.pats.len() && ast.pats[pat.to_u64()].kind is .Tuple { elems: e_p } && e_p.len == 2 && (e_p.start + 1).to_u64() < ast.id_pool.len() {
+                ast.id_pool[(e_p.start + 1).to_u64()]
+            } else {
+                NO_ID
+            }
+            let use_wb_direct = is_chunks_mut && !has_rev && (!has_enum || single_enum) && !has_zip && (!has_pred || single_enum) && wb_pat_id != NO_ID && wb_pat_id.to_u64() < ast.pats.len() && ast.pats[wb_pat_id.to_u64()].kind is .Ident { .. }
             let csv = ctx.fresh_tmp("frcsrc")
             let csz = ctx.fresh_tmp("frcsz")
             let civ = ctx.fresh_tmp("frci")
             let cst = ctx.fresh_tmp("frcst")
-            ctx.write_indent()
-            ctx.out.push_str("let ${csv} = ")
-            emit_expr(mut ctx, ast, sema, src_expr)
-            ctx.out.push_byte('\n')
+            if !use_wb_direct {
+                ctx.write_indent()
+                ctx.out.push_str("let ${csv} = ")
+                emit_expr(mut ctx, ast, sema, src_expr)
+                ctx.out.push_byte('\n')
+            }
             ctx.write_indent()
             ctx.out.push_str("let ${csz}: u64 = ")
             emit_expr(mut ctx, ast, sema, size)
@@ -4611,6 +4624,30 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                     ctx.push_line("let ${cstp} = if ${cfr} { ${cfr} = false; ${crm} } else { ${csz} }")
                     ctx.push_line("let ${elem} = ${csv}[${civ}..(${civ} + ${cstp})]")
                     ctx.push_line("${civ} += ${cstp}")
+                }
+            } else if use_wb_direct {
+                ctx.write_indent()
+                ctx.out.push_str("let ${civ}: u64 = ")
+                emit_expr(mut ctx, ast, sema, src_expr)
+                ctx.out.push_str(".len()\n")
+                if exact {
+                    ctx.push_line("while ${civ} >= ${csz} {")
+                    ctx.indent += 1
+                    ctx.push_line("let ${cst} = ${civ} - ${csz}")
+                } else {
+                    ctx.push_line("while ${civ} > 0 {")
+                    ctx.indent += 1
+                    ctx.push_line("let ${cst} = if ${civ} >= ${csz} { ${civ} - ${csz} } else { 0 }")
+                }
+                ctx.write_indent()
+                ctx.out.push_str("let ${elem} = ")
+                emit_expr(mut ctx, ast, sema, src_expr)
+                ctx.out.push_str("[${cst}..${civ}].to_vec()\n")
+                ctx.push_line("${civ} = ${cst}")
+                if ast.pats[wb_pat_id.to_u64()].kind is .Ident { name, .. } {
+                    chunks_mut_wb_src = src_expr
+                    chunks_mut_wb_start = cst
+                    chunks_mut_wb_var = escape_blood_ident(span_str(ast.src, name))
                 }
             } else {
                 ctx.push_line("let ${civ}: u64 = ${csv}.len()")
@@ -14404,5 +14441,83 @@ test "iter wave80d encode_utf16 try_find chunk_by_mut rev_range_u64 and inline_f
     assert(!out.code.contains(".chunk_by_mut("))
     provide { std.sys.Host } {
         check_iter_e2e("wave80d_u16_tf_cbm_ifmt", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave81d rchunks_mut rchunks_exact_mut zip3 hex_dbg and impl_macro e2e" {
+    let src = """
+    macro_rules! def_getters {
+        ($$ty:ident; $$($$field:ident),+ $$(,)?) => {
+            impl $$ty {
+                $$(
+                    pub fn $$field(&self) -> i64 {
+                        self.$$field
+                    }
+                )+
+            }
+        };
+    }
+
+    pub struct Pair {
+        pub a: i64,
+        pub b: i64,
+    }
+
+    def_getters!(Pair; a, b,);
+
+    pub fn rchunks_mut_ops() -> (Vec<u8>, Vec<u8>, usize) {
+        let mut v1: Vec<u8> = vec![1, 2, 3, 4, 5];
+        let mut step: u8 = 1;
+        for c in v1.rchunks_mut(2) {
+            for i in 0..c.len() {
+                c[i] += step * 10;
+            }
+            step += 1;
+        }
+        let mut v2: Vec<u8> = vec![1, 2, 3, 4, 5];
+        let rem = v2.rchunks_exact_mut(2).remainder().len();
+        for (idx, c) in v2.rchunks_exact_mut(2).enumerate() {
+            for i in 0..c.len() {
+                c[i] += (idx as u8) * 100;
+            }
+        }
+        (v1, v2, rem)
+    }
+
+    pub fn zip3_ops(xs: &[i64], ys: &[i64], zs: &[i64]) -> (i64, Vec<i64>) {
+        let mut s: i64 = 0;
+        for ((a, b), c) in xs.iter().zip(ys.iter()).zip(zs.iter()) {
+            s += *a + *b * 10 + *c * 100;
+        }
+        let v: Vec<i64> = xs.iter().zip(ys.iter()).zip(zs.iter()).map(|((a, b), c)| *a + *b + *c).collect();
+        (s, v)
+    }
+
+    pub fn hex_dbg_slice() -> (String, String) {
+        let bs: Vec<u8> = vec![0x0a, 0xff];
+        (format!("{:02x?}", bs), format!("{:02X?}", bs))
+    }
+
+    #[test]
+    fn test_wave81d_runtime() {
+        let (v1, v2, rem) = rchunks_mut_ops();
+        assert_eq!(v1, vec![31, 22, 23, 14, 15]);
+        assert_eq!(v2, vec![1, 102, 103, 4, 5]);
+        assert_eq!(rem, 1);
+        let (s, v) = zip3_ops(&[1, 2], &[3, 4], &[5, 6, 7]);
+        assert_eq!(s, 1173);
+        assert_eq!(v, vec![9, 12]);
+        assert_eq!(hex_dbg_slice(), ("[0a, ff]".to_string(), "[0A, FF]".to_string()));
+        let p = Pair { a: 7, b: 9 };
+        assert_eq!(p.a() + p.b(), 16);
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(out.parse_errors.is_empty())
+    assert(!out.code.contains(".rchunks_mut("))
+    assert(!out.code.contains(".rchunks_exact_mut("))
+    assert(!out.code.contains(".remainder("))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave81d_rcm_zip3_hexd_mac", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }
