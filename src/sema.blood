@@ -2098,7 +2098,7 @@ priv fn infer_expr_depth(
             let mname = strip_raw_ident(span_str(ast.src, method))
             let recv_t = infer_expr_depth(ast, sema, locals, self_ty, receiver, depth + 1)
             if recv_t.len() > 0 {
-                let mk = method_key(recv_t, mname)
+                let mk = method_key(strip_generic_args(recv_t), mname)
                 if sema.method_sigs.get_view(mk) is .Some(msig) {
                     return msig.ret_type.clone()
                 }

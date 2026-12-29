@@ -2897,16 +2897,50 @@ priv fn emit_unary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: UnOp, opera
                         let nmr = span_str(ast.src, nm)
                         if nmr.starts_with("wrapping_") || nmr.starts_with("saturating_") {
                             oty = "u64"
+                        } else if (nmr == "ct_eq" || nmr == "ct_ne" || nmr == "ct_gt" || nmr == "ct_lt") && ctx.ext_fn_ret_types.contains_str("Choice.not") {
+                            oty = "Choice"
                         }
                     }
                     _ => {}
                 }
             }
+            if !oty.is_empty() && (sema.method_sigs.contains_str("${strip_generic_args(oty)}.not") || ctx.ext_fn_ret_types.contains_str("${strip_generic_args(oty)}.not")) {
+                ctx.out.push_byte('(')
+                emit_expr(mut ctx, ast, sema, operand)
+                ctx.out.push_str(").not()")
+                return
+            }
             let is_int_not = is_int_blood_type(oty) || (oty.is_empty() && ctx.bitwise_int_ctx)
             ctx.out.push_byte(if is_int_not { '~' } else { '!' })
             emit_expr(mut ctx, ast, sema, operand)
         }
-        .Deref => emit_expr(mut ctx, ast, sema, operand)
+        .Deref => {
+            let op_u = unwrap_parens_id(ast, operand)
+            if op_u != NO_ID && op_u.to_u64() < ast.exprs.len() && ast.exprs[op_u.to_u64()].kind is .Cast { expr: c1, ty: t1 } {
+                let t1_ord = map_rust_type(ast, sema, t1).ends_with("Ordering")
+                if !t1_ord && t1 != NO_ID && t1.to_u64() < ast.tys.len() {
+                    match ast.tys[t1.to_u64()].kind {
+                        .RawPtr { inner: pi_t, .. } | .Ref { inner: pi_t, .. } => {
+                            if map_rust_type(ast, sema, pi_t).ends_with("Ordering") { t1_ord = true }
+                        }
+                        _ => {}
+                    }
+                }
+                if t1_ord && c1 != NO_ID && c1.to_u64() < ast.exprs.len() {
+                    let c1_u = unwrap_parens_id(ast, c1)
+                    if ast.exprs[c1_u.to_u64()].kind is .Cast { expr: c2, .. } {
+                        let c2_u = unwrap_parens_id(ast, c2)
+                        if c2_u != NO_ID && c2_u.to_u64() < ast.exprs.len() && ast.exprs[c2_u.to_u64()].kind is .Unary { op: .Ref, operand: rv } {
+                            ctx.out.push_str("match ")
+                            emit_expr(mut ctx, ast, sema, rv)
+                            ctx.out.push_str(" { -1i8 => Ordering.Less, 0i8 => Ordering.Equal, _ => Ordering.Greater }")
+                            return
+                        }
+                    }
+                }
+            }
+            emit_expr(mut ctx, ast, sema, operand)
+        }
         .Ref => emit_expr(mut ctx, ast, sema, operand)
         .RefMut => emit_expr(mut ctx, ast, sema, operand)
     }
@@ -3089,6 +3123,16 @@ priv fn emit_binary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: BinOp, lhs
                     } else if ctx.ext_fn_ret_types.get_view(lcn_b) is .Some(lrt) {
                         lhs_ty = strip_generic_args(lrt.to_owned())
                     }
+                } else if ast.exprs[lhs.to_u64()].kind is .MethodCall { method: lm_b, .. } {
+                    let lmr_b = span_str(ast.src, lm_b)
+                    if (lmr_b == "ct_eq" || lmr_b == "ct_ne" || lmr_b == "ct_gt" || lmr_b == "ct_lt") && ctx.ext_fn_ret_types.contains_str("Choice.${bin_method}") {
+                        lhs_ty = "Choice"
+                    }
+                } else if ast.exprs[lhs.to_u64()].kind is .Unary { op: .Not, operand: lu_b } {
+                    let lu_t = strip_generic_args(infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, lu_b))
+                    if lu_t == "Choice" || (lu_b != NO_ID && lu_b.to_u64() < ast.exprs.len() && ast.exprs[lu_b.to_u64()].kind is .MethodCall { method: lum, .. } && (span_str(ast.src, lum) == "ct_eq" || span_str(ast.src, lum) == "ct_gt" || span_str(ast.src, lum) == "ct_lt" || span_str(ast.src, lum) == "ct_ne") && ctx.ext_fn_ret_types.contains_str("Choice.${bin_method}")) {
+                        lhs_ty = "Choice"
+                    }
                 }
             }
             if !lhs_ty.is_empty() && !is_numeric_blood_type(lhs_ty) && lhs_ty != "bool" && lhs_ty != "str" && !lhs_ty.starts_with("Vec<") && !lhs_ty.starts_with("[") {
@@ -3124,7 +3168,7 @@ priv fn emit_binary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: BinOp, lhs
             let lhs_ty = strip_generic_args(infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, lhs))
             if !lhs_ty.is_empty() && sema.structs.contains_str(lhs_ty) {
                 let mk = "${lhs_ty}.${op_method}"
-                if sema.method_sigs.contains_str(mk) {
+                if sema.method_sigs.contains_str(mk) || ctx.ext_fn_ret_types.contains_str(mk) {
                     emit_expr(mut ctx, ast, sema, lhs)
                     ctx.out.push_byte('.')
                     ctx.out.push_str(op_method)
@@ -3133,6 +3177,14 @@ priv fn emit_binary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: BinOp, lhs
                     ctx.out.push_byte(')')
                     return
                 }
+            } else if lhs != NO_ID && lhs.to_u64() < ast.exprs.len() && ast.exprs[lhs.to_u64()].kind is .Field { field: lf_c, .. } && span_str(ast.src, lf_c) == "is_some" && ctx.ext_fn_ret_types.contains_str("Choice.${op_method}") {
+                emit_expr(mut ctx, ast, sema, lhs)
+                ctx.out.push_byte('.')
+                ctx.out.push_str(op_method)
+                ctx.out.push_byte('(')
+                emit_expr(mut ctx, ast, sema, rhs)
+                ctx.out.push_byte(')')
+                return
             }
         }
     }
@@ -5180,6 +5232,11 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                 }
             }
             let is_str_recv = rty == "str"
+            if !is_str_recv && receiver != NO_ID && receiver.to_u64() < ast.exprs.len() && ast.exprs[receiver.to_u64()].kind is .Index { target: st_s, index: si_s } {
+                if si_s != NO_ID && si_s.to_u64() < ast.exprs.len() && ast.exprs[si_s.to_u64()].kind is .Range { .. } && infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, st_s) == "str" {
+                    is_str_recv = true
+                }
+            }
             if !is_str_recv && receiver != NO_ID && receiver.to_u64() < ast.exprs.len() {
                 if ast.exprs[receiver.to_u64()].kind is .MethodCall { receiver: ur, method: um, .. } && span_str(ast.src, um) == "unwrap" {
                     if ur != NO_ID && ur.to_u64() < ast.exprs.len() && ast.exprs[ur.to_u64()].kind is .Call { callee: uc, .. } {
@@ -6280,8 +6337,13 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                     if sema.method_sigs.get_view(fk) is .Some(fsig) && fsig.param_types.len() == 1 {
                         let p0 = fsig.param_types[0]
                         if (!rty.is_empty() && rty == p0) || (rty.is_empty() && receiver != NO_ID && receiver.to_u64() < ast.exprs.len() && (ast.exprs[receiver.to_u64()].kind is .Field { .. } || ast.exprs[receiver.to_u64()].kind is .Path { .. })) {
-                            ctx.out.push_str(ret_elem)
-                            ctx.out.push_str(".r#from(")
+                            if ctx.builtin_impl_members.contains("${ret_elem}_from") {
+                                ctx.out.push_str(ret_elem)
+                                ctx.out.push_str("_from(")
+                            } else {
+                                ctx.out.push_str(ret_elem)
+                                ctx.out.push_str(".r#from(")
+                            }
                             if rty.is_empty() && p0 == "(u32, u32)" {
                                 let te = ctx.fresh_tmp("te")
                                 ctx.out.push_str("{ let ")
@@ -7375,11 +7437,10 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                 let aid = ast.id_pool[args.start.to_u64()]
                 let aty = infer_expr_type(ast, sema, ctx.locals, aid)
                 if rty == "str" && (aty == "u32" || aty == "char") {
-                    ctx.out.push_str("std.text.push_scalar(mut ")
                     emit_expr(mut ctx, ast, sema, receiver)
-                    ctx.out.push_str(", ")
+                    ctx.out.push_str(".push_char(std.text.Char(")
                     emit_expr(mut ctx, ast, sema, aid)
-                    ctx.out.push_byte(')')
+                    ctx.out.push_str("))")
                     return
                 }
             }

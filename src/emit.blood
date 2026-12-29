@@ -2039,11 +2039,19 @@ pub fn emit_struct_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, s_id: u32)
             ctx.out.push_str(": ")
             if fd.ty != NO_ID && fd.ty.to_u64() < ast.tys.len() && ast.tys[fd.ty.to_u64()].kind is .Array { elem: ae_d, len_expr: al_d } {
                 let aet_d = map_rust_type(ast, sema, ae_d)
-                let al_s = if al_d != NO_ID && al_d.to_u64() < ast.exprs.len() { span_str(ast.src, ast.exprs[al_d.to_u64()].span).trim() } else { "0" }
                 ctx.out.push_str("Vec.filled(")
-                ctx.out.push_str(al_s)
+                if al_d != NO_ID && al_d.to_u64() < ast.exprs.len() {
+                    emit_expr(mut ctx, ast, sema, al_d)
+                } else {
+                    ctx.out.push_byte('0')
+                }
                 ctx.out.push_str(", ")
-                ctx.out.push_str(default_expr_for_blood_type(aet_d))
+                if is_int_blood_type(aet_d) {
+                    ctx.out.push_byte('0')
+                    ctx.out.push_str(aet_d)
+                } else {
+                    ctx.out.push_str(default_expr_for_blood_type(aet_d))
+                }
                 ctx.out.push_byte(')')
             } else {
                 let ft_d = map_rust_type(ast, sema, fd.ty)
@@ -2984,6 +2992,10 @@ priv fn emit_param_list(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, params: Id
         let p = ast.params[pid.to_u64()]
         match p.kind {
             .SelfVal => {
+                let sv_move = !clean_self_ty.is_empty() && !is_copy_type(sema, clean_self_ty) && ctx.current_fn_body != NO_ID && ctx.current_fn_ret != "()" && !ctx.current_fn_ret.is_empty()
+                if sv_move {
+                    ctx.out.push_str("move ")
+                }
                 ctx.out.push_str(ctx.self_ident)
                 ctx.out.push_str(": ")
                 ctx.out.push_str(clean_self_ty)
@@ -3074,7 +3086,9 @@ priv fn emit_param_list(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, params: Id
                 } else {
                     false
                 }
-                let needs_move = !is_param_mut(ast, p) && !is_ref && !is_copy_type(sema, final_ty) && (final_ty == ctx.current_fn_ret || (!raw.is_empty() && ctx.current_fn_body != NO_ID && (expr_moves_param_into_insert(ast, ctx.current_fn_body, raw) || (final_ty.starts_with("Vec<") && expr_moves_for_elem_into_insert(ast, ctx.current_fn_body, raw)) || expr_moves_param_in_cursor_walk(ast, ctx.current_fn_body, raw) || (ctx.current_fn_ret.starts_with("Result<") && expr_returns_param_in_err(ast, ctx.current_fn_body, raw)))))
+                let is_ret_wrap = !ctx.current_fn_ret.is_empty() && (ctx.current_fn_ret.starts_with("Option<") || ctx.current_fn_ret.starts_with("Result<") || (ctx.current_fn_ret.contains("<") && !raw.is_empty() && ctx.current_fn_body != NO_ID))
+                let is_closure_param = final_ty.contains(" -> ")
+                let needs_move = !is_closure_param && !is_param_mut(ast, p) && !is_ref && !is_copy_type(sema, final_ty) && (final_ty == ctx.current_fn_ret || (is_ret_wrap && (final_ty == "T" || final_ty.contains("<"))) || (!raw.is_empty() && ctx.current_fn_body != NO_ID && (expr_moves_param_into_insert(ast, ctx.current_fn_body, raw) || (final_ty.starts_with("Vec<") && expr_moves_for_elem_into_insert(ast, ctx.current_fn_body, raw)) || expr_moves_param_in_cursor_walk(ast, ctx.current_fn_body, raw) || (ctx.current_fn_ret.starts_with("Result<") && expr_returns_param_in_err(ast, ctx.current_fn_body, raw)))))
                 if needs_move {
                     ctx.out.push_str("move ")
                 }
@@ -5416,10 +5430,16 @@ priv fn collect_ctx_items(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, item_id:
                                         let _ = ctx.builtin_impl_members.insert("${m_owner}_${strip_r_hash_ident(cname)}")
                                     }
                                 }
-                            } else if is_special && sk is .Fn(fid) {
+                            } else if sk is .Fn(fid) {
                                 if fid.to_u64() < ast.fns.len() {
                                     let fname = span_str(ast.src, ast.fns[fid.to_u64()].name)
-                                    let _ = ctx.builtin_impl_members.insert("${m_owner}_${strip_r_hash_ident(escape_reserved_method(fname))}")
+                                    let fn_esc = strip_r_hash_ident(escape_reserved_method(fname))
+                                    if fn_esc == "bitand" || fn_esc == "bitor" || fn_esc == "bitxor" || fn_esc == "not" || fn_esc == "bitand_assign" || fn_esc == "bitor_assign" || fn_esc == "bitxor_assign" {
+                                        let _ = ctx.ext_fn_ret_types.insert("${tty}.${fn_esc}", "1")
+                                    }
+                                    if is_special {
+                                        let _ = ctx.builtin_impl_members.insert("${m_owner}_${fn_esc}")
+                                    }
                                 }
                             }
                         }
