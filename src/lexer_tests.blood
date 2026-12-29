@@ -39,3 +39,20 @@ test "lex ranges vs floats and raw strings" {
     assert found_char
     assert found_byte
 }
+
+test "lex multiline string continuation and escaped byte literals" {
+    let src = "static T: &[u8] = b\"0001\\\n    0203\"; let q = b'\\''; let bs = b'\\\\'; let hx = b'\\x7f';"
+    let toks = lex(src)
+    let found_bstr = false
+    let byte_count: u64 = 0
+    for t in toks {
+        if t.kind is .ByteStrLit {
+            found_bstr = true
+        }
+        if t.kind is .ByteLit {
+            byte_count += 1
+        }
+    }
+    assert found_bstr
+    assert byte_count == 3
+}
