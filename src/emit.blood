@@ -133,6 +133,7 @@ pub struct EmitCtx {
     pub local_consts: Set<str>
     pub inferred_local_types: Map<str, str>
     pub borrowed_noncopy_params: Set<str>
+    pub mut_noncopy_params: Set<str>
     pub in_test_fn: bool
     pub root_fn_ret_types: Map<str, str>
     pub ext_fn_ret_types: Map<str, str>
@@ -513,6 +514,7 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         local_consts: Set.new<str>()
         inferred_local_types: Map.new<str, str>()
         borrowed_noncopy_params: Set.new<str>()
+        mut_noncopy_params: Set.new<str>()
         in_test_fn: false
         root_fn_ret_types: Map.new<str, str>()
         ext_fn_ret_types: ext_rets
@@ -595,6 +597,7 @@ pub fn EmitCtx.reset_for_file(mut ctx: EmitCtx) {
     ctx.local_consts.clear()
     ctx.inferred_local_types.clear()
     ctx.borrowed_noncopy_params.clear()
+    ctx.mut_noncopy_params.clear()
     ctx.in_test_fn = false
     ctx.trait_supers_map.clear()
     ctx.mut_slice_aliases.clear()
@@ -3774,6 +3777,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     let saved_local_fn_renames = std.mem.replace(mut ctx.local_fn_renames, Map.new<str, str>())
     let saved_inferred_locals = std.mem.replace(mut ctx.inferred_local_types, Map.new<str, str>())
     let saved_borrowed_nc = std.mem.replace(mut ctx.borrowed_noncopy_params, Set.new<str>())
+    let saved_mut_nc = std.mem.replace(mut ctx.mut_noncopy_params, Set.new<str>())
     let saved_in_test_fn = ctx.in_test_fn
     let saved_local_closures = std.mem.replace(mut ctx.local_closures, Map.new<str, u32>())
     let saved_mut_slice_aliases = std.mem.replace(mut ctx.mut_slice_aliases, Map.new<str, (str, str)>())
@@ -3873,11 +3877,15 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
             let pid = ast.id_pool[pidx]
             if pid.to_u64() < ast.params.len() {
                 let p = ast.params[pid.to_u64()]
-                if p.kind is .Normal && !p.is_mut && p.ty != NO_ID {
+                if p.kind is .Normal && p.ty != NO_ID {
                     let pname = span_str(ast.src, p.name)
                     let pty = map_rust_type(ast, sema, p.ty)
                     if !pname.is_empty() && !pty.is_empty() && (pty.starts_with("Vec<") || pty.starts_with("Map<") || pty.starts_with("Set<") || pty.starts_with("std.OrderedMap<") || pty.starts_with("std.VecDeque<") || pty == "str") {
-                        let _ = ctx.borrowed_noncopy_params.insert(pname)
+                        if !p.is_mut {
+                            let _ = ctx.borrowed_noncopy_params.insert(pname)
+                        } else {
+                            let _ = ctx.mut_noncopy_params.insert(pname)
+                        }
                     }
                 }
             }
@@ -4041,6 +4049,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
         ctx.local_fn_renames = saved_local_fn_renames
         ctx.inferred_local_types = saved_inferred_locals
         ctx.borrowed_noncopy_params = saved_borrowed_nc
+        ctx.mut_noncopy_params = saved_mut_nc
         ctx.in_test_fn = saved_in_test_fn
         ctx.local_closures = saved_local_closures
         ctx.mut_slice_aliases = saved_mut_slice_aliases
@@ -4239,6 +4248,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     ctx.local_fn_renames = saved_local_fn_renames
     ctx.inferred_local_types = saved_inferred_locals
     ctx.borrowed_noncopy_params = saved_borrowed_nc
+    ctx.mut_noncopy_params = saved_mut_nc
     ctx.in_test_fn = saved_in_test_fn
     ctx.local_closures = saved_local_closures
     ctx.mut_slice_aliases = saved_mut_slice_aliases

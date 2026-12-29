@@ -5159,3 +5159,31 @@ test "emit and e2e blood check wave 25a iter bound vec chars arg wrapping_add_si
         check_emitted_pkg("wave25a_iter_bound_wrapping_signed_tup", src)?
     }
 }
+
+test "emit and e2e blood check wave 26a checked_add unwrap mut vec return clone and from_raw_parts" {
+    let src = """
+    pub fn add_ok(s: isize, d: i8) -> isize {
+        s.checked_add(isize::from(d)).unwrap()
+    }
+
+    pub fn bump_vec(mut acc: [u64; 2]) -> [u64; 2] {
+        acc[0] = acc[0].wrapping_add(1);
+        acc
+    }
+
+    pub fn chunk_slice<T>(x: &[T], n: usize, i: usize) -> &[T] {
+        assert!((i + 1) * n <= x.len());
+        unsafe { core::slice::from_raw_parts(x.as_ptr().add(n * i), n) }
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("std.i64.checked_add")
+    assert !out.code.contains(".unwrap()")
+    assert out.code.contains("acc.clone()")
+    assert out.code.contains("x[(n * i)..((n * i) + (n))]")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave26a_checked_unwrap_vec_clone_raw_parts", src)?
+    }
+}

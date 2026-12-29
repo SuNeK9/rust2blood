@@ -24,6 +24,14 @@ pub fn emit_block_contents(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id
             if tail != NO_ID {
                 ctx.write_indent()
                 emit_expr(mut ctx, ast, sema, tail)
+                if expr_id == ctx.current_fn_body && tail.to_u64() < ast.exprs.len() {
+                    if ast.exprs[tail.to_u64()].kind is .Path { path: tp, .. } {
+                        let tpr = span_str(ast.src, tp)
+                        if !tpr.contains("::") && ctx.mut_noncopy_params.contains(tpr) {
+                            ctx.out.push_str(".clone()")
+                        }
+                    }
+                }
                 ctx.out.push_byte('\n')
             }
             if had_aliases || !ctx.mut_slice_aliases.is_empty() {
@@ -1215,6 +1223,12 @@ pub fn emit_expr(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32) {
             if val != NO_ID {
                 ctx.out.push_byte(' ')
                 emit_expr(mut ctx, ast, sema, val)
+                if val.to_u64() < ast.exprs.len() && ast.exprs[val.to_u64()].kind is .Path { path: rp, .. } {
+                    let rpr = span_str(ast.src, rp)
+                    if !rpr.contains("::") && ctx.mut_noncopy_params.contains(rpr) {
+                        ctx.out.push_str(".clone()")
+                    }
+                }
             }
         }
         .Yeet { val } => {
@@ -2849,6 +2863,38 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
         }
         "slice::from_raw_parts" | "std::slice::from_raw_parts" | "core::slice::from_raw_parts"
         | "slice::from_raw_parts_mut" | "std::slice::from_raw_parts_mut" | "core::slice::from_raw_parts_mut" => {
+            if args.len == 2 && (args.start + 1).to_u64() < ast.id_pool.len() {
+                let ptr_arg = ast.id_pool[args.start.to_u64()]
+                let len_arg = ast.id_pool[(args.start + 1).to_u64()]
+                if ptr_arg != NO_ID && ptr_arg.to_u64() < ast.exprs.len() {
+                    if ast.exprs[ptr_arg.to_u64()].kind is .MethodCall { receiver: pr, method: pm, args: pa, .. } {
+                        let pmr = span_str(ast.src, pm)
+                        if pmr == "add" && pa.len == 1 && pa.start.to_u64() < ast.id_pool.len() && pr != NO_ID && pr.to_u64() < ast.exprs.len() {
+                            if ast.exprs[pr.to_u64()].kind is .MethodCall { receiver: br, method: bm, args: ba, .. } && ba.len == 0 {
+                                let bmr = span_str(ast.src, bm)
+                                if bmr == "as_ptr" || bmr == "as_mut_ptr" {
+                                    let off_arg = ast.id_pool[pa.start.to_u64()]
+                                    emit_expr(mut ctx, ast, sema, br)
+                                    ctx.out.push_str("[(")
+                                    emit_expr(mut ctx, ast, sema, off_arg)
+                                    ctx.out.push_str(")..((")
+                                    emit_expr(mut ctx, ast, sema, off_arg)
+                                    ctx.out.push_str(") + (")
+                                    emit_expr(mut ctx, ast, sema, len_arg)
+                                    ctx.out.push_str("))]")
+                                    return
+                                }
+                            }
+                        } else if (pmr == "as_ptr" || pmr == "as_mut_ptr") && pa.len == 0 {
+                            emit_expr(mut ctx, ast, sema, pr)
+                            ctx.out.push_str("[0..(")
+                            emit_expr(mut ctx, ast, sema, len_arg)
+                            ctx.out.push_str(")]")
+                            return
+                        }
+                    }
+                }
+            }
             ctx.out.push_str("[]")
             return
         }
@@ -4800,8 +4846,30 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                         }
                     }
                 }
-                if ast.exprs[receiver.to_u64()].kind is .MethodCall { receiver: r2, method: m2, turbofish: _, args: _ } {
-                    if span_str(ast.src, m2) == "try_into" {
+                if ast.exprs[receiver.to_u64()].kind is .MethodCall { receiver: r2, method: m2, turbofish: _, args: a2 } {
+                    let m2r = span_str(ast.src, m2)
+                    if (m2r == "checked_add" || m2r == "checked_sub" || m2r == "checked_mul" || m2r == "checked_div") && a2.len == 1 && a2.start.to_u64() < ast.id_pool.len() {
+                        let c_arg = ast.id_pool[a2.start.to_u64()]
+                        let r2_ty = infer_expr_type(ast, sema, ctx.locals, r2)
+                        let a2_ty = infer_expr_type(ast, sema, ctx.locals, c_arg)
+                        let eff_ty = if is_int_blood_type(r2_ty) { r2_ty } else if is_int_blood_type(a2_ty) { a2_ty } else { "u64" }
+                        let err_pat = if m2r == "checked_div" { "std.DivByZero { .. }" } else { "std.Overflow { .. }" }
+                        ctx.out.push_str("(try { std.")
+                        ctx.out.push_str(eff_ty)
+                        ctx.out.push_byte('.')
+                        ctx.out.push_str(m2r)
+                        ctx.out.push_byte('(')
+                        emit_expr(mut ctx, ast, sema, r2)
+                        ctx.out.push_str(", ")
+                        emit_expr(mut ctx, ast, sema, c_arg)
+                        ctx.out.push_str(")? } catch { ")
+                        ctx.out.push_str(err_pat)
+                        ctx.out.push_str(" => { assert(false); 0")
+                        ctx.out.push_str(eff_ty)
+                        ctx.out.push_str(" } })")
+                        return
+                    }
+                    if m2r == "try_into" {
                         let r2_un = unwrap_parens_id(ast, r2)
                         while r2_un != NO_ID && r2_un.to_u64() < ast.exprs.len() {
                             match ast.exprs[r2_un.to_u64()].kind {
@@ -5284,7 +5352,8 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
         "checked_add" | "checked_sub" | "checked_mul" | "checked_div" => {
             if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
                 let recv_ty = infer_expr_type(ast, sema, ctx.locals, receiver)
-                let eff_ty = if is_int_blood_type(recv_ty) { recv_ty } else { "u64" }
+                let arg_ty = infer_expr_type(ast, sema, ctx.locals, ast.id_pool[args.start.to_u64()])
+                let eff_ty = if is_int_blood_type(recv_ty) { recv_ty } else if is_int_blood_type(arg_ty) { arg_ty } else { "u64" }
                 let cr = ctx.fresh_tmp("cr")
                 ctx.out.push_str("({ let ")
                 ctx.out.push_str(cr)
