@@ -1985,3 +1985,27 @@ test "workspace strips #[cfg(feature = \"std\")] io adapters on no_std crates" {
     let kept = ws_strip_no_std_cfg_std_io(src, false)
     assert kept.contains("pub fn read_all")
 }
+
+test "workspace resolves cross-file trait and i128/u128 associated consts" {
+    let assoc = Map.new<str, str>()
+    let typed = Map.new<str, str>()
+    let decls = """
+    pub const u64_MAX_STR_LEN: u64 = 20
+    pub const i64_MAX_STR_LEN: u64 = 21
+    pub const HashTable4KU16_MAX_POS: u64 = 65535
+    """
+    ws_collect_emitted_assoc_consts(decls, mut assoc, mut typed)
+    let use_code = """
+    let a = i128.MAX_STR_LEN
+    let b = u128.MAX_STR_LEN
+    let c = I.MAX_STR_LEN
+    assert(len <= T.MAX_POS)
+    let keep_field = foo.bar
+    """
+    let out = ws_rewrite_assoc_consts(use_code, assoc, typed)
+    assert out.contains("let a = i64_MAX_STR_LEN")
+    assert out.contains("let b = u64_MAX_STR_LEN")
+    assert out.contains("let c = u64_MAX_STR_LEN")
+    assert out.contains("len <= HashTable4KU16_MAX_POS")
+    assert out.contains("let keep_field = foo.bar")
+}

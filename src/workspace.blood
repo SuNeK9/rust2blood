@@ -683,6 +683,146 @@ priv fn ws_brace_delta(line: str) -> i64 {
     delta
 }
 
+priv fn ws_is_all_caps_const(name: str) -> bool {
+    if name.len() < 2 {
+        return false
+    }
+    let has_upper = false
+    for i in 0..name.len() {
+        let ch = name.byte(i)
+        if ch >= 'A' && ch <= 'Z' {
+            has_upper = true
+        } else if (ch >= '0' && ch <= '9') || ch == '_' {
+        } else {
+            return false
+        }
+    }
+    has_upper
+}
+
+pub fn ws_collect_emitted_assoc_consts(code: str, mut assoc_map: Map<str, str>, mut typed_map: Map<str, str>) {
+    let lines = code.lines()
+    for line in lines {
+        let trim = line.trim()
+        let pfx = if trim.starts_with("pub const ") {
+            "pub const "
+        } else if trim.starts_with("priv const ") {
+            "priv const "
+        } else {
+            continue
+        }
+        let after: view str = trim[pfx.len()..trim.len()]
+        let cname = extract_decl_name(after)
+        if cname.is_empty() {
+            continue
+        }
+        // Match `<Owner>_<ALL_CAPS_CONST>` emitted for impl/trait associated consts.
+        let n = cname.len()
+        for i in 1..n {
+            if cname.byte(i) == '_' && i + 1 < n {
+                let tail_v: view str = cname[(i + 1)..n]
+                let tail = tail_v.to_owned()
+                if ws_is_all_caps_const(tail) {
+                    let owner_v: view str = cname[0..i]
+                    let owner = owner_v.to_owned()
+                    let full_key = "${owner}.${tail}"
+                    if !typed_map.contains(full_key) {
+                        typed_map.insert(full_key, cname.clone())
+                    }
+                    if !assoc_map.contains(tail) {
+                        assoc_map.insert(tail, cname.clone())
+                    }
+                    break
+                }
+            }
+        }
+    }
+}
+
+pub fn ws_rewrite_assoc_consts(code: str, assoc_map: Map<str, str>, typed_map: Map<str, str>) -> str {
+    if assoc_map.is_empty() && typed_map.is_empty() {
+        return code.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(code.len() + 32)
+    let lines = code.lines()
+    for li in 0..lines.len() {
+        let line = lines[li]
+        let n = line.len()
+        let i: u64 = 0
+        let in_str = false
+        while i < n {
+            let ch = line.byte(i)
+            if in_str {
+                out.push_byte(ch)
+                if ch == '\\' && i + 1 < n {
+                    i += 1
+                    out.push_byte(line.byte(i))
+                } else if ch == '"' {
+                    in_str = false
+                }
+                i += 1
+                continue
+            }
+            if ch == '"' {
+                in_str = true
+                out.push_byte(ch)
+                i += 1
+                continue
+            }
+            if ch == '/' && i + 1 < n && line.byte(i + 1) == '/' {
+                let tail: view str = line[i..n]
+                out.push_str(tail)
+                break
+            }
+            if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' {
+                let j = i + 1
+                while j < n && ws_is_ident_char(line.byte(j)) { j += 1 }
+                let lhs_v: view str = line[i..j]
+                let lhs = lhs_v.to_owned()
+                if j + 1 < n && line.byte(j) == '.' {
+                    let k = j + 1
+                    while k < n && ws_is_ident_char(line.byte(k)) { k += 1 }
+                    let rhs_v: view str = line[(j + 1)..k]
+                    let rhs = rhs_v.to_owned()
+                    let prev_ok = i == 0 || (!ws_is_ident_char(line.byte(i - 1)) && line.byte(i - 1) != '.')
+                    if prev_ok && ws_is_all_caps_const(rhs) {
+                        if lhs == "u128" {
+                            if typed_map.get_view("u64.${rhs}") is .Some(repl) {
+                                out.push_str(repl)
+                                i = k
+                                continue
+                            }
+                        } else if lhs == "i128" {
+                            if typed_map.get_view("i64.${rhs}") is .Some(repl) {
+                                out.push_str(repl)
+                                i = k
+                                continue
+                            }
+                        } else if typed_map.get_view("${lhs}.${rhs}") is .Some(repl) {
+                            out.push_str(repl)
+                            i = k
+                            continue
+                        } else if lhs.len() == 1 && lhs.byte(0) >= 'A' && lhs.byte(0) <= 'Z' {
+                            if assoc_map.get_view(rhs) is .Some(repl) {
+                                out.push_str(repl)
+                                i = k
+                                continue
+                            }
+                        }
+                    }
+                }
+                out.push_str(lhs)
+                i = j
+                continue
+            }
+            out.push_byte(ch)
+            i += 1
+        }
+        out.push_byte('\n')
+    }
+    ws_bytes_str(move out)
+}
+
 priv fn dedup_workspace_code(
     code: str,
     unit: str,
@@ -2467,6 +2607,10 @@ priv fn run_single_crate_into(
     }
     let ctx = EmitCtx.new(crate_t_opts)
 
+    let pending_paths: Vec<str> = []
+    let pending_codes: Vec<str> = []
+    let assoc_consts = Map.new<str, str>()
+    let typed_assoc_consts = Map.new<str, str>()
     for i in 0..kept_rels.len() {
         let rel = kept_rels[i]
         let unit = kept_units[i]
@@ -2480,7 +2624,9 @@ priv fn run_single_crate_into(
         let result = transpile_parsed_with_ctx(mut ctx, parsed_asts[i], parsed_semas[i])
         ctx.reset_for_file()
         let deduped = dedup_workspace_code(result.code, unit, mut seen_fns, mut seen_types, mut seen_consts)
-        std.sys.write_text(blood_abs, deduped)?
+        ws_collect_emitted_assoc_consts(deduped, mut assoc_consts, mut typed_assoc_consts)
+        pending_paths.push(blood_abs)
+        pending_codes.push(deduped)
         total_translated += result.translated_count
         total_blocked += result.blocked_count
         let status = if result.blocked_count == 0 && result.parse_errors.len() == 0 {
@@ -2506,6 +2652,10 @@ priv fn run_single_crate_into(
             status: status,
             error: first_err,
         })
+    }
+    for pi in 0..pending_paths.len() {
+        let resolved_code = ws_rewrite_assoc_consts(pending_codes[pi], assoc_consts, typed_assoc_consts)
+        std.sys.write_text(pending_paths[pi], resolved_code)?
     }
     (kept_rels.len(), total_translated, total_blocked)
 }
@@ -4056,16 +4206,26 @@ pub fn run_workspace(
             let seen_fns = Set.new<str>()
             let seen_types = Set.new<str>()
             let seen_consts = Set.new<str>()
+            let assoc_consts = Map.new<str, str>()
+            let typed_assoc_consts = Map.new<str, str>()
+            let pending_paths: Vec<str> = []
+            let pending_codes: Vec<str> = []
             for fi in 0..fslots.len() {
                 let opt_rf = std.mem.replace(mut fslots[fi], .None)
                 if opt_rf is .Some(rf) {
                     let deduped = dedup_workspace_code(rf.code, rf.unit, mut seen_fns, mut seen_types, mut seen_consts)
-                    ws_write_text_fast(rf.blood_abs, move deduped)?
+                    ws_collect_emitted_assoc_consts(deduped, mut assoc_consts, mut typed_assoc_consts)
+                    pending_paths.push(rf.blood_abs)
+                    pending_codes.push(deduped)
                     total_files += 1
                     total_translated += rf.translated_count
                     total_blocked += rf.blocked_count
                     reports.push(move rf.report)
                 }
+            }
+            for pi in 0..pending_paths.len() {
+                let resolved_code = ws_rewrite_assoc_consts(pending_codes[pi], assoc_consts, typed_assoc_consts)
+                ws_write_text_fast(pending_paths[pi], move resolved_code)?
             }
         }
         for wi in 0..member_pkgs.len() {
