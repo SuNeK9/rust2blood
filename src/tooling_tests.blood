@@ -1931,3 +1931,28 @@ test "dedup_workspace_code drops duplicate trait methods and renames colliding t
     let out_b = dedup_workspace_code(code_b, "unit_b", mut seen_fns, mut seen_types, mut seen_consts)
     assert out_b.contains("test \"unit_b__same_name\"")
 }
+
+test "workspace unwraps cfg_if! macro to portable else fallback" {
+    let src = """
+    cfg_if::cfg_if! {
+        if #[cfg(target_arch = "x86_64")] {
+            mod pclmulqdq;
+            pub use self::pclmulqdq::State;
+        } else if #[cfg(target_arch = "aarch64")] {
+            mod aarch64;
+            pub use self::aarch64::State;
+        } else {
+            pub enum State {}
+            impl State {
+                pub fn new() -> Option<Self> { None }
+            }
+        }
+    }
+    """
+    let unwrapped = ws_unwrap_cfg_if_fallback(src)
+    assert unwrapped.contains("pub enum State {}")
+    assert !unwrapped.contains("pclmulqdq")
+    assert !unwrapped.contains("aarch64")
+    let mods = ws_extract_mod_decls(src)
+    assert mods.is_empty()
+}

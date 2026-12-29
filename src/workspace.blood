@@ -136,9 +136,147 @@ priv fn ws_extract_attr_path(line: str) -> str {
     pv.trim()
 }
 
+pub fn ws_unwrap_cfg_if_fallback(src: str) -> str {
+    if !src.contains("cfg_if!") {
+        return src.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        let rest_v: view str = src[i..n]
+        let hit_rel = rest_v.find("cfg_if!") catch { NotFound { .. } => n - i }
+        if hit_rel >= n - i {
+            out.push_str(rest_v)
+            break
+        }
+        let hit = i + hit_rel
+        // Include optional `cfg_if::` prefix before `cfg_if!`.
+        let emit_end = hit
+        if hit >= 8 {
+            let pfx_v: view str = src[(hit - 8)..hit]
+            if pfx_v == "cfg_if::" {
+                emit_end = hit - 8
+            }
+        }
+        let pre_v: view str = src[i..emit_end]
+        out.push_str(pre_v)
+        // Find opening `{` after `cfg_if!`.
+        let brace_pos = hit + 7
+        while brace_pos < n && src.byte(brace_pos) != '{' && src.byte(brace_pos) != ';' {
+            brace_pos += 1
+        }
+        if brace_pos >= n || src.byte(brace_pos) != '{' {
+            let raw_v: view str = src[emit_end..(hit + 7)]
+            out.push_str(raw_v)
+            i = hit + 7
+            continue
+        }
+        // Match outer `{ ... }` of the `cfg_if!` invocation.
+        let depth: u64 = 0
+        let end_pos = brace_pos
+        let in_str = false
+        let in_line = false
+        while end_pos < n {
+            let ch = src.byte(end_pos)
+            if in_line {
+                if ch == '\n' { in_line = false }
+                end_pos += 1
+                continue
+            }
+            if in_str {
+                if ch == '\\' && end_pos + 1 < n { end_pos += 2; continue }
+                if ch == '"' { in_str = false }
+                end_pos += 1
+                continue
+            }
+            if ch == '/' && end_pos + 1 < n && src.byte(end_pos + 1) == '/' {
+                in_line = true
+                end_pos += 2
+                continue
+            }
+            if ch == '"' { in_str = true; end_pos += 1; continue }
+            if ch == '{' { depth += 1 }
+            else if ch == '}' {
+                depth -= 1
+                if depth == 0 { break }
+            }
+            end_pos += 1
+        }
+        if end_pos >= n || depth != 0 {
+            let raw_v: view str = src[emit_end..n]
+            out.push_str(raw_v)
+            break
+        }
+        let body_v: view str = src[(brace_pos + 1)..end_pos]
+        let body = body_v.to_owned()
+        // Walk top-level `if ... { ... } else if ... { ... } else { ... }` inside `cfg_if!`.
+        let fallback = ""
+        let has_else_fallback = false
+        let bdepth: u64 = 0
+        let k: u64 = 0
+        let bn = body.len()
+        while k < bn {
+            let ch = body.byte(k)
+            if ch == '{' {
+                bdepth += 1
+                k += 1
+                continue
+            }
+            if ch == '}' {
+                if bdepth > 0 { bdepth -= 1 }
+                k += 1
+                continue
+            }
+            if bdepth == 0 && ch == 'e' && k + 4 <= bn {
+                let ew_v: view str = body[k..(k + 4)]
+                if ew_v == "else" {
+                    let prev_ok = k == 0 || !ws_is_ident_char(body.byte(k - 1))
+                    let next_ok = k + 4 == bn || !ws_is_ident_char(body.byte(k + 4))
+                    if prev_ok && next_ok {
+                        let p = k + 4
+                        while p < bn && (body.byte(p) == ' ' || body.byte(p) == '\t' || body.byte(p) == '\n' || body.byte(p) == '\r') {
+                            p += 1
+                        }
+                        if p < bn && body.byte(p) == '{' {
+                            let ed: u64 = 0
+                            let q = p
+                            while q < bn {
+                                let c2 = body.byte(q)
+                                if c2 == '{' { ed += 1 }
+                                else if c2 == '}' {
+                                    ed -= 1
+                                    if ed == 0 { break }
+                                }
+                                q += 1
+                            }
+                            if q < bn && ed == 0 {
+                                let fb_v: view str = body[(p + 1)..q]
+                                fallback = fb_v.to_owned()
+                                has_else_fallback = true
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            k += 1
+        }
+        if has_else_fallback {
+            out.push_str(fallback)
+        } else {
+            let raw_v: view str = src[emit_end..(end_pos + 1)]
+            out.push_str(raw_v)
+        }
+        i = end_pos + 1
+    }
+    ws_bytes_str(move out)
+}
+
 pub fn ws_extract_mod_decls_with_paths(src: str) -> Vec<WsModDecl> {
+    let normalized = ws_unwrap_cfg_if_fallback(src)
     let out: Vec<WsModDecl> = []
-    let lines = src.lines()
+    let lines = normalized.lines()
     let pending_path = ""
     let pending_cfg_test = false
     for i in 0..lines.len() {
@@ -2135,7 +2273,8 @@ priv fn run_single_crate_into(
         let abs = std.path.join(src_root, rel)
         let raw_unit = ws_strip_rs_ext(rel.replace("/", "_"))
         let unit = ws_sanitize_unit_name(raw_unit)
-        let src = std.sys.Fs.read_text(abs)?
+        let raw_src = std.sys.Fs.read_text(abs)?
+        let src = ws_unwrap_cfg_if_fallback(raw_src)
         let ast = parse_rust(move src)
         let sema = analyze_ast(ast)
         let sl: u64 = 0
@@ -2400,7 +2539,8 @@ pub fn run_workspace(
                 if !opts.emit_tests && is_test_rs_file(rel) {
                     continue
                 }
-                let fsrc = std.sys.Fs.read_text(std.path.join(msrc_root, rel))?
+                let raw_fsrc = std.sys.Fs.read_text(std.path.join(msrc_root, rel))?
+                let fsrc = ws_unwrap_cfg_if_fallback(raw_fsrc)
                 total_src_bytes += fsrc.len()
                 let raw_unit = ws_strip_rs_ext(rel.replace("/", "_"))
                 let unit = ws_sanitize_unit_name(raw_unit)
