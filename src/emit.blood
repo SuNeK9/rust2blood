@@ -131,6 +131,7 @@ pub struct EmitCtx {
     pub seen_fn_names: Set<str>
     pub local_consts: Set<str>
     pub inferred_local_types: Map<str, str>
+    pub borrowed_noncopy_params: Set<str>
     pub opts: TranspileOptions
 }
 
@@ -486,6 +487,7 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         seen_fn_names: Set.new<str>()
         local_consts: Set.new<str>()
         inferred_local_types: Map.new<str, str>()
+        borrowed_noncopy_params: Set.new<str>()
         opts: TranspileOptions {
             namespace_name: opts.namespace_name.clone()
             emit_tests: opts.emit_tests
@@ -553,6 +555,7 @@ pub fn EmitCtx.reset_for_file(mut ctx: EmitCtx) {
     ctx.seen_fn_names.clear()
     ctx.local_consts.clear()
     ctx.inferred_local_types.clear()
+    ctx.borrowed_noncopy_params.clear()
     if ctx.dirty_local_mods {
         let s = Set.new<str>()
         for lm in ctx.base_local_mod_set.items() { let _ = s.insert(lm.clone()) }
@@ -3321,15 +3324,23 @@ priv fn emit_merged_generics(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, owner
         if i > 0 { ctx.out.push_str(", ") }
         let (ename, bound) = items[i]
         ctx.out.push_str(ename)
-        if !bound.is_empty() && is_clean_blood_trait_bound(bound) {
+        if !bound.is_empty() {
             let no_self_b = replace_self_ty(bound, strip_self_crate_prefix(ctx, owner_ty))
             let flat_b = flatten_bound_paths(ctx, no_self_b)
             let qbound = strip_self_crate_prefix(ctx, qualify_dep_ident(ctx, flat_b).replace(" <", "<"))
-            if is_clean_blood_trait_bound(qbound) {
+            let valid_parts: Vec<str> = []
+            for bp in qbound.split("+") {
+                let bt = bp.trim()
+                if is_clean_blood_trait_bound(bt) {
+                    valid_parts.push(bt)
+                }
+            }
+            if !valid_parts.is_empty() {
+                let joined = std.text.join(valid_parts, " + ")
                 ctx.out.push_str(": ")
-                ctx.out.push_str(qbound)
-                if qbound.contains("<") && !qbound.contains("+") {
-                    ctx.fn_param_bounds.insert(ename.clone(), strip_generic_args(qbound))
+                ctx.out.push_str(joined)
+                if valid_parts.len() == 1 && valid_parts[0].contains("<") {
+                    ctx.fn_param_bounds.insert(ename.clone(), strip_generic_args(valid_parts[0].clone()))
                 }
             }
         }
@@ -3456,6 +3467,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     let saved_fn_name = ctx.current_fn_name.clone()
     let saved_local_fn_renames = std.mem.replace(mut ctx.local_fn_renames, Map.new<str, str>())
     let saved_inferred_locals = std.mem.replace(mut ctx.inferred_local_types, Map.new<str, str>())
+    let saved_borrowed_nc = std.mem.replace(mut ctx.borrowed_noncopy_params, Set.new<str>())
     ctx.current_fn_name = raw_name.clone()
     let saved_self_ident = ctx.self_ident.clone()
     let has_val_param = false
@@ -3533,6 +3545,22 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
         }
     }
     seed_param_locals(mut ctx, ast, sema, fn_d.params, owner_ty)
+    for pi in 0..fn_d.params.len {
+        let pidx = (fn_d.params.start + pi).to_u64()
+        if pidx < ast.id_pool.len() {
+            let pid = ast.id_pool[pidx]
+            if pid.to_u64() < ast.params.len() {
+                let p = ast.params[pid.to_u64()]
+                if p.kind is .Normal && !p.is_mut && p.ty != NO_ID {
+                    let pname = span_str(ast.src, p.name)
+                    let pty = map_rust_type(ast, sema, p.ty)
+                    if !pname.is_empty() && !pty.is_empty() && (pty.starts_with("Vec<") || pty.starts_with("Map<") || pty.starts_with("Set<") || pty.starts_with("std.OrderedMap<") || pty.starts_with("std.VecDeque<") || pty == "str") {
+                        let _ = ctx.borrowed_noncopy_params.insert(pname)
+                    }
+                }
+            }
+        }
+    }
     for pi in 0..fn_d.params.len {
         let pidx = (fn_d.params.start + pi).to_u64()
         if pidx < ast.id_pool.len() {
@@ -3629,6 +3657,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
         ctx.current_fn_name = saved_fn_name
         ctx.local_fn_renames = saved_local_fn_renames
         ctx.inferred_local_types = saved_inferred_locals
+        ctx.borrowed_noncopy_params = saved_borrowed_nc
         ctx.self_ident = saved_self_ident
         return rep
     }
@@ -3788,6 +3817,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     ctx.current_fn_name = saved_fn_name
     ctx.local_fn_renames = saved_local_fn_renames
     ctx.inferred_local_types = saved_inferred_locals
+    ctx.borrowed_noncopy_params = saved_borrowed_nc
     ctx.self_ident = saved_self_ident
     FnReport {
         rust_name: raw_name

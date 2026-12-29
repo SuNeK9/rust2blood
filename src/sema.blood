@@ -1968,6 +1968,34 @@ priv fn infer_expr_depth(
                             }
                             return "Option<_>"
                         }
+                        if full == "String::new" || full == "std::string::String::new"
+                            || full == "String::with_capacity" || full == "std::string::String::with_capacity"
+                            || full == "String::from" || full == "std::string::String::from"
+                            || full == "String::from_utf8_lossy" || full == "std::string::String::from_utf8_lossy"
+                        {
+                            return "str"
+                        }
+                        if full == "String::from_utf8" || full == "std::string::String::from_utf8" {
+                            return "Result<str, std.Malformed>"
+                        }
+                        if full == "Vec::new" || full == "std::vec::Vec::new"
+                            || full == "Vec::with_capacity" || full == "std::vec::Vec::with_capacity"
+                        {
+                            return "Vec<_>"
+                        }
+                        if full == "HashMap::new" || full == "std::collections::HashMap::new"
+                            || full == "HashMap::with_capacity" || full == "std::collections::HashMap::with_capacity"
+                        {
+                            return "Map<_, _>"
+                        }
+                        if full == "BTreeMap::new" || full == "std::collections::BTreeMap::new" {
+                            return "std.OrderedMap<_, _>"
+                        }
+                        if full == "HashSet::new" || full == "std::collections::HashSet::new"
+                            || full == "BTreeSet::new" || full == "std::collections::BTreeSet::new"
+                        {
+                            return "Set<_>"
+                        }
                         if base == "Ok" && args.len == 1 {
                             let a0 = infer_expr_depth(ast, sema, locals, self_ty, pool_id(ast, args, 0), depth + 1)
                             if a0.len() > 0 {

@@ -4159,3 +4159,63 @@ test "emit and e2e blood check wave 3b option try combinators and slice vec map 
         check_emitted_pkg("wave3b_option_try_and_collections", src)?
     }
 }
+
+test "emit and e2e blood check wave 4b str push char range slice multi bounds move and const generic" {
+    let src = """
+    use std::collections::HashMap;
+    use std::fmt::Debug;
+    use std::hash::Hash;
+
+    pub fn repeat_char(c: char, n: usize) -> String {
+        let mut s = String::new();
+        for _ in 0..n {
+            s.push(c);
+        }
+        s
+    }
+
+    pub fn tail_slice(xs: &[bool], start: usize) -> usize {
+        let mut count: usize = 0;
+        for &b in &xs[start..xs.len()] {
+            if b { count += 1; }
+        }
+        count
+    }
+
+    pub struct Bag<T: Debug + Eq + Hash> {
+        items: HashMap<T, usize>,
+    }
+
+    impl<T: Debug + Eq + Hash> Bag<T> {
+        pub fn with_capacity(cap: usize) -> Self {
+            Self { items: HashMap::with_capacity(cap) }
+        }
+    }
+
+    pub struct PairVec {
+        pub a: Vec<u32>,
+        pub b: Vec<u32>,
+    }
+
+    impl PairVec {
+        pub fn new(a: Vec<u32>, b: Vec<u32>) -> Self {
+            Self { a, b }
+        }
+    }
+
+    pub fn decode_utf8(bytes: &[u8]) -> Result<String, &'static str> {
+        String::from_utf8(bytes.to_vec()).map_err(|_| "bad utf8")
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("std.text.push_scalar(mut s, c)")
+    assert out.code.contains("xs[start..xs.len()]")
+    assert out.code.contains("pub fn Bag.with_capacity<T: Eq + Hash>")
+    assert out.code.contains("a: a.clone()")
+    assert out.code.contains("std.text.from_utf8_slice(")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave4b_str_slice_bounds_move", src)?
+    }
+}
