@@ -958,6 +958,10 @@ priv fn EmitCtx.emit_type_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty
                     return
                 }
             }
+            if raw_path == "Hasher" && (ctx.local_def_set.contains("Hasher") || sema.structs.contains_str("Hasher") || sema.enums.contains_str("Hasher")) {
+                ctx.out.push_str("Hasher")
+                return
+            }
             if args.len == 0 && !ctx.fn_param_assoc_substs.is_empty() {
                 if ctx.fn_param_assoc_substs.get_view(raw_path) is .Some(mapped_assoc) {
                     ctx.out.push_str(mapped_assoc)
@@ -2772,7 +2776,7 @@ priv fn emit_param_list(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, params: Id
                         ctx.destructured_params.push((pname.clone(), p.pat))
                     }
                 }
-                if is_param_mut(ast, p) {
+                if is_param_mut(ast, p) && !ctx.shadowed_slice_params.contains(raw) {
                     ctx.out.push_str("mut ")
                     ctx.mut_vars.insert(raw.clone())
                 }

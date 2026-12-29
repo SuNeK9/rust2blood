@@ -261,7 +261,6 @@ pub fn map_rust_prim(name: str) -> Option<str> {
         "c_void" => .Some("u8")
         "Formatter" => .Some("std.text.Builder")
         "Chars" => .Some("std.text.Chars")
-        "Hasher" => .Some("std.hash.Hasher")
         _ => .None
     }
 }

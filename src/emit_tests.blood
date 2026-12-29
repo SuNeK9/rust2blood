@@ -4722,3 +4722,69 @@ test "emit and e2e blood check wave 14a and_then refmut closure alias map get in
         check_emitted_pkg("wave14a_and_then_refmut_map_get_into", src)?
     }
 }
+
+test "emit and e2e blood check wave 15a local hasher option try slice param debug_struct opt map str to_string" {
+    let src = """
+    use std::fmt;
+
+    pub struct Hasher {
+        pub state: u32,
+        pub spec: Option<u32>,
+    }
+
+    impl Hasher {
+        pub fn maybe_new(x: Option<u32>) -> Option<Self> {
+            Some(Hasher { state: 0, spec: Some(x?) })
+        }
+
+        pub fn new_or_base(x: Option<u32>) -> Self {
+            Self::maybe_new(x).unwrap_or_else(|| Hasher { state: 1, spec: None })
+        }
+    }
+
+    impl fmt::Debug for Hasher {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("Hasher").finish()
+        }
+    }
+
+    pub fn scan_slice(mut buf: &[u8]) -> usize {
+        if buf.len() >= 4 {
+            buf = &buf[4..];
+        }
+        buf.len()
+    }
+
+    pub fn call_scan(buf: &[u8]) -> usize {
+        scan_slice(buf)
+    }
+
+    pub fn str_own(s: &str) -> String {
+        s.to_string()
+    }
+
+    pub fn opt_map_add(o: Option<u64>) -> Option<u64> {
+        o.map(|x| x + 1)
+    }
+
+    pub fn slice_get_ovf(bs: &[u8], a: u64, b: u64) -> (Option<u8>, (u64, bool)) {
+        (bs.get(0).copied(), a.overflowing_sub(b))
+    }
+
+    pub fn box_vec() -> Vec<u16> {
+        vec![0u16; 4].into_boxed_slice().to_vec()
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert !out.code.contains("std.hash.Hasher")
+    assert !out.code.contains("fails { NotFound }")
+    assert out.code.contains("Result.Ok(())")
+    assert out.code.contains("pub fn scan_slice(buf: [u8])")
+    assert out.code.contains("s.clone()")
+    assert out.code.contains("std.u64.wrapping_sub(")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave15a_hasher_opt_try_slice_map", src)?
+    }
+}

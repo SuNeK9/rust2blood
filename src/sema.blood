@@ -1260,10 +1260,14 @@ priv fn build_fn_sig(ast: Ast, sema: SemaResult, fn_id: u32, owner_type: str, is
             .Normal => {
                 let raw_t = map_rust_type(ast, sema, p.ty)
                 let pt = subst_self_ty(raw_t, owner_type)
-                param_types.push(pt)
+                param_types.push(pt.clone())
                 param_names.push(strip_raw_ident(span_str(ast.src, p.name)))
                 if p.is_mut || is_mut_ref_ty(ast, p.ty) {
-                    mut_indices.push(non_self_idx)
+                    let praw = strip_raw_ident(span_str(ast.src, p.name))
+                    let is_shadowed_slice = pt.starts_with("[") && !pt.contains(";") && f.body != NO_ID && expr_reassigns_slice_var(ast, f.body, praw) && !expr_elem_mutates_var(ast, f.body, praw)
+                    if !is_shadowed_slice {
+                        mut_indices.push(non_self_idx)
+                    }
                 }
                 non_self_idx += 1
             }
@@ -1283,7 +1287,11 @@ priv fn build_fn_sig(ast: Ast, sema: SemaResult, fn_id: u32, owner_type: str, is
     for i in 0..param_names.len() {
         if param_names.get_view(i) is .Some(pn) {
             if vec_has_str(facts.mutated_vars, pn.to_owned()) {
-                let _ = push_unique_u32(mut mut_indices, i.to_u32())
+                let pt_i = if i < param_types.len() { param_types[i].clone() } else { "" }
+                let is_shadowed_slice = pt_i.starts_with("[") && !pt_i.contains(";") && f.body != NO_ID && expr_reassigns_slice_var(ast, f.body, pn.to_owned()) && !expr_elem_mutates_var(ast, f.body, pn.to_owned())
+                if !is_shadowed_slice {
+                    let _ = push_unique_u32(mut mut_indices, i.to_u32())
+                }
             }
         }
     }
@@ -1292,8 +1300,6 @@ priv fn build_fn_sig(ast: Ast, sema: SemaResult, fn_id: u32, owner_type: str, is
     if facts.has_try {
         if extract_two_generic_args(ret_type, "Result<") is .Some((_, err_t)) {
             fails_types.push(err_t)
-        } else if ret_type.starts_with("Option<") && facts.has_non_let_try {
-            fails_types.push("NotFound")
         }
     }
 
@@ -2191,7 +2197,7 @@ priv fn infer_std_method_ret(recv_t: str, method: str) -> str {
             }
             ""
         }
-        "or_else" | "copied" | "cloned" | "as_ref" | "as_deref" | "to_le" | "from_le" | "to_be" | "from_be" | "to_ne" | "from_ne" => recv_t.clone()
+        "or_else" | "copied" | "cloned" | "as_ref" | "as_deref" | "into_boxed_slice" | "to_le" | "from_le" | "to_be" | "from_be" | "to_ne" | "from_ne" => recv_t.clone()
         "ok" => {
             if extract_two_generic_args(recv_t, "Result<") is .Some((ok_t, _)) {
                 return format_generic_1("Option", ok_t)
