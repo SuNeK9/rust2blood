@@ -2421,3 +2421,32 @@ test "e2e wave 23b workspace module alias and glob rewrite on colliding consts a
         assert lib_blood.contains("b_common_mix(x)")
     }
 }
+
+test "wave 24b u8 table const shift rhs cast and impl str flattened collision" {
+    let u8c = Set.new<str>()
+    let tables_code = "pub const WIDTH_LEAVES: Align32<Vec<Vec<u8>>> = Align32 { f0: [[1, 2]] }\npub const WIDE: Vec<u32> = [1, 2]\n"
+    ws_collect_u8_table_consts(tables_code, mut u8c)
+    assert u8c.contains("WIDTH_LEAVES")
+    assert !u8c.contains("WIDE")
+
+    let use_code = "pub fn f(cp: u64) -> u8 {\n    let packed = WIDTH_LEAVES.f0[0][0]\n    let w = packed >> (2 * (cp & 3)) & 3\n    w\n}\n"
+    let rw = ws_rewrite_u8_table_shifts(use_code, u8c)
+    assert rw.contains("packed >> (2 * (cp & 3)).to_u8() & 3")
+
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave24b_str_impl_collision"
+        let in_dir = "${base}/pkg"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all("${in_dir}/src") catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[package]\nname = \"uwmini\"\nedition = \"2021\"\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/lookup.rs", "pub fn str_width(x: u64) -> u64 { x + 1 }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/lib.rs", "mod lookup;\npub trait Width { fn width(&self) -> u64; }\nimpl Width for str { fn width(&self) -> u64 { lookup::str_width(self.len() as u64) } }\n") catch { _ => {} }
+        let rep = run_workspace(in_dir, out_dir, WorkspaceOptions {
+            namespace_name: "uwmini",
+            check: true,
+        }) catch { _ => { assert false; return } }
+        let lib_blood = std.sys.Fs.read_text("${out_dir}/src/lib.blood") catch { _ => { assert false; return } }
+        assert lib_blood.contains("lookup_str_width")
+        assert rep.check_ok
+    }
+}
