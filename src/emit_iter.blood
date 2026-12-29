@@ -30,6 +30,7 @@ priv enum IterSrcKind {
     Normal
     Chars
     Bytes
+    EncodeUtf16
     CharIndices
     Lines
     Split { sep: u32 }
@@ -52,7 +53,7 @@ priv enum IterSrcKind {
     Drain { range: u32 }
     ExtractIf { range: u32, pred: u32 }
     Splice { range: u32, rep: u32 }
-    ChunkBy { pred: u32 }
+    ChunkBy { pred: u32, is_mut: bool }
     StrMatches { pat: u32, with_idx: bool, is_rev: bool }
     Once { val: u32 }
     OnceWith { gen_fn: u32 }
@@ -212,8 +213,8 @@ priv fn is_iter_chain_expr(ast: Ast, expr_id: u32) -> bool {
             .MethodCall { receiver: _, method: msp, turbofish: _, args: _ } => {
                 let m = span_str(ast.src, msp)
                 return match m {
-                    "iter" | "into_iter" | "iter_mut" | "bytes" | "chars" | "char_indices"
-                    | "lines" | "split" | "split_inclusive" | "split_terminator" | "splitn" | "rsplit" | "rsplitn" | "split_whitespace" | "split_ascii_whitespace" | "matches" | "match_indices" | "rmatches" | "rmatch_indices" | "chunks" | "chunks_mut" | "chunks_exact" | "chunks_exact_mut" | "array_chunks" | "rchunks" | "rchunks_exact" | "windows" | "array_windows" | "chunk_by" | "drain" | "extract_if" | "splice"
+                    "iter" | "into_iter" | "iter_mut" | "bytes" | "chars" | "encode_utf16" | "char_indices"
+                    | "lines" | "split" | "split_inclusive" | "split_terminator" | "splitn" | "rsplit" | "rsplitn" | "split_whitespace" | "split_ascii_whitespace" | "matches" | "match_indices" | "rmatches" | "rmatch_indices" | "chunks" | "chunks_mut" | "chunks_exact" | "chunks_exact_mut" | "array_chunks" | "rchunks" | "rchunks_exact" | "windows" | "array_windows" | "chunk_by" | "chunk_by_mut" | "drain" | "extract_if" | "splice"
                     | "keys" | "into_keys" | "values" | "into_values"
                     | "copied" | "cloned" | "by_ref" | "fuse"
                     | "filter" | "filter_map" | "map_while" | "flat_map" | "flatten" | "scan" | "inspect" | "map" | "enumerate"
@@ -771,6 +772,11 @@ priv fn collect_iter_chain(ast: Ast, start_expr: u32) -> (bool, u32, IterSrcKind
                     src_kind = .Chars
                     found_source = true
                     break
+                } else if m == "encode_utf16" && margs.len == 0 {
+                    source_expr = next_recv
+                    src_kind = .EncodeUtf16
+                    found_source = true
+                    break
                 } else if m == "char_indices" && margs.len == 0 {
                     source_expr = next_recv
                     src_kind = .CharIndices
@@ -871,9 +877,9 @@ priv fn collect_iter_chain(ast: Ast, start_expr: u32) -> (bool, u32, IterSrcKind
                     src_kind = .Splice { range: ast.id_pool[margs.start.to_u64()], rep: ast.id_pool[(margs.start + 1).to_u64()] }
                     found_source = true
                     break
-                } else if m == "chunk_by" && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
+                } else if (m == "chunk_by" || m == "chunk_by_mut") && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
                     source_expr = next_recv
-                    src_kind = .ChunkBy { pred: ast.id_pool[margs.start.to_u64()] }
+                    src_kind = .ChunkBy { pred: ast.id_pool[margs.start.to_u64()], is_mut: m == "chunk_by_mut" }
                     found_source = true
                     break
                 } else if m == "array_windows" && margs.len == 0 && mtf.len == 1 {
@@ -1699,7 +1705,7 @@ priv fn parse_pair_vec_tys(ty: str) -> (str, str) {
 
 priv fn is_iter_terminal(m: str) -> bool {
     match m {
-        "sum" | "product" | "count" | "fold" | "rfold" | "try_fold" | "try_rfold" | "try_for_each" | "reduce" | "try_reduce"
+        "sum" | "product" | "count" | "fold" | "rfold" | "try_fold" | "try_rfold" | "try_for_each" | "try_find" | "reduce" | "try_reduce"
         | "any" | "all" | "find" | "rfind" | "find_map" | "position" | "rposition"
         | "min" | "max" | "min_by" | "max_by" | "min_by_key" | "max_by_key"
         | "nth" | "nth_back" | "last" | "collect" | "partition" | "unzip" | "for_each"
@@ -1975,7 +1981,36 @@ priv fn emit_splice_loop(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, src_expr:
     ctx.indent += 1
 }
 
-priv fn emit_chunk_by_loop(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, src_expr: u32, pred: u32, elem: str, need_indent: bool) {
+priv fn emit_encode_utf16_loop(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, src_expr: u32, elem: str, is_rev: bool, need_indent: bool) {
+    let uv = ctx.fresh_tmp("u16v")
+    let uc = ctx.fresh_tmp("u16c")
+    let ucp = ctx.fresh_tmp("u16cp")
+    let uoff = ctx.fresh_tmp("u16off")
+    if need_indent { ctx.write_indent() }
+    ctx.out.push_str("let ${uv}: Vec<u16> = []\n")
+    ctx.write_indent()
+    ctx.out.push_str("for ${uc} in ")
+    emit_expr(mut ctx, ast, sema, src_expr)
+    ctx.out.push_str(".chars() {\n")
+    ctx.indent += 1
+    ctx.push_line("let ${ucp}: u32 = ${uc}")
+    ctx.push_line("if ${ucp} < 65536 { ${uv}.push(${ucp}.to_u16()) } else { let ${uoff} = ${ucp} - 65536; ${uv}.push((55296 + (${uoff} >> 10)).to_u16()); ${uv}.push((56320 + (${uoff} & 1023)).to_u16()) }")
+    ctx.indent -= 1
+    ctx.push_line("}")
+    if is_rev {
+        let uri = ctx.fresh_tmp("u16ri")
+        ctx.push_line("let ${uri}: u64 = ${uv}.len()")
+        ctx.push_line("while ${uri} > 0 {")
+        ctx.indent += 1
+        ctx.push_line("${uri} -= 1")
+        ctx.push_line("let ${elem} = ${uv}[${uri}]")
+    } else {
+        ctx.push_line("for ${elem} in ${uv} {")
+        ctx.indent += 1
+    }
+}
+
+priv fn emit_chunk_by_loop(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, src_expr: u32, pred: u32, elem: str, need_indent: bool, is_mut: bool) -> str {
     let cb = unwrap_parens_id(ast, pred)
     let (_, _, body_id) = unpack_closure2(ast, cb)
     let cbs = ctx.fresh_tmp("cbs")
@@ -1983,19 +2018,33 @@ priv fn emit_chunk_by_loop(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, src_exp
     let cbst = ctx.fresh_tmp("cbst")
     let cba = ctx.fresh_tmp("cba")
     let cbb = ctx.fresh_tmp("cbb")
-    if need_indent { ctx.write_indent() }
-    ctx.out.push_str("let ${cbs} = ")
-    emit_expr(mut ctx, ast, sema, src_expr)
-    ctx.out.push_byte('\n')
+    if !is_mut {
+        if need_indent { ctx.write_indent() }
+        ctx.out.push_str("let ${cbs} = ")
+        emit_expr(mut ctx, ast, sema, src_expr)
+        ctx.out.push_byte('\n')
+    }
     ctx.push_line("let ${cbi}: u64 = 0")
-    ctx.push_line("while ${cbi} < ${cbs}.len() {")
+    ctx.write_indent()
+    ctx.out.push_str("while ${cbi} < ")
+    if is_mut { emit_expr(mut ctx, ast, sema, src_expr) } else { ctx.out.push_str(cbs) }
+    ctx.out.push_str(".len() {\n")
     ctx.indent += 1
     ctx.push_line("let ${cbst} = ${cbi}")
     ctx.push_line("${cbi} += 1")
-    ctx.push_line("while ${cbi} < ${cbs}.len() {")
+    ctx.write_indent()
+    ctx.out.push_str("while ${cbi} < ")
+    if is_mut { emit_expr(mut ctx, ast, sema, src_expr) } else { ctx.out.push_str(cbs) }
+    ctx.out.push_str(".len() {\n")
     ctx.indent += 1
-    ctx.push_line("let ${cba} = ${cbs}[${cbi} - 1]")
-    ctx.push_line("let ${cbb} = ${cbs}[${cbi}]")
+    ctx.write_indent()
+    ctx.out.push_str("let ${cba} = ")
+    if is_mut { emit_expr(mut ctx, ast, sema, src_expr) } else { ctx.out.push_str(cbs) }
+    ctx.out.push_str("[${cbi} - 1]\n")
+    ctx.write_indent()
+    ctx.out.push_str("let ${cbb} = ")
+    if is_mut { emit_expr(mut ctx, ast, sema, src_expr) } else { ctx.out.push_str(cbs) }
+    ctx.out.push_str("[${cbi}]\n")
     if body_id != NO_ID {
         emit_closure_param_pat(mut ctx, ast, sema, cb, 0, cba)
         emit_closure_param_pat(mut ctx, ast, sema, cb, 1, cbb)
@@ -2010,7 +2059,15 @@ priv fn emit_chunk_by_loop(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, src_exp
     ctx.push_line("${cbi} += 1")
     ctx.indent -= 1
     ctx.push_line("}")
-    ctx.push_line("let ${elem} = ${cbs}[${cbst}..${cbi}]")
+    if is_mut {
+        ctx.write_indent()
+        ctx.out.push_str("let ${elem} = ")
+        emit_expr(mut ctx, ast, sema, src_expr)
+        ctx.out.push_str("[${cbst}..${cbi}].to_vec()\n")
+    } else {
+        ctx.push_line("let ${elem} = ${cbs}[${cbst}..${cbi}]")
+    }
+    cbst
 }
 
 priv fn emit_drain_loop(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, src_expr: u32, range_id: u32, elem: str, elem_ty_fb: str, need_indent: bool) {
@@ -3171,6 +3228,11 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                 src_expr = receiver
                 matched_any = true
                 break
+            } else if m == "encode_utf16" && args.len == 0 {
+                src_kind = .EncodeUtf16
+                src_expr = receiver
+                matched_any = true
+                break
             } else if m == "bytes" && args.len == 0 {
                 src_kind = .Bytes
                 src_expr = receiver
@@ -3233,8 +3295,8 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                 src_expr = receiver
                 matched_any = true
                 break
-            } else if m == "chunk_by" && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
-                src_kind = .ChunkBy { pred: ast.id_pool[args.start.to_u64()] }
+            } else if (m == "chunk_by" || m == "chunk_by_mut") && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                src_kind = .ChunkBy { pred: ast.id_pool[args.start.to_u64()], is_mut: m == "chunk_by_mut" }
                 src_expr = receiver
                 matched_any = true
                 break
@@ -4246,13 +4308,20 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
         }
     } else if has_rev && src_is_range {
         if ast.exprs[src_unwrap.to_u64()].kind is .Range { lo, hi, inclusive } {
+            let (lo_un, lo_neg) = int_lit_is_unsuffixed(ast, lo)
+            let (hi_un, hi_neg) = int_lit_is_unsuffixed(ast, hi)
+            let r_annot = if (lo == NO_ID || lo_un) && (hi == NO_ID || hi_un) {
+                if lo_neg || hi_neg { ": i64" } else { ": u64" }
+            } else {
+                ""
+            }
             let rlo = ctx.fresh_tmp("frlo")
             ctx.write_indent()
-            ctx.out.push_str("let ${rlo} = ")
+            ctx.out.push_str("let ${rlo}${r_annot} = ")
             if lo != NO_ID { emit_expr(mut ctx, ast, sema, lo) } else { ctx.out.push_byte('0') }
             ctx.out.push_byte('\n')
             ctx.write_indent()
-            ctx.out.push_str("let ${elem} = ")
+            ctx.out.push_str("let ${elem}${r_annot} = ")
             if hi != NO_ID { emit_expr(mut ctx, ast, sema, hi) } else { ctx.out.push_byte('0') }
             ctx.out.push_byte('\n')
             if inclusive { ctx.push_line("${elem} += 1") }
@@ -4862,6 +4931,9 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
             ctx.out.push_str(") {\n")
             ctx.indent += 1
         }
+        .EncodeUtf16 => {
+            emit_encode_utf16_loop(mut ctx, ast, sema, src_expr, elem, has_rev, wrap_block)
+        }
         .MapKeys { ordered } => {
             if wrap_block { ctx.write_indent() }
             ctx.out.push_str("for ${elem} in ")
@@ -4968,8 +5040,15 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
         .Splice { range, rep } => {
             emit_splice_loop(mut ctx, ast, sema, src_expr, range, rep, elem, "", wrap_block)
         }
-        .ChunkBy { pred } => {
-            emit_chunk_by_loop(mut ctx, ast, sema, src_expr, pred, elem, wrap_block)
+        .ChunkBy { pred, is_mut } => {
+            let cbst = emit_chunk_by_loop(mut ctx, ast, sema, src_expr, pred, elem, wrap_block, is_mut)
+            if is_mut && !has_enum && !has_zip && !has_pred && pat != NO_ID && pat.to_u64() < ast.pats.len() {
+                if ast.pats[pat.to_u64()].kind is .Ident { name, .. } {
+                    chunks_mut_wb_src = src_expr
+                    chunks_mut_wb_start = cbst
+                    chunks_mut_wb_var = escape_blood_ident(span_str(ast.src, name))
+                }
+            }
         }
         .StrMatches { pat: spat, with_idx, is_rev } => {
             emit_str_matches_loop(mut ctx, ast, sema, src_expr, spat, elem, with_idx, is_rev, wrap_block)
@@ -5827,11 +5906,12 @@ priv fn infer_chain_elem_ty_upto(ast: Ast, sema: SemaResult, locals: Map<str, st
     let base = match chain.src_kind {
         .Chars => "u32"
         .Bytes => "u8"
+        .EncodeUtf16 => "u16"
         .CharIndices => "(u64, u32)"
         .Lines | .SplitInclusive { sep: _ } | .SplitTerminator { sep: _ } | .SplitN { count: _, sep: _ } | .RSplitN { count: _, sep: _ } | .SplitWhitespace => "str"
         .StrMatches { pat: _, with_idx, is_rev: _ } => if with_idx { "(u64, str)" } else { "str" }
         .Split { sep } | .RSplit { sep } => if is_closure_expr_id(ast, sep) { "" } else { "str" }
-        .Chunks { size: _, exact: _, size_span: _ } | .RChunks { size: _, exact: _ } | .Windows { size: _, size_span: _ } | .ChunkBy { pred: _ } | .Empty => ""
+        .Chunks { size: _, exact: _, size_span: _ } | .RChunks { size: _, exact: _ } | .Windows { size: _, size_span: _ } | .ChunkBy { pred: _, is_mut: _ } | .Empty => ""
         .Once { val } | .Repeat { val } | .RepeatN { val, count: _ } => infer_expr_type(ast, sema, locals, val)
         .Successors { init, next_fn: _ } => unwrap_result_or_option_inner(infer_expr_type(ast, sema, locals, init))
         .RepeatWith { gen_fn } | .OnceWith { gen_fn } => {
@@ -6483,7 +6563,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         if b != NO_ID {
             try_fold_is_result = expr_mentions_result_ctor(ast, b)
         }
-    } else if (chain.terminal == "try_for_each" || chain.terminal == "try_reduce") && chain.term_args.len == 1 && chain.term_args.start.to_u64() < ast.id_pool.len() {
+    } else if (chain.terminal == "try_for_each" || chain.terminal == "try_reduce" || chain.terminal == "try_find") && chain.term_args.len == 1 && chain.term_args.start.to_u64() < ast.id_pool.len() {
         let cb = ast.id_pool[chain.term_args.start.to_u64()]
         let (_, b) = unpack_closure1(ast, cb)
         if b != NO_ID {
@@ -6955,6 +7035,23 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             }
             ctx.push_line("let ${try_fold_ok_var} = true")
         }
+        "try_find" => {
+            let el_ty = infer_chain_elem_ty(ast, sema, ctx.locals, chain)
+            if try_fold_is_result {
+                if ctx.current_fn_ret.starts_with("Result<") {
+                    ctx.push_line("let ${try_fold_res_var}: ${ctx.current_fn_ret} = .Ok(.None)")
+                } else {
+                    ctx.push_line("let ${try_fold_res_var} = Result.Ok(Option.None)")
+                }
+            } else {
+                if !el_ty.is_empty() && !has_infer_placeholder(el_ty) {
+                    ctx.push_line("let ${acc}: Option<${el_ty}> = .None")
+                } else {
+                    ctx.push_line("let ${acc} = Option.None")
+                }
+                ctx.push_line("let ${try_fold_ok_var} = true")
+            }
+        }
         "try_for_each" => {
             if try_fold_is_result {
                 if ctx.current_fn_ret.starts_with("Result<") {
@@ -6986,6 +7083,18 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                 ctx.push_line(try_fold_res_var)
             } else {
                 ctx.push_line("if ${try_fold_ok_var} { Option.Some(${acc}) } else { Option.None }")
+            }
+        }
+    } else if chain.terminal == "try_find" {
+        if try_fold_is_result {
+            ctx.push_line(try_fold_res_var)
+        } else {
+            let el_ty = infer_chain_elem_ty(ast, sema, ctx.locals, chain)
+            if !el_ty.is_empty() && !has_infer_placeholder(el_ty) {
+                ctx.push_line("let ${try_fold_res_var}: Option<Option<${el_ty}>> = if ${try_fold_ok_var} { .Some(${acc}) } else { .None }")
+                ctx.push_line(try_fold_res_var)
+            } else {
+                ctx.push_line("if ${try_fold_ok_var} { .Some(${acc}) } else { .None }")
             }
         }
     } else if chain.terminal == "try_for_each" {
@@ -7134,7 +7243,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
 
     let needs_idx = has_skip || (has_step && !direct_range_step)
     let needs_pos = chain.terminal == "position" || chain.terminal == "rposition"
-    let nested_short_circuit = has_nested_loop && (has_take || collect_is_fallible_opt || collect_is_fallible_res || chain.terminal == "any" || chain.terminal == "all" || chain.terminal == "find" || chain.terminal == "rfind" || chain.terminal == "position" || chain.terminal == "nth" || chain.terminal == "nth_back" || chain.terminal == "try_fold" || chain.terminal == "try_rfold" || chain.terminal == "try_reduce" || chain.terminal == "try_for_each" || chain.terminal == "find_map" || chain.terminal == "eq" || chain.terminal == "eq_by" || chain.terminal == "ne" || chain.terminal == "cmp" || chain.terminal == "cmp_by" || chain.terminal == "lt" || chain.terminal == "le" || chain.terminal == "gt" || chain.terminal == "ge" || chain.terminal == "partial_cmp" || chain.terminal == "is_sorted" || chain.terminal == "is_sorted_by" || chain.terminal == "is_sorted_by_key")
+    let nested_short_circuit = has_nested_loop && (has_take || collect_is_fallible_opt || collect_is_fallible_res || chain.terminal == "any" || chain.terminal == "all" || chain.terminal == "find" || chain.terminal == "rfind" || chain.terminal == "position" || chain.terminal == "nth" || chain.terminal == "nth_back" || chain.terminal == "try_fold" || chain.terminal == "try_rfold" || chain.terminal == "try_reduce" || chain.terminal == "try_for_each" || chain.terminal == "try_find" || chain.terminal == "find_map" || chain.terminal == "eq" || chain.terminal == "eq_by" || chain.terminal == "ne" || chain.terminal == "cmp" || chain.terminal == "cmp_by" || chain.terminal == "lt" || chain.terminal == "le" || chain.terminal == "gt" || chain.terminal == "ge" || chain.terminal == "partial_cmp" || chain.terminal == "is_sorted" || chain.terminal == "is_sorted_by" || chain.terminal == "is_sorted_by_key")
     let handled_take_rev = has_rev && take_before_rev && !has_skip && !has_filter_like && !has_step && !has_chain && zip_count == 0
     let handled_skip_rev = has_rev && skip_before_rev && !has_take && !has_filter_like && !has_step && !has_chain && zip_count == 0
     let zip_rev_mode = has_rev && zip_count == 1 && zip_vars.len() == 1 && !zip_is_range[0] && !zip_is_iter[0] && !has_filter_like && !has_skip && !has_take && !has_step && !has_chain && !src_is_range && (chain.src_kind is .Normal)
@@ -7729,8 +7838,10 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         emit_extract_if_loop(mut ctx, ast, sema, chain.source, range, pred, elem, collect_elem_ty, true, has_rev)
     } else if chain.src_kind is .Splice { range, rep } {
         emit_splice_loop(mut ctx, ast, sema, chain.source, range, rep, elem, collect_elem_ty, true)
-    } else if chain.src_kind is .ChunkBy { pred } {
-        emit_chunk_by_loop(mut ctx, ast, sema, chain.source, pred, elem, true)
+    } else if chain.src_kind is .EncodeUtf16 {
+        emit_encode_utf16_loop(mut ctx, ast, sema, chain.source, elem, has_rev, true)
+    } else if chain.src_kind is .ChunkBy { pred, is_mut } {
+        let _ = emit_chunk_by_loop(mut ctx, ast, sema, chain.source, pred, elem, true, is_mut)
     } else if chain.src_kind is .StrMatches { pat: spat, with_idx, is_rev } {
         emit_str_matches_loop(mut ctx, ast, sema, chain.source, spat, elem, with_idx, is_rev, true)
     } else if chain.src_kind is .SplitInclusive { sep } {
@@ -8815,6 +8926,39 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                 }
             }
         }
+        "try_find" => {
+            if chain.term_args.len == 1 && chain.term_args.start.to_u64() < ast.id_pool.len() {
+                let cb = ast.id_pool[chain.term_args.start.to_u64()]
+                let (_, b) = unpack_closure1(ast, cb)
+                let tfv = ctx.fresh_tmp("tfnd")
+                let tf_annot = if try_fold_is_result {
+                    if extract_two_generic_args(ctx.current_fn_ret, "Result<") is .Some((_, err_t)) {
+                        ": Result<bool, ${err_t}>"
+                    } else {
+                        ""
+                    }
+                } else {
+                    ": Option<bool>"
+                }
+                if b != NO_ID {
+                    emit_closure_param_pat(mut ctx, ast, sema, cb, 0, cur_elem)
+                    ctx.write_indent()
+                    ctx.out.push_str("let ${tfv}${tf_annot} = ")
+                    emit_closure_body_expr(mut ctx, ast, sema, b, false)
+                    ctx.out.push_byte('\n')
+                } else {
+                    ctx.write_indent()
+                    ctx.out.push_str("let ${tfv}${tf_annot} = ")
+                    emit_unary_fn_call(mut ctx, ast, sema, cb, cur_elem)
+                    ctx.out.push_byte('\n')
+                }
+                if try_fold_is_result {
+                    ctx.push_line("match ${tfv} { .Ok(_tfok) => { if _tfok { ${try_fold_res_var} = .Ok(.Some(${cur_elem})); ${brk_stmt} } }, .Err(_te) => { ${try_fold_res_var} = .Err(_te); ${brk_stmt} } }")
+                } else {
+                    ctx.push_line("match ${tfv} { .Some(_tfok) => { if _tfok { ${acc} = .Some(${cur_elem}); ${brk_stmt} } }, .None => { ${try_fold_ok_var} = false; ${brk_stmt} } }")
+                }
+            }
+        }
         "try_for_each" => {
             if chain.term_args.len == 1 && chain.term_args.start.to_u64() < ast.id_pool.len() {
                 let cb = ast.id_pool[chain.term_args.start.to_u64()]
@@ -9341,6 +9485,18 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                 ctx.push_line(try_fold_res_var)
             } else {
                 ctx.push_line("if ${try_fold_ok_var} { Option.Some(${acc}) } else { Option.None }")
+            }
+        }
+    } else if chain.terminal == "try_find" {
+        if try_fold_is_result {
+            ctx.push_line(try_fold_res_var)
+        } else {
+            let el_ty = infer_chain_elem_ty(ast, sema, ctx.locals, chain)
+            if !el_ty.is_empty() && !has_infer_placeholder(el_ty) {
+                ctx.push_line("let ${try_fold_res_var}: Option<Option<${el_ty}>> = if ${try_fold_ok_var} { .Some(${acc}) } else { .None }")
+                ctx.push_line(try_fold_res_var)
+            } else {
+                ctx.push_line("if ${try_fold_ok_var} { .Some(${acc}) } else { .None }")
             }
         }
     } else if chain.terminal == "try_for_each" {
@@ -14159,5 +14315,94 @@ test "iter wave79d slice_split_incl_rev map_set_extract_if array_chunks_rem sci_
     assert(!out.code.contains(".remainder("))
     provide { std.sys.Host } {
         check_iter_e2e("wave79d_ssi_ms_ex_ac_sci", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave80d encode_utf16 try_find chunk_by_mut rev_range_u64 and inline_fmt e2e" {
+    let src = """
+    use std::collections::BTreeMap;
+
+    #[derive(Debug)]
+    pub struct Pt { pub x: i64, pub y: i64 }
+
+    #[derive(Debug)]
+    pub enum Tag { On, Val(i64) }
+
+    pub fn utf16_ops(s: &str) -> (Vec<u16>, Vec<u16>, usize) {
+        let fwd: Vec<u16> = s.encode_utf16().collect();
+        let rev: Vec<u16> = s.encode_utf16().rev().collect();
+        let mut cnt: usize = 0;
+        for _ in s.encode_utf16() {
+            cnt += 1;
+        }
+        (fwd, rev, cnt)
+    }
+
+    pub fn try_find_res(xs: &[i64]) -> Result<Option<i64>, i64> {
+        xs.iter().copied().try_find(|x| {
+            if x < 0 { Err(x) } else { Ok(x > 3) }
+        })
+    }
+
+    pub fn try_find_opt(xs: &[i64]) -> Option<Option<i64>> {
+        xs.iter().copied().try_find(|x| {
+            if x < 0 { None } else { Some(x % 2 == 0) }
+        })
+    }
+
+    pub fn chunk_by_mut_bump(xs: &mut [i64]) {
+        for grp in xs.chunk_by_mut(|a, b| *a == *b) {
+            let bonus = grp.len() as i64;
+            for i in 0..grp.len() {
+                grp[i] += bonus;
+            }
+        }
+    }
+
+    pub fn rev_range_lit() -> usize {
+        let mut acc: usize = 0;
+        for q in (1..4).rev() {
+            acc = acc * 10 + q;
+        }
+        acc
+    }
+
+    pub fn inline_adv_fmt() -> String {
+        let f = 12.3456_f64;
+        let n = 255u64;
+        let s = 42i64;
+        let pt = Pt { x: 1, y: 2 };
+        let en: Tag = Tag::Val(7);
+        let mut mp: BTreeMap<i64, &str> = BTreeMap::new();
+        mp.insert(1, "ok");
+        format!("{f:.2}|{f:>12.2e}|{n:#>10x}|{s:+06}|{pt:?}|{en:?}|{mp:?}")
+    }
+
+    #[test]
+    fn test_wave80d_runtime() {
+        let (fwd, rev, cnt) = utf16_ops("A😀");
+        assert_eq!(fwd, vec![0x41u16, 0xD83Du16, 0xDE00u16]);
+        assert_eq!(rev, vec![0xDE00u16, 0xD83Du16, 0x41u16]);
+        assert_eq!(cnt, 3);
+        assert_eq!(try_find_res(&[1, 2, 5, -1]), Ok(Some(5)));
+        assert_eq!(try_find_res(&[1, -9, 5]), Err(-9));
+        assert_eq!(try_find_res(&[1, 2, 3]), Ok(None));
+        assert_eq!(try_find_opt(&[1, 3, 4]), Some(Some(4)));
+        assert_eq!(try_find_opt(&[1, -2, 4]), None);
+        let mut arr = [1i64, 1, 2, 3, 3, 3];
+        chunk_by_mut_bump(&mut arr);
+        assert_eq!(arr, [3, 3, 3, 6, 6, 6]);
+        assert_eq!(rev_range_lit(), 321);
+        let fs = inline_adv_fmt();
+        assert_eq!(fs, "12.35|      1.23e1|      0xff|+00042|Pt { x: 1, y: 2 }|Val(7)|{1: \"ok\"}");
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(out.parse_errors.is_empty())
+    assert(!out.code.contains(".encode_utf16("))
+    assert(!out.code.contains(".try_find("))
+    assert(!out.code.contains(".chunk_by_mut("))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave80d_u16_tf_cbm_ifmt", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }
