@@ -2163,6 +2163,105 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
     if has_step && src_is_range && !has_enum && !has_rev && !has_skip && !has_take && !has_chain && !has_zip && !has_pred {
         return false
     }
+    // Fast path for `for (a, chunk) in src.iter().zip(target.chunks[_exact][_mut](sz))`
+    // (supports mutable scratch + writeback on `[T]` slices like official BLAKE3's `root_output_bytes`).
+    if has_zip && zip_others.len() == 1 && !has_pred && !has_step && !has_chain && !has_rev && pat != NO_ID && pat.to_u64() < ast.pats.len() {
+        let zo = unwrap_parens_id(ast, zip_others[0])
+        if zo != NO_ID && zo.to_u64() < ast.exprs.len() {
+            if ast.exprs[zo.to_u64()].kind is .MethodCall { receiver: zcr, method: zcm, turbofish: _, args: zca } && zca.len == 1 && zca.start.to_u64() < ast.id_pool.len() {
+                let zmn = span_str(ast.src, zcm)
+                if zmn == "chunks" || zmn == "chunks_mut" || zmn == "chunks_exact" || zmn == "chunks_exact_mut" {
+                    if ast.pats[pat.to_u64()].kind is .Tuple { elems: zpe } && zpe.len == 2 && zpe.start.to_u64() < ast.id_pool.len() && (zpe.start + 1).to_u64() < ast.id_pool.len() {
+                        let p0 = ast.id_pool[zpe.start.to_u64()]
+                        let p1 = ast.id_pool[(zpe.start + 1).to_u64()]
+                        let z_mut = zmn == "chunks_mut" || zmn == "chunks_exact_mut"
+                        let z_exact = zmn == "chunks_exact" || zmn == "chunks_exact_mut"
+                        let z_sz = ast.id_pool[zca.start.to_u64()]
+                        let zcsz = ctx.fresh_tmp("zcsz")
+                        let zci = ctx.fresh_tmp("zci")
+                        let zcst = ctx.fresh_tmp("zcst")
+                        let zcend = ctx.fresh_tmp("zcend")
+                        let zfel = ctx.fresh_tmp("zfel")
+                        let z_p1_name = if p1 != NO_ID && p1.to_u64() < ast.pats.len() && ast.pats[p1.to_u64()].kind is .Ident { name, is_mut: _, is_ref: _, subpat: _ } {
+                            escape_blood_ident(span_str(ast.src, name))
+                        } else {
+                            ctx.fresh_tmp("zcch")
+                        }
+                        let zsrc_ty = infer_expr_type(ast, sema, ctx.locals, zcr)
+                        let z_use_slice_mut = z_mut && zsrc_ty.starts_with("Vec<")
+                        ctx.out.push_str("{\n")
+                        ctx.indent += 1
+                        ctx.write_indent()
+                        ctx.out.push_str("let ${zcsz}: u64 = ")
+                        emit_expr(mut ctx, ast, sema, z_sz)
+                        ctx.out.push_byte('\n')
+                        ctx.push_line("let ${zci}: u64 = 0")
+                        ctx.write_indent()
+                        ctx.out.push_str("for ${zfel} in ")
+                        emit_expr(mut ctx, ast, sema, src_expr)
+                        ctx.out.push_str(" {\n")
+                        ctx.indent += 1
+                        ctx.write_indent()
+                        if z_exact {
+                            ctx.out.push_str("if ${zci} + ${zcsz} > ")
+                            emit_expr(mut ctx, ast, sema, zcr)
+                            ctx.out.push_str(".len() { break }\n")
+                            ctx.push_line("let ${zcst} = ${zci}")
+                            ctx.push_line("let ${zcend} = ${zcst} + ${zcsz}")
+                        } else {
+                            ctx.out.push_str("if ${zci} >= ")
+                            emit_expr(mut ctx, ast, sema, zcr)
+                            ctx.out.push_str(".len() { break }\n")
+                            ctx.push_line("let ${zcst} = ${zci}")
+                            ctx.write_indent()
+                            ctx.out.push_str("let ${zcend} = if ${zcst} + ${zcsz} < ")
+                            emit_expr(mut ctx, ast, sema, zcr)
+                            ctx.out.push_str(".len() { ${zcst} + ${zcsz} } else { ")
+                            emit_expr(mut ctx, ast, sema, zcr)
+                            ctx.out.push_str(".len() }\n")
+                        }
+                        ctx.push_line("${zci} += ${zcsz}")
+                        ctx.write_indent()
+                        ctx.out.push_str("let ")
+                        emit_pat(mut ctx, ast, sema, p0)
+                        ctx.out.push_str(" = ${zfel}\n")
+                        ctx.write_indent()
+                        ctx.out.push_str("let ")
+                        emit_pat(mut ctx, ast, sema, p1)
+                        ctx.out.push_str(" = ")
+                        emit_expr(mut ctx, ast, sema, zcr)
+                        if z_use_slice_mut {
+                            ctx.out.push_str(".items.slice_mut(${zcst}, ${zcend})\n")
+                        } else if z_mut {
+                            ctx.out.push_str("[${zcst}..${zcend}].to_vec()\n")
+                        } else {
+                            ctx.out.push_str("[${zcst}..${zcend}]\n")
+                        }
+                        let pbinds: Vec<str> = []
+                        collect_pat_bindings(ast, pat, mut pbinds)
+                        let saved_locals = if pbinds.len() > 0 { clone_locals_map(ctx.locals) } else { Map.new<str, str>() }
+                        if pbinds.len() > 0 { insert_pat_locals(mut ctx, pbinds) }
+                        emit_block_contents(mut ctx, ast, sema, body)
+                        if pbinds.len() > 0 { ctx.locals = saved_locals }
+                        if z_mut && !z_use_slice_mut {
+                            let zw = ctx.fresh_tmp("zw")
+                            ctx.write_indent()
+                            ctx.out.push_str("for ${zw} in 0..${z_p1_name}.len() { ")
+                            emit_expr(mut ctx, ast, sema, zcr)
+                            ctx.out.push_str("[${zcst} + ${zw}] = ${z_p1_name}[${zw}] }\n")
+                        }
+                        ctx.indent -= 1
+                        ctx.push_line("}")
+                        ctx.indent -= 1
+                        ctx.write_indent()
+                        ctx.out.push_byte('}')
+                        return true
+                    }
+                }
+            }
+        }
+    }
+
     let wrap_block = has_enum || has_rev || has_take || has_skip || has_step || has_chain || has_zip || has_pred || src_is_range || (src_kind is .Chunks { .. }) || (src_kind is .RChunks { .. }) || (src_kind is .Windows { .. }) || (src_kind is .CharIndices) || (src_kind is .SplitWhitespace) || (src_kind is .SplitInclusive { .. }) || (src_kind is .SplitTerminator { .. }) || (src_kind is .SplitN { .. }) || (src_kind is .RSplit { .. }) || (src_kind is .RSplitN { .. }) || (src_kind is .Once { .. }) || (src_kind is .Repeat { .. }) || (src_kind is .Successors { .. }) || (src_kind is .RepeatWith { .. }) || (src_kind is .FromFn { .. })
     if wrap_block {
         ctx.out.push_str("{\n")
@@ -2278,6 +2377,9 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
         }
     }
 
+    let chunks_mut_wb_src = NO_ID
+    let chunks_mut_wb_start = ""
+    let chunks_mut_wb_var = ""
     if has_chain {
         let chv = ctx.fresh_tmp("fchv")
         let ch_el_ty = infer_for_chain_elem_ty(ast, sema, ctx.locals, src_expr, src_kind, chain_others)
@@ -2384,10 +2486,11 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
         .Chunks { size, exact } => {
             let src_ty = infer_expr_type(ast, sema, ctx.locals, src_expr)
             let use_slice_mut = is_chunks_mut && src_ty.starts_with("Vec<")
+            let use_wb_direct = is_chunks_mut && !use_slice_mut && !has_enum && !has_zip && !has_pred && pat != NO_ID && pat.to_u64() < ast.pats.len() && ast.pats[pat.to_u64()].kind is .Ident { .. }
             let csv = ctx.fresh_tmp("fcsrc")
             let csz = ctx.fresh_tmp("fcsz")
             let civ = ctx.fresh_tmp("fci")
-            if !use_slice_mut {
+            if !use_slice_mut && !use_wb_direct {
                 ctx.write_indent()
                 ctx.out.push_str("let ${csv} = ")
                 emit_expr(mut ctx, ast, sema, src_expr)
@@ -2426,6 +2529,43 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                     ctx.out.push_str("let ${elem} = ")
                     emit_expr(mut ctx, ast, sema, src_expr)
                     ctx.out.push_str(".items.slice_mut(${civ}, ${cev})\n")
+                }
+            } else if use_wb_direct {
+                let cst = ctx.fresh_tmp("fcst")
+                if exact {
+                    ctx.write_indent()
+                    ctx.out.push_str("while ${civ} + ${csz} <= ")
+                    emit_expr(mut ctx, ast, sema, src_expr)
+                    ctx.out.push_str(".len() {\n")
+                    ctx.indent += 1
+                    ctx.push_line("let ${cst} = ${civ}")
+                    ctx.write_indent()
+                    ctx.out.push_str("let ${elem} = ")
+                    emit_expr(mut ctx, ast, sema, src_expr)
+                    ctx.out.push_str("[${cst}..(${cst} + ${csz})].to_vec()\n")
+                } else {
+                    let cev = ctx.fresh_tmp("fcend")
+                    ctx.write_indent()
+                    ctx.out.push_str("while ${civ} < ")
+                    emit_expr(mut ctx, ast, sema, src_expr)
+                    ctx.out.push_str(".len() {\n")
+                    ctx.indent += 1
+                    ctx.push_line("let ${cst} = ${civ}")
+                    ctx.write_indent()
+                    ctx.out.push_str("let ${cev} = if ${cst} + ${csz} < ")
+                    emit_expr(mut ctx, ast, sema, src_expr)
+                    ctx.out.push_str(".len() { ${cst} + ${csz} } else { ")
+                    emit_expr(mut ctx, ast, sema, src_expr)
+                    ctx.out.push_str(".len() }\n")
+                    ctx.write_indent()
+                    ctx.out.push_str("let ${elem} = ")
+                    emit_expr(mut ctx, ast, sema, src_expr)
+                    ctx.out.push_str("[${cst}..${cev}].to_vec()\n")
+                }
+                if ast.pats[pat.to_u64()].kind is .Ident { name, is_mut: _, is_ref: _, subpat: _ } {
+                    chunks_mut_wb_src = src_expr
+                    chunks_mut_wb_start = cst
+                    chunks_mut_wb_var = escape_blood_ident(span_str(ast.src, name))
                 }
             } else if exact {
                 ctx.push_line("while ${civ} + ${csz} <= ${csv}.len() {")
@@ -3073,6 +3213,13 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
     }
     emit_block_contents(mut ctx, ast, sema, body)
     if pbinds.len() > 0 { ctx.locals = saved_locals }
+    if chunks_mut_wb_src != NO_ID && !chunks_mut_wb_var.is_empty() {
+        let cw = ctx.fresh_tmp("fcw")
+        ctx.write_indent()
+        ctx.out.push_str("for ${cw} in 0..${chunks_mut_wb_var}.len() { ")
+        emit_expr(mut ctx, ast, sema, chunks_mut_wb_src)
+        ctx.out.push_str("[${chunks_mut_wb_start} + ${cw}] = ${chunks_mut_wb_var}[${cw}] }\n")
+    }
     ctx.indent -= 1
     ctx.write_indent()
     ctx.out.push_byte('}')
@@ -7793,5 +7940,35 @@ test "iter wave46d slice split rsplit closure collect map set and named fmt args
     assert(!out.code.contains(".collect("))
     provide { std.sys.Host } {
         check_iter_e2e("wave46d_split_map_fmt", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave46d2 zip chunks_mut writeback (BLAKE3 root_output_bytes pattern) e2e" {
+    let src = """
+    pub fn write_words(words: &[u32; 4], out_slice: &mut [u8]) {
+        for out_block in out_slice.chunks_mut(8) {
+            for (word, out_word) in words.iter().zip(out_block.chunks_mut(4)) {
+                let bytes = word.to_le_bytes();
+                let n = out_word.len();
+                out_word.copy_from_slice(&bytes[..n]);
+            }
+        }
+    }
+
+    #[test]
+    fn test_wave46d2_runtime() {
+        let words: [u32; 4] = [0x04030201, 0x08070605, 0x0c0b0a09, 0x100f0e0d];
+        let mut out = [0u8; 6];
+        write_words(&words, &mut out);
+        assert_eq!(out[0], 1);
+        assert_eq!(out[3], 4);
+        assert_eq!(out[4], 5);
+        assert_eq!(out[5], 6);
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(!out.code.contains(".chunks_mut("))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave46d2_zip_chunks_mut", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }
