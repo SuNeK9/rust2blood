@@ -1359,6 +1359,28 @@ priv fn expr_is_custom_iter(ast: Ast, sema: SemaResult, locals: Map<str, str>, e
     false
 }
 
+priv fn expr_has_next_back(ast: Ast, sema: SemaResult, locals: Map<str, str>, expr_id: u32) -> bool {
+    let ty = strip_generic_args(infer_expr_type(ast, sema, locals, expr_id))
+    if !ty.is_empty() && sema.method_sigs.contains_str("${ty}.next_back") {
+        return true
+    }
+    let e = unwrap_parens_id(ast, expr_id)
+    if e != NO_ID && e.to_u64() < ast.exprs.len() {
+        if ast.exprs[e.to_u64()].kind is .Call { callee, args: _ } {
+            if callee != NO_ID && callee.to_u64() < ast.exprs.len() && ast.exprs[callee.to_u64()].kind is .Path { path, turbofish: _ } {
+                let full = span_str(ast.src, path)
+                if full.contains("::") {
+                    let owner = strip_generic_args(escape_blood_ident(last_path_segment(strip_path_prefix(full))))
+                    if !owner.is_empty() && sema.method_sigs.contains_str("${owner}.next_back") {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 priv fn custom_iter_item_ty(ast: Ast, sema: SemaResult, locals: Map<str, str>, expr_id: u32) -> str {
     let ty = strip_generic_args(infer_expr_type(ast, sema, locals, expr_id))
     if !ty.is_empty() {
@@ -4372,20 +4394,29 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                 ctx.out.push_byte('\n')
             }
             if has_rev {
-                let fcirv = ctx.fresh_tmp("fcirv")
-                let ci_el = custom_iter_item_ty(ast, sema, ctx.locals, src_expr)
-                let rv_annot = if !ci_el.is_empty() && !has_infer_placeholder(ci_el) { ": Vec<${ci_el}>" } else { "" }
-                ctx.push_line("let ${fcirv}${rv_annot} = []")
-                ctx.write_indent()
-                ctx.out.push_str("while ")
-                if direct { emit_expr(mut ctx, ast, sema, src_expr) } else { ctx.out.push_str(fcit) }
-                ctx.out.push_str(".next() is .Some(${fciv}) { ${fcirv}.push(${fciv}) }\n")
-                let fri = ctx.fresh_tmp("fri")
-                ctx.push_line("let ${fri}: u64 = ${fcirv}.len()")
-                ctx.push_line("while ${fri} > 0 {")
-                ctx.indent += 1
-                ctx.push_line("${fri} -= 1")
-                ctx.push_line("let ${elem} = ${fcirv}[${fri}]")
+                if expr_has_next_back(ast, sema, ctx.locals, src_expr) && !enum_before_rev && !has_take && !has_skip {
+                    ctx.push_line("loop {")
+                    ctx.indent += 1
+                    ctx.write_indent()
+                    ctx.out.push_str("let ${elem} = match ")
+                    if direct { emit_expr(mut ctx, ast, sema, src_expr) } else { ctx.out.push_str(fcit) }
+                    ctx.out.push_str(".next_back() { .Some(${fciv}) => ${fciv}, .None => break }\n")
+                } else {
+                    let fcirv = ctx.fresh_tmp("fcirv")
+                    let ci_el = custom_iter_item_ty(ast, sema, ctx.locals, src_expr)
+                    let rv_annot = if !ci_el.is_empty() && !has_infer_placeholder(ci_el) { ": Vec<${ci_el}>" } else { "" }
+                    ctx.push_line("let ${fcirv}${rv_annot} = []")
+                    ctx.write_indent()
+                    ctx.out.push_str("while ")
+                    if direct { emit_expr(mut ctx, ast, sema, src_expr) } else { ctx.out.push_str(fcit) }
+                    ctx.out.push_str(".next() is .Some(${fciv}) { ${fcirv}.push(${fciv}) }\n")
+                    let fri = ctx.fresh_tmp("fri")
+                    ctx.push_line("let ${fri}: u64 = ${fcirv}.len()")
+                    ctx.push_line("while ${fri} > 0 {")
+                    ctx.indent += 1
+                    ctx.push_line("${fri} -= 1")
+                    ctx.push_line("let ${elem} = ${fcirv}[${fri}]")
+                }
             } else {
                 ctx.push_line("loop {")
                 ctx.indent += 1
@@ -6742,19 +6773,57 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             ctx.out.push_byte('\n')
         }
         if has_rev {
-            let cirv = ctx.fresh_tmp("cirv")
-            let ci_el = custom_iter_item_ty(ast, sema, ctx.locals, chain.source)
-            let rv_annot = if !ci_el.is_empty() && !has_infer_placeholder(ci_el) { ": Vec<${ci_el}>" } else { "" }
-            ctx.push_line("let ${cirv}${rv_annot} = []")
-            ctx.write_indent()
-            ctx.out.push_str("while ")
-            if direct { emit_expr(mut ctx, ast, sema, chain.source) } else { ctx.out.push_str(cit_v) }
-            ctx.out.push_str(".next() is .Some(${civ}) { ${cirv}.push(${civ}) }\n")
-            ctx.push_line("let _ri = ${cirv}.len()")
-            ctx.push_line("while _ri > 0 {")
-            ctx.indent += 1
-            ctx.push_line("_ri -= 1")
-            ctx.push_line("let ${elem} = ${cirv}[_ri]")
+            if expr_has_next_back(ast, sema, ctx.locals, chain.source) && !take_before_rev && !skip_before_rev && !enum_before_rev {
+                ctx.push_line("loop {")
+                ctx.indent += 1
+                if has_take && !has_filter_like && !has_skip && zip_count == 0 {
+                    ctx.write_indent()
+                    ctx.out.push_str("if ${taken_var} >= ")
+                    emit_expr(mut ctx, ast, sema, take_expr)
+                    ctx.out.push_str(" { break }\n")
+                }
+                ctx.write_indent()
+                ctx.out.push_str("let ${elem} = match ")
+                if direct { emit_expr(mut ctx, ast, sema, chain.source) } else { ctx.out.push_str(cit_v) }
+                ctx.out.push_str(".next_back() { .Some(${civ}) => ${civ}, .None => break }\n")
+            } else {
+                let cirv = ctx.fresh_tmp("cirv")
+                let ci_el = custom_iter_item_ty(ast, sema, ctx.locals, chain.source)
+                let rv_annot = if !ci_el.is_empty() && !has_infer_placeholder(ci_el) { ": Vec<${ci_el}>" } else { "" }
+                ctx.push_line("let ${cirv}${rv_annot} = []")
+                let rtk_var = if handled_take_rev { ctx.fresh_tmp("rtk") } else { "" }
+                if handled_take_rev {
+                    ctx.write_indent()
+                    ctx.out.push_str("let ${rtk_var}: u64 = ")
+                    emit_expr(mut ctx, ast, sema, take_expr)
+                    ctx.out.push_byte('\n')
+                }
+                let rsk_var = if handled_skip_rev { ctx.fresh_tmp("rsk") } else { "" }
+                let rsk_i = if handled_skip_rev { ctx.fresh_tmp("rski") } else { "" }
+                if handled_skip_rev {
+                    ctx.write_indent()
+                    ctx.out.push_str("let ${rsk_var}: u64 = ")
+                    emit_expr(mut ctx, ast, sema, skip_expr)
+                    ctx.out.push_byte('\n')
+                    ctx.push_line("let ${rsk_i}: u64 = 0")
+                }
+                ctx.write_indent()
+                ctx.out.push_str("while ")
+                if direct { emit_expr(mut ctx, ast, sema, chain.source) } else { ctx.out.push_str(cit_v) }
+                ctx.out.push_str(".next() is .Some(${civ}) { ")
+                if handled_take_rev {
+                    ctx.out.push_str("if ${cirv}.len() >= ${rtk_var} { break }; ")
+                }
+                if handled_skip_rev {
+                    ctx.out.push_str("if ${rsk_i} < ${rsk_var} { ${rsk_i} += 1; continue }; ")
+                }
+                ctx.out.push_str("${cirv}.push(${civ}) }\n")
+                ctx.push_line("let _ri = ${cirv}.len()")
+                ctx.push_line("while _ri > 0 {")
+                ctx.indent += 1
+                ctx.push_line("_ri -= 1")
+                ctx.push_line("let ${elem} = ${cirv}[_ri]")
+            }
         } else {
             ctx.push_line("loop {")
             ctx.indent += 1
@@ -12814,5 +12883,86 @@ test "iter wave73d custom iter primary source for and fused chains e2e" {
     assert(out.code.contains(".next()"))
     provide { std.sys.Host } {
         check_iter_e2e("wave73d_custom_iter_primary", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave74d double ended next_back chain and writeln result e2e" {
+    let src = """
+    pub struct DeIter {
+        pub lo: i64,
+        pub hi: i64,
+    }
+
+    impl DeIter {
+        pub fn new(lo: i64, hi: i64) -> DeIter {
+            DeIter { lo, hi }
+        }
+    }
+
+    impl Iterator for DeIter {
+        type Item = i64;
+        fn next(&mut self) -> Option<i64> {
+            if self.lo >= self.hi {
+                None
+            } else {
+                let v = self.lo;
+                self.lo += 1;
+                Some(v)
+            }
+        }
+    }
+
+    impl DoubleEndedIterator for DeIter {
+        fn next_back(&mut self) -> Option<i64> {
+            if self.lo >= self.hi {
+                None
+            } else {
+                self.hi -= 1;
+                Some(self.hi)
+            }
+        }
+    }
+
+    pub fn de_rev_and_chain() -> (Vec<i64>, Vec<i64>, Vec<i64>, Vec<i64>, i64, Vec<i64>) {
+        let mut s_for: i64 = 0;
+        for x in DeIter::new(1, 5).rev() {
+            s_for = s_for * 10 + x;
+        }
+        let rev_take: Vec<i64> = DeIter::new(1, 6).rev().take(2).collect();
+        let take_rev: Vec<i64> = DeIter::new(1, 6).take(3).rev().collect();
+        let mut it = DeIter::new(1, 6);
+        let back2: Vec<i64> = it.by_ref().rev().take(2).collect();
+        let rem: Vec<i64> = it.collect();
+        let mut ch_for: Vec<i64> = Vec::new();
+        for x in DeIter::new(1, 3).chain(DeIter::new(10, 12)) {
+            ch_for.push(x);
+        }
+        (rev_take, take_rev, back2, rem, s_for, ch_for)
+    }
+
+    pub fn fmt_lines_res(name: &str, n: i64) -> Result<String, String> {
+        use std::fmt::Write;
+        let mut buf = String::new();
+        writeln!(buf, "hi={name}")?;
+        write!(buf, "n={n}")?;
+        Ok(buf)
+    }
+
+    #[test]
+    fn test_wave74d_runtime() {
+        let (rt, tr, b2, rem, sf, cf) = de_rev_and_chain();
+        assert_eq!(rt, vec![5, 4]);
+        assert_eq!(tr, vec![3, 2, 1]);
+        assert_eq!(b2, vec![5, 4]);
+        assert_eq!(rem, vec![1, 2, 3]);
+        assert_eq!(sf, 4321);
+        assert_eq!(cf, vec![1, 2, 10, 11]);
+        assert_eq!(fmt_lines_res("cinder", 7), Ok("hi=cinder\nn=7".to_string()));
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(out.code.contains(".next_back()"))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave74d_de_chain_writeln", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }

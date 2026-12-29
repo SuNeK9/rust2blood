@@ -319,6 +319,8 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
                         ctx.out.push_str("; Result.Ok(()) }")
                     }
                 } else {
+                    let wrap_res = ctx.current_fn_ret.starts_with("Result<")
+                    if wrap_res { ctx.out.push_str("{ ") }
                     emit_expr(mut ctx, ast, sema, buf_id)
                     ctx.out.push_str(".push(")
                     let fmt_args: Vec<u32> = []
@@ -332,6 +334,7 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
                         emit_expr(mut ctx, ast, sema, buf_id)
                         ctx.out.push_str(".push(\"\\n\")")
                     }
+                    if wrap_res { ctx.out.push_str("; .Ok(()) }") }
                 }
             } else if args.len == 1 && args.start.to_u64() < ast.id_pool.len() && name == "writeln" {
                 let buf_id = ast.id_pool[args.start.to_u64()]
@@ -346,8 +349,11 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
                         ctx.out.push_str("Result.Ok(()) }")
                     }
                 } else {
+                    let wrap_res = ctx.current_fn_ret.starts_with("Result<")
+                    if wrap_res { ctx.out.push_str("{ ") }
                     emit_expr(mut ctx, ast, sema, buf_id)
                     ctx.out.push_str(".push(\"\\n\")")
+                    if wrap_res { ctx.out.push_str("; .Ok(()) }") }
                 }
             } else {
                 ctx.mark_unsupported("malformed write! macro")
