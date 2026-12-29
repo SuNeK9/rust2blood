@@ -10112,7 +10112,7 @@ test "iter wave59d fallible str unit collect partition unzip stringify macro vec
         ((evens, odds), (idxs, vals))
     }
 
-    pub fn macro_str_and_vec(n: i64) -> (&'static str, Vec<i64>) {
+    pub fn macro_str_and_vec(n: usize) -> (&'static str, Vec<i64>) {
         let nm = name_of!(1 + 2);
         let v = vec![7i64; n];
         (nm, v)
@@ -10310,5 +10310,30 @@ test "iter wave61d slice pat windows chunks array_windows fuse struct matches es
     assert(!out.code.contains(".fuse("))
     provide { std.sys.Host } {
         check_iter_e2e("wave61d_sw_aw_fuse_sm_braces", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "macros wave61d vec filled count typing e2e" {
+    let src = """
+    pub fn vec_filled_cases(n_u64: usize, n_i32: i32) -> (usize, usize, usize) {
+        let a = vec![97u8; 1024 * 1024];
+        let b = vec![0u8; n_u64 / 255 + 1];
+        let c = vec![0i32; n_i32];
+        (a.len(), b.len(), c.len())
+    }
+
+    #[test]
+    fn test_vec_filled_cases() {
+        let r = vec_filled_cases(510, 4);
+        assert_eq!(r, (1048576, 3, 4));
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(out.code.contains("Vec.filled(1024 * 1024, 97u8)"))
+    assert(!out.code.contains("1024 * 1024).to_u64()"))
+    assert(!out.code.contains("255 + 1).to_u64()"))
+    assert(out.code.contains("(n_i32).to_u64()"))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave61d_vec_filled_fix", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }

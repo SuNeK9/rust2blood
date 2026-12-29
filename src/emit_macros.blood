@@ -1691,13 +1691,79 @@ priv fn has_top_level_semi(s: str) -> bool {
     false
 }
 
+priv fn is_non_u64_int_ty(ty: str) -> bool {
+    ty == "i8" || ty == "i16" || ty == "i32" || ty == "u8" || ty == "u16" || ty == "u32"
+}
+
+priv fn expr_is_pure_unsuffixed_int(ast: Ast, expr_id: u32) -> bool {
+    if expr_id == NO_ID || expr_id.to_u64() >= ast.exprs.len() {
+        return false
+    }
+    match ast.exprs[expr_id.to_u64()].kind {
+        .IntLit { span } => rust_int_suffix(span_str(ast.src, span)).is_empty()
+        .Paren { inner } => expr_is_pure_unsuffixed_int(ast, inner)
+        .Unary { op, operand } => match op {
+            .Neg | .Not => expr_is_pure_unsuffixed_int(ast, operand)
+            _ => false
+        }
+        .Binary { op, lhs, rhs } => match op {
+            .Add | .Sub | .Mul | .Div | .Rem | .BitAnd | .BitOr | .BitXor | .Shl | .Shr => {
+                expr_is_pure_unsuffixed_int(ast, lhs) && expr_is_pure_unsuffixed_int(ast, rhs)
+            }
+            _ => false
+        }
+        _ => false
+    }
+}
+
+priv fn expr_has_known_non_u64_int_ty(ast: Ast, sema: SemaResult, locals: Map<str, str>, expr_id: u32) -> bool {
+    if expr_id == NO_ID || expr_id.to_u64() >= ast.exprs.len() {
+        return false
+    }
+    match ast.exprs[expr_id.to_u64()].kind {
+        .IntLit { span } => {
+            let sfx = rust_int_suffix(span_str(ast.src, span))
+            !sfx.is_empty() && is_non_u64_int_ty(sfx)
+        }
+        .Paren { inner } => expr_has_known_non_u64_int_ty(ast, sema, locals, inner)
+        .Cast { expr: _, ty } => is_non_u64_int_ty(map_rust_type(ast, sema, ty))
+        .Path { path, turbofish: _ } => {
+            let base = strip_raw_ident(last_path_segment(span_str(ast.src, path)))
+            if locals.lookup(base) is .Some(lt) {
+                return is_non_u64_int_ty(lt)
+            }
+            let esc = escape_blood_ident(base)
+            if locals.lookup(esc) is .Some(lt) {
+                return is_non_u64_int_ty(lt)
+            }
+            if sema.consts.get_view(esc) is .Some(ci) {
+                return is_non_u64_int_ty(ci.blood_ty)
+            }
+            false
+        }
+        .Unary { op, operand } => match op {
+            .Neg | .Not => expr_has_known_non_u64_int_ty(ast, sema, locals, operand)
+            _ => false
+        }
+        .Binary { op, lhs, rhs } => match op {
+            .Add | .Sub | .Mul | .Div | .Rem | .BitAnd | .BitOr | .BitXor | .Shl | .Shr => {
+                let l_non = expr_has_known_non_u64_int_ty(ast, sema, locals, lhs)
+                let r_non = expr_has_known_non_u64_int_ty(ast, sema, locals, rhs)
+                let l_unsuf = expr_is_pure_unsuffixed_int(ast, lhs)
+                let r_unsuf = expr_is_pure_unsuffixed_int(ast, rhs)
+                (l_non && (r_non || r_unsuf)) || (r_non && l_unsuf)
+            }
+            _ => false
+        }
+        _ => false
+    }
+}
+
 priv fn emit_vec_macro(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, body_start: u32, body_end: u32, args: IdRange) {
     let raw = span_str(ast.src, Span { start: body_start, end: body_end })
     if args.len == 2 && (args.start + 1).to_u64() < ast.id_pool.len() && has_top_level_semi(raw) {
         let count_id = ast.id_pool[(args.start + 1).to_u64()]
-        let c_ty = infer_expr_type(ast, sema, ctx.locals, count_id)
-        let (c_unsuf, _) = int_lit_is_unsuffixed(ast, count_id)
-        let need_u64 = !c_unsuf && (c_ty == "i8" || c_ty == "i16" || c_ty == "i32" || c_ty == "i64" || c_ty == "u8" || c_ty == "u16" || c_ty == "u32")
+        let need_u64 = expr_has_known_non_u64_int_ty(ast, sema, ctx.locals, count_id)
         ctx.out.push_str("Vec.filled(")
         if need_u64 { ctx.out.push_byte('(') }
         emit_expr(mut ctx, ast, sema, count_id)
