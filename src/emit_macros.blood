@@ -1661,12 +1661,20 @@ priv fn emit_assert_cmp_macro(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, args
     }
     let lhs = ast.id_pool[args.start.to_u64()]
     let rhs = ast.id_pool[(args.start + 1).to_u64()]
-    if is_bare_leading_dot_ctor(ast, lhs) && !is_bare_leading_dot_ctor(ast, rhs) {
+    let ok_op = match fail_op {
+        "!=" => "=="
+        "==" => "!="
+        ">=" => "<"
+        ">" => "<="
+        "<=" => ">"
+        "<" => ">="
+        _ => "=="
+    }
+    if (ok_op == "==" || ok_op == "!=") && is_bare_leading_dot_ctor(ast, lhs) && !is_bare_leading_dot_ctor(ast, rhs) {
         let tmp = lhs
         lhs = rhs
         rhs = tmp
     }
-    let ok_op = if fail_op == "!=" { "==" } else { "!=" }
     ctx.out.push_str("assert((")
     emit_expr(mut ctx, ast, sema, lhs)
     ctx.out.push_str(") ")

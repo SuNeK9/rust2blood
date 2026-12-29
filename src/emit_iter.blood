@@ -2440,12 +2440,14 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
         if zo != NO_ID && zo.to_u64() < ast.exprs.len() {
             if ast.exprs[zo.to_u64()].kind is .MethodCall { receiver: zcr, method: zcm, turbofish: _, args: zca } && zca.len == 1 && zca.start.to_u64() < ast.id_pool.len() {
                 let zmn = span_str(ast.src, zcm)
-                if zmn == "chunks" || zmn == "chunks_mut" || zmn == "chunks_exact" || zmn == "chunks_exact_mut" {
+                if zmn == "chunks" || zmn == "chunks_mut" || zmn == "chunks_exact" || zmn == "chunks_exact_mut" || zmn == "windows" || zmn == "rchunks" || zmn == "rchunks_exact" {
                     if ast.pats[pat.to_u64()].kind is .Tuple { elems: zpe } && zpe.len == 2 && zpe.start.to_u64() < ast.id_pool.len() && (zpe.start + 1).to_u64() < ast.id_pool.len() {
                         let p0 = ast.id_pool[zpe.start.to_u64()]
                         let p1 = ast.id_pool[(zpe.start + 1).to_u64()]
                         let z_mut = zmn == "chunks_mut" || zmn == "chunks_exact_mut"
-                        let z_exact = zmn == "chunks_exact" || zmn == "chunks_exact_mut"
+                        let z_exact = zmn == "chunks_exact" || zmn == "chunks_exact_mut" || zmn == "rchunks_exact"
+                        let z_win = zmn == "windows"
+                        let z_rev = zmn == "rchunks" || zmn == "rchunks_exact"
                         let z_sz = ast.id_pool[zca.start.to_u64()]
                         let zcsz = ctx.fresh_tmp("zcsz")
                         let zci = ctx.fresh_tmp("zci")
@@ -2465,19 +2467,45 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                         ctx.out.push_str("let ${zcsz}: u64 = ")
                         emit_expr(mut ctx, ast, sema, z_sz)
                         ctx.out.push_byte('\n')
-                        ctx.push_line("let ${zci}: u64 = 0")
+                        ctx.write_indent()
+                        if z_rev {
+                            ctx.out.push_str("let ${zci}: u64 = ")
+                            emit_expr(mut ctx, ast, sema, zcr)
+                            ctx.out.push_str(".len()\n")
+                        } else {
+                            ctx.out.push_str("let ${zci}: u64 = 0\n")
+                        }
                         ctx.write_indent()
                         ctx.out.push_str("for ${zfel} in ")
                         emit_expr(mut ctx, ast, sema, src_expr)
                         ctx.out.push_str(" {\n")
                         ctx.indent += 1
                         ctx.write_indent()
-                        if z_exact {
+                        if z_win {
                             ctx.out.push_str("if ${zci} + ${zcsz} > ")
                             emit_expr(mut ctx, ast, sema, zcr)
                             ctx.out.push_str(".len() { break }\n")
                             ctx.push_line("let ${zcst} = ${zci}")
                             ctx.push_line("let ${zcend} = ${zcst} + ${zcsz}")
+                            ctx.push_line("${zci} += 1")
+                        } else if z_rev {
+                            if z_exact {
+                                ctx.out.push_str("if ${zci} < ${zcsz} { break }\n")
+                                ctx.push_line("let ${zcend} = ${zci}")
+                                ctx.push_line("let ${zcst} = ${zcend} - ${zcsz}")
+                            } else {
+                                ctx.out.push_str("if ${zci} == 0 { break }\n")
+                                ctx.push_line("let ${zcend} = ${zci}")
+                                ctx.push_line("let ${zcst} = if ${zcend} >= ${zcsz} { ${zcend} - ${zcsz} } else { 0 }")
+                            }
+                            ctx.push_line("${zci} = ${zcst}")
+                        } else if z_exact {
+                            ctx.out.push_str("if ${zci} + ${zcsz} > ")
+                            emit_expr(mut ctx, ast, sema, zcr)
+                            ctx.out.push_str(".len() { break }\n")
+                            ctx.push_line("let ${zcst} = ${zci}")
+                            ctx.push_line("let ${zcend} = ${zcst} + ${zcsz}")
+                            ctx.push_line("${zci} += ${zcsz}")
                         } else {
                             ctx.out.push_str("if ${zci} >= ")
                             emit_expr(mut ctx, ast, sema, zcr)
@@ -2489,8 +2517,8 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                             ctx.out.push_str(".len() { ${zcst} + ${zcsz} } else { ")
                             emit_expr(mut ctx, ast, sema, zcr)
                             ctx.out.push_str(".len() }\n")
+                            ctx.push_line("${zci} += ${zcsz}")
                         }
-                        ctx.push_line("${zci} += ${zcsz}")
                         ctx.write_indent()
                         ctx.out.push_str("let ")
                         emit_pat(mut ctx, ast, sema, p0)
@@ -4861,13 +4889,32 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         ctx.out.push_str("let ${csv} = ")
         emit_expr(mut ctx, ast, sema, chain.source)
         ctx.out.push_byte('\n')
-        ctx.push_line("let ${civ}: u64 = 0")
-        ctx.push_line("while ${civ} < ${csv}.len() {")
-        ctx.indent += 1
-        ctx.push_line("let ${cdv} = std.text.decode_char(${csv}, ${civ})")
-        ctx.push_line("let _cch: u32 = ${cdv}.c")
-        ctx.push_line("let ${elem} = (${civ}, _cch)")
-        ctx.push_line("${civ} += ${cdv}.len")
+        if has_rev {
+            let cirv = ctx.fresh_tmp("cirv")
+            ctx.push_line("let ${cirv}: Vec<(u64, u32)> = []")
+            ctx.push_line("let ${civ}: u64 = 0")
+            ctx.push_line("while ${civ} < ${csv}.len() {")
+            ctx.indent += 1
+            ctx.push_line("let ${cdv} = std.text.decode_char(${csv}, ${civ})")
+            ctx.push_line("let _cch: u32 = ${cdv}.c")
+            ctx.push_line("${cirv}.push((${civ}, _cch))")
+            ctx.push_line("${civ} += ${cdv}.len")
+            ctx.indent -= 1
+            ctx.push_line("}")
+            ctx.push_line("let _ri = ${cirv}.len()")
+            ctx.push_line("while _ri > 0 {")
+            ctx.indent += 1
+            ctx.push_line("_ri -= 1")
+            ctx.push_line("let ${elem} = ${cirv}[_ri]")
+        } else {
+            ctx.push_line("let ${civ}: u64 = 0")
+            ctx.push_line("while ${civ} < ${csv}.len() {")
+            ctx.indent += 1
+            ctx.push_line("let ${cdv} = std.text.decode_char(${csv}, ${civ})")
+            ctx.push_line("let _cch: u32 = ${cdv}.c")
+            ctx.push_line("let ${elem} = (${civ}, _cch)")
+            ctx.push_line("${civ} += ${cdv}.len")
+        }
     } else if chain.src_kind is .Chunks { size, exact } {
         let csv = ctx.fresh_tmp("csrc")
         let csz = ctx.fresh_tmp("csz")
@@ -8578,5 +8625,69 @@ test "iter wave49d2 zip rhs mut writeback (BLAKE3) and assert_eq None swap e2e" 
     assert(!out.code.contains(".zip("))
     provide { std.sys.Host } {
         check_iter_e2e("wave49d2_zip_wb_assert_eq", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave50d assert_lt_le_gt_ge char_indices rev step_by and zip windows rchunks e2e" {
+    let src = """
+    pub fn step_loops(xs: &[i64]) -> (i64, i64, i64) {
+        let mut s1: i64 = 0;
+        for x in xs.iter().step_by(2) { s1 += *x; }
+        let mut s2: i64 = 0;
+        for i in (0..6i64).step_by(2) { s2 += i; }
+        let mut s3: i64 = 0;
+        for (i, x) in xs.iter().step_by(2).enumerate() { s3 += (i as i64) * 10 + *x; }
+        (s1, s2, s3)
+    }
+
+    pub fn char_idx_ops(s: &str) -> (usize, usize, usize) {
+        let f = s.char_indices().filter(|(_, c)| *c != 'b').count();
+        let t = s.char_indices().take(2).count();
+        let r = s.char_indices().rev().map(|(i, _)| i).fold(0usize, |a, i| a * 10 + i);
+        (f, t, r)
+    }
+
+    pub fn zip_win_rchunks(tags: &[i64], data: &[u8]) -> (i64, i64, i64) {
+        let mut a: i64 = 0;
+        for (t, w) in tags.iter().zip(data.windows(2)) {
+            a += *t * ((w[0] + w[1]) as i64);
+        }
+        let mut b: i64 = 0;
+        for (t, c) in tags.iter().zip(data.rchunks(2)) {
+            b += *t * (c.len() as i64);
+        }
+        let mut c: i64 = 0;
+        for (t, ce) in tags.iter().zip(data.rchunks_exact(2)) {
+            c += *t * (ce[0] as i64);
+        }
+        (a, b, c)
+    }
+
+    #[test]
+    fn test_wave50d_runtime() {
+        assert_lt!(1i64, 5i64);
+        assert_le!(5i64, 5i64);
+        assert_gt!(5i64, 1i64);
+        assert_ge!(5i64, 5i64);
+        let o: Option<i64> = Some(2);
+        assert_ne!(None, o);
+        debug_assert_eq!(Some(2), o);
+        let xs = [1i64, 2, 3, 4, 5];
+        assert_eq!(step_loops(&xs), (9, 6, 39));
+        assert_eq!(char_idx_ops("abc"), (2, 2, 210));
+        let tags = [1i64, 2, 3, 4];
+        let data = [10u8, 20, 30, 40, 50];
+        assert_eq!(zip_win_rchunks(&tags, &data), (700, 9, 80));
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(!out.code.contains(".step_by("))
+    assert(!out.code.contains(".char_indices("))
+    assert(!out.code.contains(".windows("))
+    assert(!out.code.contains(".rchunks("))
+    assert(!out.code.contains(".rchunks_exact("))
+    assert(!out.code.contains("assert((5i64) != (5i64))"))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave50d_assert_ci_zip", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }
