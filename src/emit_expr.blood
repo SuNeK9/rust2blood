@@ -306,6 +306,8 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
                     }
                 } else if try_emit_iter_let_init(mut ctx, ast, sema, init, target_bty) {
                     ()
+                } else if !rendered_ty.is_empty() && init != NO_ID && init.to_u64() < ast.exprs.len() && ast.exprs[init.to_u64()].kind is .MethodCall { receiver: ir, method: im, args: ia, .. } && ia.len == 0 && span_str(ast.src, im) == "into" && infer_expr_type(ast, sema, ctx.locals, ir) == rendered_ty {
+                    emit_expr(mut ctx, ast, sema, ir)
                 } else {
                     emit_expr(mut ctx, ast, sema, init)
                 }
@@ -2766,7 +2768,8 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
             ctx.out.push_str("0u8")
             return
         }
-        "str::from_utf8_unchecked" | "std::str::from_utf8_unchecked" | "core::str::from_utf8_unchecked" => {
+        "str::from_utf8_unchecked" | "std::str::from_utf8_unchecked" | "core::str::from_utf8_unchecked"
+        | "String::from_utf8_unchecked" | "std::string::String::from_utf8_unchecked" | "alloc::string::String::from_utf8_unchecked" => {
             ctx.out.push_str("(std.text.from_utf8_slice(")
             emit_arg_list(mut ctx, ast, sema, args, "")
             ctx.out.push_str(") catch { std.Malformed { .. } => \"\" })")
@@ -3092,7 +3095,7 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
             _ => ""
         }
         if !prim.is_empty() {
-            if is_try { ctx.out.push_str(".Ok(") }
+            if is_try { ctx.out.push_str("Result.Ok(") }
             let arg0 = if args.len == 1 && args.start.to_u64() < ast.id_pool.len() { ast.id_pool[args.start.to_u64()] } else { NO_ID }
             if arg0 != NO_ID && infer_expr_type(ast, sema, ctx.locals, arg0) == "bool" {
                 ctx.out.push_str("(if ")
@@ -4572,6 +4575,36 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
         }
         "unwrap" | "expect" => {
             if receiver != NO_ID && receiver.to_u64() < ast.exprs.len() {
+                if ast.exprs[receiver.to_u64()].kind is .Call { callee: tc, args: ta } && ta.len == 1 && tc != NO_ID && tc.to_u64() < ast.exprs.len() && ta.start.to_u64() < ast.id_pool.len() {
+                    if ast.exprs[tc.to_u64()].kind is .Path { path: tp, .. } {
+                        let tpr = span_str(ast.src, tp)
+                        if tpr.ends_with("::try_from") {
+                            let th: view str = tpr[0..(tpr.len() - 10)]
+                            let tprim = match th.to_owned() {
+                                "u8" => "u8"
+                                "u16" => "u16"
+                                "u32" => "u32"
+                                "u64" | "u128" | "usize" => "u64"
+                                "i8" => "i8"
+                                "i16" => "i16"
+                                "i32" => "i32"
+                                "i64" | "i128" | "isize" => "i64"
+                                _ => ""
+                            }
+                            if !tprim.is_empty() {
+                                let a0 = ast.id_pool[ta.start.to_u64()]
+                                let a0_ty = infer_expr_type(ast, sema, ctx.locals, a0)
+                                emit_expr(mut ctx, ast, sema, a0)
+                                if a0_ty != tprim {
+                                    ctx.out.push_str(".to_")
+                                    ctx.out.push_str(tprim)
+                                    ctx.out.push_str("()")
+                                }
+                                return
+                            }
+                        }
+                    }
+                }
                 if ast.exprs[receiver.to_u64()].kind is .MethodCall { receiver: r2, method: m2, turbofish: _, args: _ } {
                     if span_str(ast.src, m2) == "try_into" {
                         let r2_un = unwrap_parens_id(ast, r2)

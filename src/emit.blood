@@ -1625,6 +1625,7 @@ priv fn is_rust_only_std_bound(raw_t: str) -> bool {
         || t == "IntoIterator" || t == "Iterator" || t == "Debug" || t == "Display"
         || t == "Default" || t == "Clone" || t == "ToString" || t == "ToOwned"
         || t == "From" || t == "Into" || t == "TryFrom" || t == "TryInto"
+        || t == "AsRef" || t == "AsMut" || t == "Deref" || t == "DerefMut"
         || t == "Read" || t == "BufRead" || t == "Seek" || t == "Extend"
         || t == "FromIterator" || t == "ExactSizeIterator" || t == "DoubleEndedIterator"
         || t == "Drop" || t == "Error" || t == "Write" || t == "Index" || t == "IndexMut"
@@ -3146,7 +3147,13 @@ priv fn extract_fn_bound_sig(bounds: str) -> str {
                 let pparts = params_raw.to_owned().split(",")
                 let pcount: u64 = 0
                 for pp in pparts {
-                    let pt = strip_ref_in_sig(pp)
+                    let pt_raw = strip_ref_in_sig(pp)
+                    let pt = match pt_raw {
+                        "usize" => "u64"
+                        "isize" => "i64"
+                        "String" => "str"
+                        _ => pt_raw
+                    }
                     if !pt.is_empty() {
                         if pcount > 0 {
                             pbuf.push_str(", ")
@@ -3211,7 +3218,7 @@ priv fn is_clean_blood_trait_bound(raw: str) -> bool {
     {
         return false
     }
-    if !extract_fn_bound_sig(b).is_empty() || !extract_str_conv_bound(b).is_empty() {
+    if !extract_fn_bound_sig(b).is_empty() || !extract_str_conv_bound(b).is_empty() || is_rust_only_std_bound(b) {
         return false
     }
     let first = b.byte(0)
@@ -3568,7 +3575,8 @@ priv fn emit_merged_generics(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, owner
         if !bound.is_empty() {
             let no_self_b = replace_self_ty(bound, strip_self_crate_prefix(ctx, owner_ty))
             let flat_b = flatten_bound_paths(ctx, no_self_b)
-            let qbound = strip_self_crate_prefix(ctx, qualify_dep_ident(ctx, flat_b).replace(" <", "<"))
+            let qbound_raw = strip_self_crate_prefix(ctx, qualify_dep_ident(ctx, flat_b).replace(" <", "<"))
+            let qbound = qbound_raw.replace("<usize>", "<u64>").replace("<usize,", "<u64,").replace(", usize>", ", u64>").replace(", usize,", ", u64,").replace("<isize>", "<i64>").replace("<isize,", "<i64,").replace(", isize>", ", i64>").replace(", isize,", ", i64,")
             let valid_parts: Vec<str> = []
             let seen_vp = Set.new<str>()
             for bp in qbound.split("+") {
@@ -3903,7 +3911,8 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
             if !gb.is_empty() && is_clean_blood_trait_bound(gb) {
                 let no_self_b = replace_self_ty(gb, strip_self_crate_prefix(ctx, owner_ty))
                 let flat_b = flatten_bound_paths(ctx, no_self_b)
-                let qbound = strip_self_crate_prefix(ctx, qualify_dep_ident(ctx, flat_b).replace(" <", "<"))
+                let qbound_raw = strip_self_crate_prefix(ctx, qualify_dep_ident(ctx, flat_b).replace(" <", "<"))
+            let qbound = qbound_raw.replace("<usize>", "<u64>").replace("<usize,", "<u64,").replace(", usize>", ", u64>").replace(", usize,", ", u64,").replace("<isize>", "<i64>").replace("<isize,", "<i64,").replace(", isize>", ", i64>").replace(", isize,", ", i64,")
                 if is_clean_blood_trait_bound(qbound) && qbound.contains("<") && !qbound.contains("+") {
                     ctx.fn_param_bounds.insert(gname.clone(), strip_generic_args(qbound.clone()))
                 }
@@ -4022,30 +4031,40 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
         emit_merged_generics(mut ctx, ast, sema, owner_ty, owner_generics, fn_d.generics, where_bounds)
         ctx.out.push_byte('(')
         let const_emitted: u64 = 0
-        for gi in 0..fn_d.generics.len {
-            let gidx = (fn_d.generics.start + gi).to_u64()
-            if gidx >= ast.id_pool.len() {
-                continue
+        let seen_consts = Set.new<str>()
+        let c_ranges: Vec<IdRange> = [owner_generics, fn_d.generics]
+        for cri in 0..c_ranges.len() {
+            let cr = c_ranges[cri]
+            for gi in 0..cr.len {
+                let gidx = (cr.start + gi).to_u64()
+                if gidx >= ast.id_pool.len() {
+                    continue
+                }
+                let gid = ast.id_pool[gidx]
+                if gid.to_u64() >= ast.generic_params.len() {
+                    continue
+                }
+                let gp = ast.generic_params[gid.to_u64()]
+                if !gp.is_const {
+                    continue
+                }
+                let cname = escape_blood_ident(span_str(ast.src, gp.name))
+                if seen_consts.contains(cname) {
+                    continue
+                }
+                let _ = seen_consts.insert(cname.clone())
+                if const_emitted > 0 {
+                    ctx.out.push_str(", ")
+                }
+                ctx.out.push_str(cname)
+                ctx.out.push_str(": ")
+                if gp.const_ty != NO_ID {
+                    ctx.emit_type(ast, sema, gp.const_ty)
+                } else {
+                    ctx.out.push_str("u64")
+                }
+                const_emitted += 1
             }
-            let gid = ast.id_pool[gidx]
-            if gid.to_u64() >= ast.generic_params.len() {
-                continue
-            }
-            let gp = ast.generic_params[gid.to_u64()]
-            if !gp.is_const {
-                continue
-            }
-            if const_emitted > 0 {
-                ctx.out.push_str(", ")
-            }
-            ctx.out.push_str(escape_blood_ident(span_str(ast.src, gp.name)))
-            ctx.out.push_str(": ")
-            if gp.const_ty != NO_ID {
-                ctx.emit_type(ast, sema, gp.const_ty)
-            } else {
-                ctx.out.push_str("u64")
-            }
-            const_emitted += 1
         }
         if const_emitted > 0 && fn_d.params.len > 0 {
             ctx.out.push_str(", ")

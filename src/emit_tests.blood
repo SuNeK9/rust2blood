@@ -4915,3 +4915,43 @@ test "emit and e2e blood check wave 19a keyword escape shrink_to_fit split_first
         check_emitted_pkg("wave19a_kw_shrink_split_overlap_write_str", src)?
     }
 }
+
+test "emit and e2e blood check wave 20a asref bound usize fn and generic bound char into try_from unwrap" {
+    let src = """
+    pub trait Static<T> {
+        fn get_val(&self) -> T;
+    }
+
+    pub fn take_asref<T: AsRef<[u8]>>(x: T) -> T {
+        x
+    }
+
+    pub fn call_fn_usize<F: Fn(usize)>(n: usize, f: F) {
+        f(n);
+    }
+
+    pub fn take_static_usize<B: Static<usize>>(b: B) -> usize {
+        b.get_val()
+    }
+
+    pub fn char_into_u32(c: char) -> u32 {
+        let cp: u32 = c.into();
+        cp
+    }
+
+    pub fn usize_try_from(x: u64) -> usize {
+        usize::try_from(x).unwrap()
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert !out.code.contains("AsRef")
+    assert out.code.contains("(u64) -> ()")
+    assert out.code.contains("Static<u64>")
+    assert !out.code.contains(".into()")
+    assert !out.code.contains(".Ok(")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave20a_asref_usize_char_into_try_from", src)?
+    }
+}
