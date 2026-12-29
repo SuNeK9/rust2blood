@@ -520,7 +520,32 @@ priv fn emit_verify_main_body(
                 let bind_a_str = verify_bytes_str(move bind_args)
                 let orig_call = "original::${prefix}${f.name}(${orig_a_str})${orig_suffix}"
                 let bind_call = "bindings::${f.name}(${bind_a_str}).unwrap()${bind_suffix}"
-                let (orig_expr, bind_expr) = if f.orig_ret.starts_with("enum:") && f.ret_enum_variants.len() > 0 {
+                let (orig_expr, bind_expr) = if f.ret_struct_fields.len() > 0 {
+                let sfs = f.ret_struct_fields
+                let ob = std.bytes.Bytes.with_capacity(64)
+                let bb = std.bytes.Bytes.with_capacity(64)
+                if sfs.len() > 1 { ob.push_byte('('); bb.push_byte('(') }
+                for fi in 0..sfs.len() {
+                    if fi > 0 { ob.push_str(", "); bb.push_str(", ") }
+                    let ft = sfs[fi].ty
+                    let acc = if sfs.len() == 1 { "__t" } else { "__t.${fi}" }
+                    if ft.starts_with("f") {
+                        ob.push_str("__s.${sfs[fi].name}.to_bits()")
+                        bb.push_str("${acc}.to_bits()")
+                    } else if sfs[fi].orig_ty == "usize" || sfs[fi].orig_ty == "isize" {
+                        ob.push_str("__s.${sfs[fi].name} as ${ft}")
+                        bb.push_str(acc)
+                    } else {
+                        ob.push_str("__s.${sfs[fi].name}")
+                        bb.push_str(acc)
+                    }
+                }
+                if sfs.len() > 1 { ob.push_byte(')'); bb.push_byte(')') }
+                (
+                    "{ let __s = original::${prefix}${f.name}(${orig_a_str}); ${verify_bytes_str(move ob)} }",
+                    "{ let __t = bindings::${f.name}(${bind_a_str}).unwrap(); ${verify_bytes_str(move bb)} }",
+                )
+            } else if f.orig_ret.starts_with("enum:") && f.ret_enum_variants.len() > 0 {
                 let ename_v: view str = f.orig_ret[5..f.orig_ret.len()]
                 let ename = ename_v.to_owned()
                 let arms = std.bytes.Bytes.with_capacity(64)
@@ -602,6 +627,24 @@ priv fn emit_verify_main_body(
                 let aty = f.args[j].ty
                 let osz = f.args[j].orig_size
                 let lit = sample_literal_for(aty, s, opts.edges, mut rng)
+                if f.args[j].struct_fields.len() > 0 {
+                    let sfs = f.args[j].struct_fields
+                    let sname_v: view str = osz[7..osz.len()]
+                    let sname = sname_v.to_owned()
+                    orig_args.push_str("original::${sname} { ")
+                    for fi in 0..sfs.len() {
+                        if fi > 0 { orig_args.push_str(", "); bind_args.push_str(", ") }
+                        let lit_f = sample_literal_for(sfs[fi].ty, s + fi, opts.edges, mut rng)
+                        if sfs[fi].orig_ty == "usize" || sfs[fi].orig_ty == "isize" {
+                            orig_args.push_str("${sfs[fi].name}: (${lit_f}) as ${sfs[fi].orig_ty}")
+                        } else {
+                            orig_args.push_str("${sfs[fi].name}: ${lit_f}")
+                        }
+                        bind_args.push_str(lit_f)
+                    }
+                    orig_args.push_str(" }")
+                    continue
+                }
                 if osz.starts_with("enum:") && f.args[j].enum_variants.len() > 0 {
                     let evs = f.args[j].enum_variants
                     let ename_v: view str = osz[5..osz.len()]
@@ -687,7 +730,32 @@ priv fn emit_verify_main_body(
             if is_batch {
                 vectors.push(args_str.clone())
             }
-            let (orig_expr, bind_expr) = if f.orig_ret.starts_with("enum:") && f.ret_enum_variants.len() > 0 {
+            let (orig_expr, bind_expr) = if f.ret_struct_fields.len() > 0 {
+                let sfs = f.ret_struct_fields
+                let ob = std.bytes.Bytes.with_capacity(64)
+                let bb = std.bytes.Bytes.with_capacity(64)
+                if sfs.len() > 1 { ob.push_byte('('); bb.push_byte('(') }
+                for fi in 0..sfs.len() {
+                    if fi > 0 { ob.push_str(", "); bb.push_str(", ") }
+                    let ft = sfs[fi].ty
+                    let acc = if sfs.len() == 1 { "__t" } else { "__t.${fi}" }
+                    if ft.starts_with("f") {
+                        ob.push_str("__s.${sfs[fi].name}.to_bits()")
+                        bb.push_str("${acc}.to_bits()")
+                    } else if sfs[fi].orig_ty == "usize" || sfs[fi].orig_ty == "isize" {
+                        ob.push_str("__s.${sfs[fi].name} as ${ft}")
+                        bb.push_str(acc)
+                    } else {
+                        ob.push_str("__s.${sfs[fi].name}")
+                        bb.push_str(acc)
+                    }
+                }
+                if sfs.len() > 1 { ob.push_byte(')'); bb.push_byte(')') }
+                (
+                    "{ let __s = original::${prefix}${f.name}(${orig_args_str}); ${verify_bytes_str(move ob)} }",
+                    "{ let __t = bindings::${f.name}(${args_str}).unwrap(); ${verify_bytes_str(move bb)} }",
+                )
+            } else if f.orig_ret.starts_with("enum:") && f.ret_enum_variants.len() > 0 {
                 let ename_v: view str = f.orig_ret[5..f.orig_ret.len()]
                 let ename = ename_v.to_owned()
                 let arms = std.bytes.Bytes.with_capacity(64)

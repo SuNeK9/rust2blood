@@ -1688,13 +1688,15 @@ test "bridge filters attributes non-abi items and supports Option and Result" {
     let fns = parse_bridge_signatures(src, true) catch {
         BridgeError { message } => fail BridgeError { message: message }
     }
-    assert fns.len() == 3
+    assert fns.len() == 4
     assert fns[0].name == "opt_pos"
     assert fns[0].result == "Option<i32>"
     assert fns[1].name == "res_msg"
     assert fns[1].result == "Result<i32, str>"
     assert fns[2].name == "res_code"
     assert fns[2].result == "Result<i64, i64>"
+    assert fns[3].name == "skip_struct"
+    assert fns[3].ret_struct_fields.len() == 1
 
     let bundle = generate_bridge_bundle(src, true, BridgeConfig {
         namespace_name: "optres",
@@ -3313,5 +3315,46 @@ test "e2e wave 52b bridge verify unit enum param and return" {
 
         let rs_src = std.sys.Fs.read_text("${out_dir}/bindings.rs") catch { _ => { assert false; return } }
         assert rs_src.contains("-> Result<u32, i32>")
+    }
+}
+
+test "e2e wave 53b bridge verify flat numeric struct param and return" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave53b_flat_struct_verify"
+        let src_path = "${base}/geom.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        pub struct Point {
+            pub x: i64,
+            pub y: i64,
+        }
+        pub fn shift_point(p: Point, dx: i64, dy: i64) -> Point {
+            Point { x: p.x.wrapping_add(dx), y: p.y.wrapping_add(dy) }
+        }
+        pub fn manhattan(p: Point) -> i64 {
+            p.x.wrapping_add(p.y)
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir.clone(), "--verify", "--count", "8", "--namespace", "geommod"])
+        assert rc == 0
+
+        let h_src = std.sys.Fs.read_text("${out_dir}/bindings.h") catch { _ => { assert false; return } }
+        assert h_src.contains("int64_t x0_f0, int64_t x0_f1")
+        assert h_src.contains("int64_t *out_0_ptr, size_t out_0_len, int64_t *out_1_ptr, size_t out_1_len")
+
+        let rs_src = std.sys.Fs.read_text("${out_dir}/bindings.rs") catch { _ => { assert false; return } }
+        assert rs_src.contains("-> Result<(i64, i64), i32>")
+
+        let go_src = std.sys.Fs.read_text("${out_dir}/bindings.go") catch { _ => { assert false; return } }
+        assert go_src.contains("(int64,int64,error)")
+
+        let napi_src = std.sys.Fs.read_text("${out_dir}/node/addon.c") catch { _ => { assert false; return } }
+        assert napi_src.contains("napi_create_object")
+        assert napi_src.contains("napi_get_named_property")
+
+        let dts_src = std.sys.Fs.read_text("${out_dir}/node/index.d.ts") catch { _ => { assert false; return } }
+        assert dts_src.contains("{ x: bigint; y: bigint }")
     }
 }
