@@ -4593,3 +4593,47 @@ test "e2e wave 74b bridge verify &mut Vec<UnitEnum> [UnitEnum;N] and &[Struct]/V
         assert dts_src.contains("Array<{ x: bigint; y: bigint }>")
     }
 }
+
+test "e2e wave 75b bridge verify &mut [Struct] and Vec<Struct> returns" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave75b_mut_vec_struct"
+        let src_path = "${base}/msv.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        pub struct Point {
+            pub x: i64,
+            pub y: i64,
+        }
+        pub fn translate_all(pts: &mut [Point], dx: i64, dy: i64) -> u64 {
+            for p in pts.iter_mut() {
+                p.x = i64::wrapping_add(p.x, dx);
+                p.y = i64::wrapping_add(p.y, dy);
+            }
+            pts.len() as u64
+        }
+        pub fn make_line(n: u64) -> Vec<Point> {
+            let k = n % 5;
+            let mut out = Vec::new();
+            for i in 0..k {
+                out.push(Point { x: i as i64, y: (i as i64).wrapping_mul(2) });
+            }
+            out
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir.clone(), "--verify", "--count", "8", "--namespace", "msvmod"])
+        assert rc == 0
+
+        let rs_src = std.sys.Fs.read_text("${out_dir}/bindings.rs") catch { _ => { assert false; return } }
+        assert rs_src.contains("pub fn translate_all(x0_f0: &mut [i64], x0_f1: &mut [i64], x1: i64, x2: i64)")
+        assert rs_src.contains("pub fn make_line(x0: u64) -> Result<(Vec<i64>, Vec<i64>), i32>")
+
+        let h_src = std.sys.Fs.read_text("${out_dir}/bindings.h") catch { _ => { assert false; return } }
+        assert h_src.contains("ba_translate_all(int64_t *x0_f0_ptr, size_t x0_f0_len, int64_t *x0_f1_ptr, size_t x0_f1_len")
+        assert h_src.contains("ba_make_line(uint64_t x0, int64_t *out_0_ptr, size_t out_0_len, int64_t *out_1_ptr, size_t out_1_len, uint64_t *out_len_ptr, size_t out_len_len)")
+
+        let dts_src = std.sys.Fs.read_text("${out_dir}/node/index.d.ts") catch { _ => { assert false; return } }
+        assert dts_src.contains("export function make_line(x0: bigint): Array<{ x: bigint; y: bigint }>;")
+    }
+}
