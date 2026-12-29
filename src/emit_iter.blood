@@ -2755,6 +2755,8 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
     let acc = ctx.fresh_tmp("acc")
     let elem = ctx.fresh_tmp("el")
     let idx_var = ctx.fresh_tmp("idx")
+    let pos_var = ctx.fresh_tmp("pos")
+    let en_idx_vars: Vec<str> = []
     let taken_var = ctx.fresh_tmp("taken")
     let has_enum = false
     let has_take = false
@@ -2777,6 +2779,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         match st {
             .Enumerate => {
                 has_enum = true
+                en_idx_vars.push(ctx.fresh_tmp("eni"))
                 last_transform_idx = si.to_i64()
             }
             .Filter { closure: _ } => has_filter_like = true
@@ -3151,9 +3154,17 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         }
     }
 
-    let needs_idx = has_enum || has_skip || (has_step && !direct_range_step) || chain.terminal == "position" || chain.terminal == "rposition"
+    let needs_idx = has_skip || (has_step && !direct_range_step)
+    let needs_pos = chain.terminal == "position" || chain.terminal == "rposition"
     if needs_idx {
         ctx.push_line("let ${idx_var}: u64 = 0")
+    }
+    if needs_pos {
+        ctx.push_line("let ${pos_var}: u64 = 0")
+    }
+    for ei in 0..en_idx_vars.len() {
+        let eiv = en_idx_vars[ei]
+        ctx.push_line("let ${eiv}: u64 = 0")
     }
     if has_take {
         ctx.push_line("let ${taken_var}: u64 = 0")
@@ -3532,6 +3543,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
     let open_ifs: u64 = 0
     let zip_pos: u64 = 0
     let sw_pos: u64 = 0
+    let en_pos: u64 = 0
     for si in 0..chain.stages.len() {
         let st = chain.stages[si]
         match st {
@@ -3634,7 +3646,10 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             }
             .Enumerate => {
                 let next_el = ctx.fresh_tmp("en")
-                ctx.push_line("let ${next_el} = (${idx_var}, ${cur_elem})")
+                let eiv = en_idx_vars[en_pos]
+                en_pos += 1
+                ctx.push_line("let ${next_el} = (${eiv}, ${cur_elem})")
+                ctx.push_line("${eiv} += 1")
                 cur_elem = next_el
             }
             .TakeWhile { closure } => {
@@ -3863,7 +3878,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                     ctx.out.push_str(" { ")
                     ctx.out.push_str(acc)
                     ctx.out.push_str(" = .Some(")
-                    ctx.out.push_str(idx_var)
+                    ctx.out.push_str(pos_var)
                     ctx.out.push_str("); break }\n")
                 } else {
                     ctx.write_indent()
@@ -3872,9 +3887,10 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                     ctx.out.push_str(" { ")
                     ctx.out.push_str(acc)
                     ctx.out.push_str(" = .Some(")
-                    ctx.out.push_str(idx_var)
+                    ctx.out.push_str(pos_var)
                     ctx.out.push_str("); break }\n")
                 }
+                ctx.push_line("${pos_var} += 1")
             }
         }
         "rposition" => {
@@ -3884,13 +3900,14 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                 if b != NO_ID {
                     emit_closure_param_pat(mut ctx, ast, sema, cb, 0, cur_elem)
                     emit_closure_pred_if(mut ctx, ast, sema, b, false)
-                    ctx.out.push_str(" { ${acc} = .Some(${idx_var}) }\n")
+                    ctx.out.push_str(" { ${acc} = .Some(${pos_var}) }\n")
                 } else {
                     ctx.write_indent()
                     ctx.out.push_str("if ")
                     emit_unary_fn_call(mut ctx, ast, sema, cb, cur_elem)
-                    ctx.out.push_str(" { ${acc} = .Some(${idx_var}) }\n")
+                    ctx.out.push_str(" { ${acc} = .Some(${pos_var}) }\n")
                 }
+                ctx.push_line("${pos_var} += 1")
             }
         }
         "partition" => {
@@ -5785,4 +5802,100 @@ test "iter wave36c2 chunks_exact_mut remainder" {
     }
     assert(found_let)
     assert(found_rem)
+}
+
+test "iter wave37d position rposition enumerate post-stage index and macro crate e2e" {
+    let src = """
+    pub fn helper_inc(x: i64) -> i64 { x + 1 }
+
+    macro_rules! call_inc {
+        ($$x:expr $$(, $$off:expr)?) => {
+            $$crate::helper_inc($$x) $$(+ $$off)?
+        };
+    }
+
+    pub fn macro_checks(x: i64) -> (i64, i64, &'static str, &'static str, bool) {
+        (
+            call_inc!(x),
+            call_inc!(x, 10),
+            concat!("a", 1, true, 2.5),
+            stringify!(a + b),
+            cfg!(target_pointer_width = "64"),
+        )
+    }
+
+    pub fn pos_filter(xs: &[i64]) -> Option<usize> {
+        xs.iter().copied().filter(|x| *x > 2).position(|x| x == 5)
+    }
+
+    pub fn pos_skip(xs: &[i64]) -> Option<usize> {
+        xs.iter().copied().skip(2).position(|x| x == 5)
+    }
+
+    pub fn pos_step(xs: &[i64]) -> Option<usize> {
+        xs.iter().copied().step_by(2).position(|x| x == 5)
+    }
+
+    pub fn rpos_filter(xs: &[i64]) -> Option<usize> {
+        xs.iter().copied().filter(|x| *x > 2).rposition(|x| x == 4)
+    }
+
+    pub fn pos_rev(xs: &[i64]) -> Option<usize> {
+        xs.iter().copied().rev().position(|x| x == 4)
+    }
+
+    pub fn pos_filter_enum(xs: &[i64]) -> Option<usize> {
+        xs.iter().copied().filter(|x| *x % 2 == 1).enumerate().position(|(i, x)| i == 1 && x == 3)
+    }
+
+    pub fn pos_take_none(xs: &[i64]) -> Option<usize> {
+        xs.iter().copied().take(2).position(|x| x == 5)
+    }
+
+    pub fn any_all_combos(xs: &[i64], ys: &[i64]) -> (bool, bool, bool, bool) {
+        (
+            xs.iter().copied().skip(2).any(|x| x == 5),
+            xs.iter().copied().take(2).all(|x| x < 3),
+            xs.iter().copied().rev().any(|x| x == 1),
+            xs.iter().copied().zip(ys.iter().copied()).filter(|(a, _)| *a > 1).all(|(a, b)| a + b > 0),
+        )
+    }
+
+    pub fn same_opt(a: Option<i64>, b: Option<i64>) -> bool {
+        matches!((a, b), (Some(x), Some(y)) if x == y)
+    }
+
+    #[test]
+    fn test_wave37d_runtime() {
+        let xs = [1i64, 2, 3, 4, 5];
+        let ys = [10i64, 20, 30, 40, 50];
+        assert_eq!(pos_filter(&xs), Some(2));
+        assert_eq!(pos_skip(&xs), Some(2));
+        assert_eq!(pos_step(&xs), Some(2));
+        assert_eq!(rpos_filter(&xs), Some(1));
+        assert_eq!(pos_rev(&xs), Some(1));
+        assert_eq!(pos_filter_enum(&xs), Some(1));
+        assert_eq!(pos_take_none(&xs), None);
+        assert_eq!(any_all_combos(&xs, &ys), (true, true, true, true));
+        let (m0, m1, m2, m3, m4) = macro_checks(41);
+        assert_eq!(m0, 42);
+        assert_eq!(m1, 52);
+        assert_eq!(m2, "a1true2.5");
+        assert_eq!(m3, "a + b");
+        assert!(m4);
+        assert!(same_opt(Some(7), Some(7)));
+        assert!(!same_opt(Some(7), Some(8)));
+        assert!(!same_opt(Some(7), None));
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(!out.code.contains("unsupported macro: call_inc!"))
+    assert(!out.code.contains(".position("))
+    assert(!out.code.contains(".rposition("))
+    assert(!out.code.contains(".any("))
+    assert(!out.code.contains(".all("))
+    assert(!out.code.contains("$$crate"))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave37d_pos_macro", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
 }
