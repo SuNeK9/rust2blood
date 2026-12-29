@@ -4873,3 +4873,27 @@ test "iter wave20b eq ne cmp step_by enum rev array from_fn e2e" {
         check_iter_e2e("wave20b_eq_ne_cmp_step_from_fn", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }
+
+test "iter wave21b write writeln on std.text.Builder e2e" {
+    let src = """
+    use std::fmt;
+
+    pub fn fmt_msg(f: &mut fmt::Formatter<'_>, code: i32) -> fmt::Result {
+        write!(f, "err={code}")
+    }
+
+    pub fn fmt_line(f: &mut fmt::Formatter<'_>, msg: &str) -> fmt::Result {
+        writeln!(f, "msg={}", msg)
+    }
+
+    pub fn fmt_blank(f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f)
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(out.code.contains(".push_str("))
+    assert(!out.code.contains("f.push("))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave21b_write_builder", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}

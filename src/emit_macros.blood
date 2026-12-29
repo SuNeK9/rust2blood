@@ -178,18 +178,58 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
         "write" | "writeln" => {
             if args.len >= 2 && (args.start + args.len - 1).to_u64() < ast.id_pool.len() {
                 let buf_id = ast.id_pool[args.start.to_u64()]
-                emit_expr(mut ctx, ast, sema, buf_id)
-                ctx.out.push_str(".push(")
-                let fmt_args: Vec<u32> = []
-                for i in 1..args.len {
-                    fmt_args.push(ast.id_pool[(args.start + i).to_u64()])
+                let is_builder = infer_expr_type(ast, sema, ctx.locals, buf_id) == "std.text.Builder"
+                if is_builder {
+                    ctx.out.push_str("{ ")
+                    emit_expr(mut ctx, ast, sema, buf_id)
+                    ctx.out.push_str(".push_str(")
+                    let fmt_args: Vec<u32> = []
+                    for i in 1..args.len {
+                        fmt_args.push(ast.id_pool[(args.start + i).to_u64()])
+                    }
+                    emit_format_ids(mut ctx, ast, sema, fmt_args)
+                    ctx.out.push_byte(')')
+                    if name == "writeln" {
+                        ctx.out.push_str("; ")
+                        emit_expr(mut ctx, ast, sema, buf_id)
+                        ctx.out.push_str(".push_str(\"\\n\")")
+                    }
+                    if ctx.current_fn_ret.starts_with("Result<") {
+                        ctx.out.push_str("; .Ok(()) }")
+                    } else {
+                        ctx.out.push_str("; Result.Ok(()) }")
+                    }
+                } else {
+                    emit_expr(mut ctx, ast, sema, buf_id)
+                    ctx.out.push_str(".push(")
+                    let fmt_args: Vec<u32> = []
+                    for i in 1..args.len {
+                        fmt_args.push(ast.id_pool[(args.start + i).to_u64()])
+                    }
+                    emit_format_ids(mut ctx, ast, sema, fmt_args)
+                    ctx.out.push_byte(')')
+                    if name == "writeln" {
+                        ctx.out.push_str("; ")
+                        emit_expr(mut ctx, ast, sema, buf_id)
+                        ctx.out.push_str(".push(\"\\n\")")
+                    }
                 }
-                emit_format_ids(mut ctx, ast, sema, fmt_args)
-                ctx.out.push_byte(')')
             } else if args.len == 1 && args.start.to_u64() < ast.id_pool.len() && name == "writeln" {
                 let buf_id = ast.id_pool[args.start.to_u64()]
-                emit_expr(mut ctx, ast, sema, buf_id)
-                ctx.out.push_str(".push(\"\\n\")")
+                let is_builder = infer_expr_type(ast, sema, ctx.locals, buf_id) == "std.text.Builder"
+                if is_builder {
+                    ctx.out.push_str("{ ")
+                    emit_expr(mut ctx, ast, sema, buf_id)
+                    ctx.out.push_str(".push_str(\"\\n\"); ")
+                    if ctx.current_fn_ret.starts_with("Result<") {
+                        ctx.out.push_str(".Ok(()) }")
+                    } else {
+                        ctx.out.push_str("Result.Ok(()) }")
+                    }
+                } else {
+                    emit_expr(mut ctx, ast, sema, buf_id)
+                    ctx.out.push_str(".push(\"\\n\")")
+                }
             } else {
                 ctx.mark_unsupported("malformed write! macro")
                 ctx.out.push_str("()")
