@@ -545,10 +545,17 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
                         if ast.exprs[init.to_u64()].kind is .Path { path: ip, turbofish: _ } {
                             let ir = span_str(ast.src, ip)
                             if !ir.contains("::") {
-                                let it = strip_generic_args(infer_expr_type(ast, sema, ctx.locals, init))
-                                if !it.is_empty() && sema.structs.contains_str(it) && struct_has_noncopy_field(sema, it) {
+                                let it = strip_generic_args(infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, init))
+                                if !it.is_empty() && ((sema.structs.contains_str(it) && struct_has_noncopy_field(sema, it)) || ctx.ext_fn_ret_types.contains_str("@noncopy:${it}")) {
                                     ctx.out.push_str(".clone()")
                                 }
+                            }
+                        } else if ast.exprs[init.to_u64()].kind is .Field { .. } {
+                            let ft_full = infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, init)
+                            let ft_b = strip_generic_args(ft_full)
+                            if ft_full.starts_with("Vec<") || ft_full.starts_with("Map<") || ft_full.starts_with("Set<")
+                                || (!ft_b.is_empty() && ((sema.structs.contains_str(ft_b) && struct_has_noncopy_field(sema, ft_b)) || ctx.ext_fn_ret_types.contains_str("@noncopy:${ft_b}"))) {
+                                ctx.out.push_str(".clone()")
                             }
                         }
                     }
@@ -4725,8 +4732,8 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                                     ctx.locals.insert(pname.clone(), it)
                                 }
                             }
-                            let bty = infer_expr_type(ast, sema, ctx.locals, body)
-                            let opt_ret = if !bty.is_empty() && !bty.contains("_") { format_generic_1("Option", bty) } else { "" }
+                            let bty = replace_self_ty(infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, body), ctx.current_self_ty)
+                            let opt_ret = if !bty.is_empty() && !bty.contains("_") && bty != "Self" { format_generic_1("Option", bty) } else { "" }
                             let mt = if !opt_ret.is_empty() { ctx.fresh_tmp("om") } else { "" }
                             if !opt_ret.is_empty() {
                                 ctx.out.push_str("({ let ")
@@ -7136,6 +7143,15 @@ priv fn emit_vec_filled_annotated(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
 }
 
 priv fn emit_struct_lit(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, path: Span, fields: IdRange, rest: u32) {
+    if rest != NO_ID && fields.len == 0 {
+        let rt_r = strip_generic_args(infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, rest))
+        let is_nc_r = !rt_r.is_empty() && ((sema.structs.contains_str(rt_r) && struct_has_noncopy_field(sema, rt_r)) || ctx.ext_fn_ret_types.contains_str("@noncopy:${rt_r}"))
+        if is_nc_r {
+            emit_expr(mut ctx, ast, sema, rest)
+            ctx.out.push_str(".clone()")
+            return
+        }
+    }
     let praw = strip_rel_mod_prefix(span_str(ast.src, path))
     if praw == "Self" {
         if !ctx.current_self_ty.is_empty() {
