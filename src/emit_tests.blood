@@ -5069,8 +5069,8 @@ test "emit wave 22a bitwise int not fn_ret_types map_err shl_assign fnmut" {
     assert out.code.contains("~EXT_MASK_B")
     assert out.code.contains("lookup_width(c).0")
     assert out.code.contains("x.to_u64()")
-    assert out.code.contains("Result.Ok(")
-    assert out.code.contains("Result.Err(")
+    assert out.code.contains(") => _tv_")
+    assert out.code.contains(") => { return .Err(")
     assert out.code.contains("m <<= (n).to_i64()")
     assert !out.code.contains("mut f: (u64) -> ()")
     assert !out.code.contains("mut { i =>")
@@ -5570,5 +5570,65 @@ test "emit and e2e blood test wave 35a mut slice cursor if slice alias and inlin
     assert out.code.contains("for _mci_")
     provide { std.sys.Host } {
         test_emitted_pkg("wave35a_cursor_if_slice_inline_cb", src)?
+    }
+}
+
+test "emit and e2e blood check wave 36a vec consts owned slice fields map_err try unit struct from_utf8 show" {
+    let src = """
+    #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+    pub enum Kind {
+        A,
+        B,
+    }
+
+    struct Bf;
+
+    const TBL: &[u8] = &[1u8, 2, 3];
+
+    pub struct Wrap(pub &'static [u8]);
+
+    impl Wrap {
+        pub const fn new(t: &'static [u8]) -> Wrap {
+            Wrap(t)
+        }
+    }
+
+    pub const W: Wrap = Wrap::new(TBL);
+
+    fn take_bf(b: Bf) -> usize {
+        let _ = b;
+        1
+    }
+
+    fn inner_err(x: usize) -> Result<usize, usize> {
+        if x == 0 { Err(5) } else { Ok(x) }
+    }
+
+    pub fn caller(x: usize) -> Result<usize, Kind> {
+        let v = inner_err(x).map_err(|_| Kind::A)?;
+        assert!(Ok(v) == inner_err(x));
+        Ok(v + take_bf(Bf))
+    }
+
+    pub fn fmt_kind(k: Kind) -> String {
+        format!("{k}")
+    }
+
+    pub fn utf8_owned(bytes: &[u8]) -> String {
+        core::str::from_utf8(bytes).unwrap().to_owned()
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("priv const TBL: Vec<u8>")
+    assert out.code.contains("pub f0: Vec<u8>")
+    assert out.code.contains("std.Show")
+    assert out.code.contains("take_bf(Bf {})")
+    assert out.code.contains("std.text.from_utf8_slice(")
+    assert out.code.contains(".clone()")
+    assert !out.code.contains("Result.Ok(")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave36a_vec_const_owned_slice_map_err", src)?
     }
 }

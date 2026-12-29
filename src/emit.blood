@@ -144,6 +144,8 @@ pub struct EmitCtx {
     pub shadowed_slice_params: Set<str>
     pub cursor_slice_fns: Map<str, Vec<u32>>
     pub active_cursor_params: Map<str, (str, str)>
+    pub unit_structs: Set<str>
+    pub owned_slice_fields: Set<str>
     pub fn_call_arg_vars: Set<str>
     pub trait_method_muts: Map<str, Vec<u32>>
     pub fn_generic_bounds: Map<str, Vec<str>>
@@ -527,6 +529,8 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         shadowed_slice_params: Set.new<str>()
         cursor_slice_fns: Map.new<str, Vec<u32>>()
         active_cursor_params: Map.new<str, (str, str)>()
+        unit_structs: Set.new<str>()
+        owned_slice_fields: Set.new<str>()
         fn_call_arg_vars: Set.new<str>()
         trait_method_muts: Map.new<str, Vec<u32>>()
         fn_generic_bounds: Map.new<str, Vec<str>>()
@@ -608,6 +612,8 @@ pub fn EmitCtx.reset_for_file(mut ctx: EmitCtx) {
     ctx.shadowed_slice_params.clear()
     ctx.cursor_slice_fns.clear()
     ctx.active_cursor_params.clear()
+    ctx.unit_structs.clear()
+    ctx.owned_slice_fields.clear()
     ctx.fn_call_arg_vars.clear()
     ctx.trait_method_muts.clear()
     ctx.fn_generic_bounds.clear()
@@ -1733,8 +1739,8 @@ priv fn should_derive_eq(d: DeriveFlags) -> bool {
     d.eq || d.partial_eq
 }
 
-priv fn emit_derive_attr(mut ctx: EmitCtx, copy: bool, eq: bool, hash: bool, default_impl: bool, ord: bool) {
-    if !copy && !eq && !hash && !default_impl && !ord {
+priv fn emit_derive_attr(mut ctx: EmitCtx, copy: bool, eq: bool, hash: bool, default_impl: bool, ord: bool, show: bool) {
+    if !copy && !eq && !hash && !default_impl && !ord && !show {
         return
     }
     let parts: Vec<str> = []
@@ -1743,6 +1749,7 @@ priv fn emit_derive_attr(mut ctx: EmitCtx, copy: bool, eq: bool, hash: bool, def
     if hash { parts.push("Hash") }
     if default_impl { parts.push("Default") }
     if ord { parts.push("Ord") }
+    if show { parts.push("std.Show") }
     ctx.write_indent()
     ctx.out.push_str("@derive(")
     ctx.out.push_str(std.text.join(parts, ", "))
@@ -1785,13 +1792,14 @@ pub fn emit_struct_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, s_id: u32)
             }
         }
     }
-    emit_derive_attr(mut ctx, derive_copy, derive_eq, st.derives.hash, st.derives.default_impl, st.derives.ord || st.derives.partial_ord)
+    emit_derive_attr(mut ctx, derive_copy, derive_eq, st.derives.hash, st.derives.default_impl, st.derives.ord || st.derives.partial_ord, false)
     ctx.write_indent()
     emit_vis(mut ctx, st.vis)
     ctx.out.push_str("struct ")
     ctx.out.push_str(bname)
     emit_generics(mut ctx, ast, sema, st.generics)
     if st.is_unit || st.fields.len == 0 {
+        let _ = ctx.unit_structs.insert(bname)
         ctx.out.push_str(" {}\n\n")
         return
     }
@@ -1828,8 +1836,22 @@ pub fn emit_struct_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, s_id: u32)
             ctx.out.push_byte('f')
             ctx.out.push_u64(i.to_u64())
         }
+        let cur_fname = if !st.is_tuple { escape_blood_ident(span_str(ast.src, f.name)) } else { "f${i}" }
         ctx.out.push_str(": ")
+        let ftbuf = std.bytes.Bytes.with_capacity(32)
+        let saved_ft = std.mem.replace(mut ctx.out, ftbuf)
         ctx.emit_type(ast, sema, f.ty)
+        let fts = std.mem.replace(mut ctx.out, saved_ft).to_str() catch { std.Malformed => "" }
+        let ft_trim = fts.trim()
+        if ft_trim.starts_with("[") && ft_trim.ends_with("]") && !ft_trim.contains(";") {
+            let fv: view str = ft_trim[1..(ft_trim.len() - 1)]
+            ctx.out.push_str("Vec<")
+            ctx.out.push_str(fv)
+            ctx.out.push_byte('>')
+            let _ = ctx.owned_slice_fields.insert("${bname}.${cur_fname}")
+        } else {
+            ctx.out.push_str(fts)
+        }
         ctx.out.push_byte('\n')
     }
     ctx.indent -= 1
@@ -1860,7 +1882,7 @@ pub fn emit_enum_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, e_id: u32) {
         derive_eq = derive_eq || info.is_eq
         is_fieldless = info.is_fieldless
     }
-    emit_derive_attr(mut ctx, derive_copy, derive_eq, en.derives.hash, en.derives.default_impl, en.derives.ord || en.derives.partial_ord)
+    emit_derive_attr(mut ctx, derive_copy, derive_eq, en.derives.hash, en.derives.default_impl, en.derives.ord || en.derives.partial_ord, is_fieldless && en.derives.debug)
     ctx.write_indent()
     emit_vis(mut ctx, en.vis)
     ctx.out.push_str("enum ")
@@ -2184,7 +2206,7 @@ pub fn emit_const_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, c_id: u32) 
         let rt = std.mem.replace(mut ctx.out, saved_t).to_str() catch { std.Malformed => "" }
         let rtrim = rt.trim()
         ctx.out.push_str(": ")
-        if rtrim.starts_with("[") && rtrim.ends_with("]") && !rtrim.contains(";") && rtrim.contains("str") {
+        if rtrim.starts_with("[") && rtrim.ends_with("]") && !rtrim.contains(";") {
             let inner_v: view str = rtrim[1..(rtrim.len() - 1)]
             ctx.out.push_str("Vec<")
             ctx.out.push_str(inner_v)
@@ -3685,6 +3707,18 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
             is_abi_numeric: false
             translated: true
             reason: "skipped non-linux cfg"
+            line: sl
+        }
+    }
+    if fn_d.derives.is_should_panic {
+        let (sl, _) = line_col(ast.src, fn_d.span.start)
+        return FnReport {
+            rust_name: span_str(ast.src, fn_d.name)
+            blood_name: ""
+            is_pub: false
+            is_abi_numeric: false
+            translated: true
+            reason: "skipped should_panic test"
             line: sl
         }
     }
