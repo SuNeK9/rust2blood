@@ -248,7 +248,7 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
             }
         }
         _ => {
-            if ctx.macro_expand_depth < 4 {
+            if ctx.macro_expand_depth < 16 {
                 let aliased = resolve_macro_use_alias(ast, seg)
                 if !aliased.is_empty() {
                     ctx.macro_expand_depth += 1

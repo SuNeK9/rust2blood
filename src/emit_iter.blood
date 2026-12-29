@@ -215,6 +215,16 @@ priv fn try_emit_array_from_fn(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, exp
         return false
     }
     let praw = span_str(ast.src, path)
+    if (praw == "core::slice::from_ref" || praw == "std::slice::from_ref" || praw == "slice::from_ref"
+        || praw == "core::slice::from_mut" || praw == "std::slice::from_mut" || praw == "slice::from_mut"
+        || praw == "core::array::from_ref" || praw == "std::array::from_ref" || praw == "array::from_ref"
+        || praw == "core::array::from_mut" || praw == "std::array::from_mut" || praw == "array::from_mut")
+        && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+        ctx.out.push_byte('[')
+        emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
+        ctx.out.push_byte(']')
+        return true
+    }
     if praw != "core::array::from_fn" && praw != "std::array::from_fn" && praw != "array::from_fn" {
         return false
     }
@@ -5706,5 +5716,48 @@ test "iter wave35b rchunks rchunks_exact for loop and chain e2e" {
     assert(!out.code.contains(".rchunks_exact("))
     provide { std.sys.Host } {
         check_iter_e2e("wave35b_rchunks", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave36c from_ref enum zip pos any all and recursive dispatch macro e2e" {
+    let src = """
+    macro_rules! nest5 {
+        (let $$v:ident = $$e:expr; $$($$rest:tt)*) => {
+            { let $$v = $$e; nest5!($$($$rest)*) }
+        };
+        ($$e:expr) => { $$e };
+    }
+
+    pub fn run_nest5(x: i64) -> i64 {
+        nest5! {
+            let a = x + 1;
+            let b = a + 2;
+            let c = b + 3;
+            let d = c + 4;
+            let e = d + 5;
+            e
+        }
+    }
+
+    pub fn enum_zip_pred(xs: &[i64], ys: &[i64]) -> (Option<usize>, bool, bool) {
+        let p = xs.iter().copied().enumerate().position(|(i, x)| i > 0 && x == 5);
+        let a = xs.iter().copied().zip(ys.iter().copied()).any(|(x, y)| x == y);
+        let b = xs.iter().copied().zip(ys.iter().copied()).all(|(x, y)| x + y >= 0);
+        (p, a, b)
+    }
+
+    pub fn wrap_ref(x: &i64) -> Vec<i64> {
+        let s: Vec<i64> = core::slice::from_ref(x);
+        s
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(!out.code.contains("unsupported macro: nest5!"))
+    assert(!out.code.contains("from_ref"))
+    assert(!out.code.contains(".position("))
+    assert(!out.code.contains(".any("))
+    assert(!out.code.contains(".all("))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave36c_nest5_from_ref_zip_pos", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }
