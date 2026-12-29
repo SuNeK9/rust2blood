@@ -2009,3 +2009,37 @@ test "workspace resolves cross-file trait and i128/u128 associated consts" {
     assert out.contains("len <= HashTable4KU16_MAX_POS")
     assert out.contains("let keep_field = foo.bar")
 }
+
+test "workspace parses unavailable Cargo dep features and strips gated mods" {
+    let cargo = """
+    [package]
+    name = "demo"
+    [features]
+    default = ["std", "frame"]
+    frame = ["std", "dep:twox-hash"]
+    serde = ["dep:serde"]
+    std = ["alloc"]
+    alloc = []
+    [dependencies]
+    twox-hash = { version = "2.1", optional = true }
+    serde = { version = "1.0", optional = true }
+    """
+    let avail = Set.new<str>()
+    let missing = ws_parse_unavailable_features(cargo, avail)
+    assert missing.contains("frame")
+    assert missing.contains("serde")
+    assert !missing.contains("std")
+    assert !missing.contains("alloc")
+    let lib_rs = """
+    pub mod block;
+    #[cfg(feature = "frame")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "frame")))]
+    pub mod frame;
+    #[cfg(feature = "serde")]
+    mod serde;
+    """
+    let stripped = ws_strip_disabled_features(lib_rs, missing)
+    assert stripped.contains("pub mod block;")
+    assert !stripped.contains("pub mod frame;")
+    assert !stripped.contains("mod serde;")
+}
