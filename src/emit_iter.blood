@@ -3099,9 +3099,34 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                 ctx.out.push_byte('\n')
             }
             ctx.write_indent()
-            ctx.out.push_str("let ${csz} = ")
+            ctx.out.push_str("let ${csz}: u64 = ")
             emit_iter_size(mut ctx, ast, sema, size, size_span)
             ctx.out.push_byte('\n')
+            if has_rev && !use_slice_mut && !use_wb_direct {
+                if exact {
+                    ctx.push_line("let ${civ}: u64 = if ${csz} > 0 { (${csv}.len() / ${csz}) * ${csz} } else { 0 }")
+                    ctx.push_line("while ${civ} >= ${csz} && ${csz} > 0 {")
+                    ctx.indent += 1
+                    ctx.push_line("${civ} -= ${csz}")
+                    ctx.push_line("let ${elem} = ${csv}[${civ}..(${civ} + ${csz})]")
+                } else {
+                    let crm = ctx.fresh_tmp("fcrm")
+                    let cfr = ctx.fresh_tmp("fcfr")
+                    let cend = ctx.fresh_tmp("fcend")
+                    let cstp = ctx.fresh_tmp("fcstp")
+                    let cst = ctx.fresh_tmp("fcst")
+                    ctx.push_line("let ${civ}: u64 = ${csv}.len()")
+                    ctx.push_line("let ${crm}: u64 = if ${csz} > 0 { ${civ} % ${csz} } else { 0 }")
+                    ctx.push_line("let ${cfr} = ${crm} > 0")
+                    ctx.push_line("while ${civ} > 0 {")
+                    ctx.indent += 1
+                    ctx.push_line("let ${cend} = ${civ}")
+                    ctx.push_line("let ${cstp} = if ${cfr} { ${cfr} = false; ${crm} } else { ${csz} }")
+                    ctx.push_line("let ${cst} = ${cend} - ${cstp}")
+                    ctx.push_line("let ${elem} = ${csv}[${cst}..${cend}]")
+                    ctx.push_line("${civ} = ${cst}")
+                }
+            } else {
             ctx.push_line("let ${civ}: u64 = 0")
             if use_slice_mut {
                 if exact {
@@ -3181,6 +3206,7 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                 ctx.push_line("let ${elem} = ${csv}[${civ}..${cev}]")
             }
             ctx.push_line("${civ} += ${csz}")
+            }
         }
         .RChunks { size, exact } => {
             let csv = ctx.fresh_tmp("frcsrc")
@@ -3217,14 +3243,22 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
             emit_expr(mut ctx, ast, sema, src_expr)
             ctx.out.push_byte('\n')
             ctx.write_indent()
-            ctx.out.push_str("let ${wsz} = ")
+            ctx.out.push_str("let ${wsz}: u64 = ")
             emit_iter_size(mut ctx, ast, sema, size, size_span)
             ctx.out.push_byte('\n')
-            ctx.push_line("let ${wiv}: u64 = 0")
-            ctx.push_line("while ${wiv} + ${wsz} <= ${wsv}.len() {")
-            ctx.indent += 1
-            ctx.push_line("let ${elem} = ${wsv}[${wiv}..(${wiv} + ${wsz})]")
-            ctx.push_line("${wiv} += 1")
+            if has_rev {
+                ctx.push_line("let ${wiv}: u64 = if ${wsv}.len() >= ${wsz} && ${wsz} > 0 { ${wsv}.len() - ${wsz} + 1 } else { 0 }")
+                ctx.push_line("while ${wiv} > 0 {")
+                ctx.indent += 1
+                ctx.push_line("${wiv} -= 1")
+                ctx.push_line("let ${elem} = ${wsv}[${wiv}..(${wiv} + ${wsz})]")
+            } else {
+                ctx.push_line("let ${wiv}: u64 = 0")
+                ctx.push_line("while ${wiv} + ${wsz} <= ${wsv}.len() {")
+                ctx.indent += 1
+                ctx.push_line("let ${elem} = ${wsv}[${wiv}..(${wiv} + ${wsz})]")
+                ctx.push_line("${wiv} += 1")
+            }
         }
         .CharIndices => {
             let civ = ctx.fresh_tmp("fcioff")
@@ -5649,22 +5683,48 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         emit_expr(mut ctx, ast, sema, chain.source)
         ctx.out.push_byte('\n')
         ctx.write_indent()
-        ctx.out.push_str("let ${csz} = ")
+        ctx.out.push_str("let ${csz}: u64 = ")
         emit_iter_size(mut ctx, ast, sema, size, size_span)
         ctx.out.push_byte('\n')
-        ctx.push_line("let ${civ}: u64 = 0")
-        if exact {
-            ctx.push_line("while ${civ} + ${csz} <= ${csv}.len() {")
-            ctx.indent += 1
-            ctx.push_line("let ${elem} = ${csv}[${civ}..(${civ} + ${csz})]")
+        if has_rev {
+            if exact {
+                ctx.push_line("let ${civ}: u64 = if ${csz} > 0 { (${csv}.len() / ${csz}) * ${csz} } else { 0 }")
+                ctx.push_line("while ${civ} >= ${csz} && ${csz} > 0 {")
+                ctx.indent += 1
+                ctx.push_line("${civ} -= ${csz}")
+                ctx.push_line("let ${elem} = ${csv}[${civ}..(${civ} + ${csz})]")
+            } else {
+                let crm = ctx.fresh_tmp("crm")
+                let cfr = ctx.fresh_tmp("cfr")
+                let cend = ctx.fresh_tmp("cend")
+                let cstp = ctx.fresh_tmp("cstp")
+                let cst = ctx.fresh_tmp("cst")
+                ctx.push_line("let ${civ}: u64 = ${csv}.len()")
+                ctx.push_line("let ${crm}: u64 = if ${csz} > 0 { ${civ} % ${csz} } else { 0 }")
+                ctx.push_line("let ${cfr} = ${crm} > 0")
+                ctx.push_line("while ${civ} > 0 {")
+                ctx.indent += 1
+                ctx.push_line("let ${cend} = ${civ}")
+                ctx.push_line("let ${cstp} = if ${cfr} { ${cfr} = false; ${crm} } else { ${csz} }")
+                ctx.push_line("let ${cst} = ${cend} - ${cstp}")
+                ctx.push_line("let ${elem} = ${csv}[${cst}..${cend}]")
+                ctx.push_line("${civ} = ${cst}")
+            }
         } else {
-            let cev = ctx.fresh_tmp("cend")
-            ctx.push_line("while ${civ} < ${csv}.len() {")
-            ctx.indent += 1
-            ctx.push_line("let ${cev} = if ${civ} + ${csz} < ${csv}.len() { ${civ} + ${csz} } else { ${csv}.len() }")
-            ctx.push_line("let ${elem} = ${csv}[${civ}..${cev}]")
+            ctx.push_line("let ${civ}: u64 = 0")
+            if exact {
+                ctx.push_line("while ${civ} + ${csz} <= ${csv}.len() {")
+                ctx.indent += 1
+                ctx.push_line("let ${elem} = ${csv}[${civ}..(${civ} + ${csz})]")
+            } else {
+                let cev = ctx.fresh_tmp("cend")
+                ctx.push_line("while ${civ} < ${csv}.len() {")
+                ctx.indent += 1
+                ctx.push_line("let ${cev} = if ${civ} + ${csz} < ${csv}.len() { ${civ} + ${csz} } else { ${csv}.len() }")
+                ctx.push_line("let ${elem} = ${csv}[${civ}..${cev}]")
+            }
+            ctx.push_line("${civ} += ${csz}")
         }
-        ctx.push_line("${civ} += ${csz}")
     } else if chain.src_kind is .RChunks { size, exact } {
         let csv = ctx.fresh_tmp("rcsrc")
         let csz = ctx.fresh_tmp("rcsz")
@@ -5699,14 +5759,22 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         emit_expr(mut ctx, ast, sema, chain.source)
         ctx.out.push_byte('\n')
         ctx.write_indent()
-        ctx.out.push_str("let ${wsz} = ")
+        ctx.out.push_str("let ${wsz}: u64 = ")
         emit_iter_size(mut ctx, ast, sema, size, size_span)
         ctx.out.push_byte('\n')
-        ctx.push_line("let ${wiv}: u64 = 0")
-        ctx.push_line("while ${wiv} + ${wsz} <= ${wsv}.len() {")
-        ctx.indent += 1
-        ctx.push_line("let ${elem} = ${wsv}[${wiv}..(${wiv} + ${wsz})]")
-        ctx.push_line("${wiv} += 1")
+        if has_rev {
+            ctx.push_line("let ${wiv}: u64 = if ${wsv}.len() >= ${wsz} && ${wsz} > 0 { ${wsv}.len() - ${wsz} + 1 } else { 0 }")
+            ctx.push_line("while ${wiv} > 0 {")
+            ctx.indent += 1
+            ctx.push_line("${wiv} -= 1")
+            ctx.push_line("let ${elem} = ${wsv}[${wiv}..(${wiv} + ${wsz})]")
+        } else {
+            ctx.push_line("let ${wiv}: u64 = 0")
+            ctx.push_line("while ${wiv} + ${wsz} <= ${wsv}.len() {")
+            ctx.indent += 1
+            ctx.push_line("let ${elem} = ${wsv}[${wiv}..(${wiv} + ${wsz})]")
+            ctx.push_line("${wiv} += 1")
+        }
     } else if chain.src_kind is .Lines {
         ctx.write_indent()
         ctx.out.push_str("for ${elem} in ")
@@ -10772,5 +10840,85 @@ test "iter wave64d ordered rev skip_take_map_while assert_matches dbg multi e2e"
     assert(out.code.contains("(dbg(n - 1), dbg(n + 1))"))
     provide { std.sys.Host } {
         check_iter_e2e("wave64d_ordrev_whiles_am_dbg", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave65d de windows chunks rev for_each copied cfg compound debug opt res vec tuple e2e" {
+    let src = """
+    use std::collections::HashMap;
+
+    pub fn de_win_chunks_rev(xs: &[i64]) -> (Vec<i64>, Vec<i64>, Vec<i64>, Vec<i64>, Vec<i64>) {
+        let mut wr: Vec<i64> = Vec::new();
+        for [a, b, c] in xs.windows(3).rev() {
+            wr.push(a * 100 + b * 10 + c);
+        }
+        let mut cr: Vec<i64> = Vec::new();
+        for c in xs.chunks(2).rev() {
+            cr.push(c.len() as i64 * 10 + c[0]);
+        }
+        let mut cer: Vec<i64> = Vec::new();
+        for [a, b] in xs.chunks_exact(2).rev() {
+            cer.push(a * 10 + b);
+        }
+        let awr: Vec<i64> = xs.array_windows::<3>().rev().map(|w| w[0] + w[2]).collect();
+        let acr: Vec<i64> = xs.array_chunks::<2>().rev().map(|c| c[0] + c[1]).collect();
+        (wr, cr, cer, awr, acr)
+    }
+
+    pub fn foreach_and_copied(xs: &[i64], m: &HashMap<i64, i64>) -> (i64, i64, i64) {
+        let mut s1: i64 = 0;
+        xs.iter().copied().for_each(|x| {
+            s1 += x;
+        });
+        let mut s2: i64 = 0;
+        for x in xs.iter().copied() {
+            s2 += x;
+        }
+        let mut s3: i64 = 0;
+        for v in m.values().copied() {
+            s3 += v;
+        }
+        (s1, s2, s3)
+    }
+
+    pub fn cfg_and_debug_fmt(o1: Option<i64>, o2: Option<i64>, r1: Result<i64, &'static str>, r2: Result<i64, &'static str>, vs: &[i64], p: (i64, &str)) -> (bool, bool, bool, bool, String, String, String, String) {
+        let c1 = cfg!(all(unix, not(windows)));
+        let c2 = cfg!(any(windows, target_os="linux"));
+        let c3 = cfg!(all());
+        let c4 = cfg!(any());
+        let d1 = format!("{:?}|{:?}", o1, o2);
+        let d2 = format!("{:?}|{:?}", r1, r2);
+        let d3 = format!("{:?}", vs);
+        let d4 = format!("{:?}", p);
+        (c1, c2, c3, c4, d1, d2, d3, d4)
+    }
+
+    #[test]
+    fn test_wave65d_runtime() {
+        let xs = [1i64, 2, 3, 4, 5];
+        let (wr, cr, cer, awr, acr) = de_win_chunks_rev(&xs);
+        assert_eq!(wr, vec![345, 234, 123]);
+        assert_eq!(cr, vec![15, 23, 21]);
+        assert_eq!(cer, vec![34, 12]);
+        assert_eq!(awr, vec![8, 6, 4]);
+        assert_eq!(acr, vec![7, 3]);
+        let mut m = HashMap::new();
+        m.insert(1i64, 10i64);
+        m.insert(2i64, 20i64);
+        assert_eq!(foreach_and_copied(&xs, &m), (15, 15, 30));
+        let (c1, c2, c3, c4, d1, d2, d3, d4) = cfg_and_debug_fmt(Some(7), None, Ok(9), Err("bad"), &[1, 2, 3], (4, "hi"));
+        assert!(c1 && c2 && c3 && !c4);
+        assert_eq!(d1, "Some(7)|None");
+        assert!(d2.starts_with("Ok(9)|Err(") && d2.contains("bad"));
+        assert_eq!(d3, "[1, 2, 3]");
+        assert!(d4.starts_with("(4, ") && d4.contains("hi") && d4.ends_with(")"));
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(!out.code.contains(".array_windows"))
+    assert(!out.code.contains(".array_chunks"))
+    assert(!out.code.contains(".for_each("))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave65d_de_rev_fe_cfg_dbg", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }

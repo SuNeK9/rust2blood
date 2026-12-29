@@ -820,7 +820,23 @@ priv fn eval_cfg_macro_pred(raw: str) -> bool {
         }
         return false
     }
-    if t == "unix" || t == "target_os = \"linux\"" || t == "target_family = \"unix\"" || t == "target_arch = \"x86_64\"" || t == "target_pointer_width = \"64\"" || t == "target_endian = \"little\"" || t == "target_env = \"gnu\"" {
+    let eq_pos = t.find("=") catch { NotFound => t.len() }
+    if eq_pos < t.len() {
+        let lv: view str = t[0..eq_pos]
+        let rv: view str = t[(eq_pos + 1)..t.len()]
+        let k = lv.trim()
+        let v = rv.trim()
+        if (k == "target_os" && v == "\"linux\"")
+            || (k == "target_family" && v == "\"unix\"")
+            || (k == "target_arch" && v == "\"x86_64\"")
+            || (k == "target_pointer_width" && v == "\"64\"")
+            || (k == "target_endian" && v == "\"little\"")
+            || (k == "target_env" && v == "\"gnu\"") {
+            return true
+        }
+        return false
+    }
+    if t == "unix" {
         return true
     }
     false
@@ -1861,11 +1877,104 @@ priv fn format_named_captures_to_blood(locals: Map<str, str>, fmt_raw: str) -> s
     out.to_str() catch { std.Malformed => fmt_raw.clone() }
 }
 
+priv fn format_debug_push(builder: str, arg_expr: str, arg_ty: str, depth: u64) -> str {
+    let t = arg_ty.trim()
+    if depth <= 4 {
+        if t.starts_with("Option<") && t.ends_with(">") {
+            let iv: view str = t[7..(t.len() - 1)]
+            let inner_s = iv.to_owned().trim()
+            let dv = "_dv${depth}"
+            let body = format_debug_push(builder, dv, inner_s, depth + 1)
+            return "match ${arg_expr} { .Some(${dv}) => { ${builder}.push_str(\"Some(\"); ${body}; ${builder}.push_byte(')') }, .None => ${builder}.push_str(\"None\") }"
+        }
+        if t.starts_with("Result<") && t.ends_with(">") {
+            let d: u64 = 0
+            let ok_ty = ""
+            let err_ty = ""
+            for ci in 7..t.len() {
+                let b = t.byte(ci)
+                if b == '<' || b == '(' || b == '[' { d += 1 }
+                else if (b == '>' || b == ')' || b == ']') && d > 0 { d -= 1 }
+                else if b == ',' && d == 0 {
+                    let ov: view str = t[7..ci]
+                    let ev: view str = t[(ci + 1)..(t.len() - 1)]
+                    ok_ty = ov.to_owned().trim()
+                    err_ty = ev.to_owned().trim()
+                    break
+                }
+            }
+            if !ok_ty.is_empty() && !err_ty.is_empty() {
+                let dv = "_dv${depth}"
+                let de = "_de${depth}"
+                let ok_b = format_debug_push(builder, dv, ok_ty, depth + 1)
+                let er_b = format_debug_push(builder, de, err_ty, depth + 1)
+                return "match ${arg_expr} { .Ok(${dv}) => { ${builder}.push_str(\"Ok(\"); ${ok_b}; ${builder}.push_byte(')') }, .Err(${de}) => { ${builder}.push_str(\"Err(\"); ${er_b}; ${builder}.push_byte(')') } }"
+            }
+        }
+        if (t.starts_with("Vec<") && t.ends_with(">")) || (t.starts_with("[") && t.ends_with("]")) {
+            let inner_s = if t.starts_with("Vec<") {
+                let iv: view str = t[4..(t.len() - 1)]
+                iv.to_owned().trim()
+            } else {
+                let iv: view str = t[1..(t.len() - 1)]
+                iv.to_owned().trim()
+            }
+            let ev = "_de${depth}"
+            let ivar = "_di${depth}"
+            let body = format_debug_push(builder, ev, inner_s, depth + 1)
+            return "${builder}.push_byte('['); let ${ivar}: u64 = 0; for ${ev} in ${arg_expr} { if ${ivar} > 0 { ${builder}.push_str(\", \") }; ${body}; ${ivar} += 1 }; ${builder}.push_byte(']')"
+        }
+        if t.starts_with("(") && t.ends_with(")") && t != "()" {
+            let iv: view str = t[1..(t.len() - 1)]
+            let parts = split_top_level_commas(iv.to_owned())
+            if parts.len() >= 2 && parts.len() <= 6 {
+                let bnames: Vec<str> = []
+                let out = std.bytes.Bytes.with_capacity(64)
+                out.push_str("let (")
+                for pi in 0..parts.len() {
+                    if pi > 0 { out.push_str(", ") }
+                    let bn = "_dt${depth}_${pi}"
+                    out.push_str(bn)
+                    bnames.push(bn)
+                }
+                out.push_str(") = ${arg_expr}; ${builder}.push_byte('(')")
+                for pi in 0..parts.len() {
+                    if pi > 0 { out.push_str("; ${builder}.push_str(\", \")") }
+                    out.push_str("; ")
+                    out.push_str(format_debug_push(builder, bnames[pi], parts[pi].trim(), depth + 1))
+                }
+                out.push_str("; ${builder}.push_byte(')')")
+                return out.to_str() catch { std.Malformed => "${builder}.push_str(\"$${${arg_expr}}\")" }
+            }
+        }
+        if t == "str" {
+            return "${builder}.push_byte('\"'); ${builder}.push_str(${arg_expr}); ${builder}.push_byte('\"')"
+        }
+    }
+    "${builder}.push_str(\"$${${arg_expr}}\")"
+}
+
+priv fn format_debug_expr(arg_str: str, arg_ty: str) -> str {
+    let t = arg_ty.trim()
+    if (t.starts_with("Option<") && t.ends_with(">"))
+        || (t.starts_with("Result<") && t.ends_with(">"))
+        || (t.starts_with("Vec<") && t.ends_with(">"))
+        || (t.starts_with("[") && t.ends_with("]"))
+        || (t.starts_with("(") && t.ends_with(")") && t != "()") {
+        let body = format_debug_push("_db", arg_str, t, 0)
+        return "{ let _db = std.text.Builder.new(); ${body}; _db.finish() }"
+    }
+    arg_str.clone()
+}
+
 priv fn format_with_rust_spec(arg_str: str, arg_ty: str, spec: str) -> str {
     let lead_space = spec.starts_with(" ")
     let s = spec.trim()
-    if s.is_empty() && !lead_space || s == "?" || s == "#?" {
+    if s.is_empty() && !lead_space {
         return arg_str.clone()
+    }
+    if s == "?" || s == "#?" {
+        return format_debug_expr(arg_str, arg_ty)
     }
     if s.ends_with("x?") || s.ends_with("X?") {
         let inner_v: view str = s[0..(s.len() - 1)]
