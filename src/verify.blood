@@ -292,6 +292,12 @@ priv fn sample_fixed_array_literal(elem: str, n: u64, sample: u64, mut rng: Rng)
 }
 
 priv fn verify_result_suffixes_for(result_ty: str, orig_ret: str) -> (str, str) {
+    if orig_ret == "ok_unit" && is_abi_result(result_ty) {
+        let err_t = abi_result_err(result_ty)
+        let em = if err_t == "str" { ".map_err(|e| e.to_string())" } else if err_t.starts_with("f") { ".map_err(|e| e.to_bits())" } else if err_t == "u64" { ".map_err(|e| e as u64)" } else if err_t == "i64" { ".map_err(|e| e as i64)" } else { "" }
+        let bem = if err_t.starts_with("f") { ".map_err(|e| e.to_bits())" } else { "" }
+        return (".map(|_| 0u8)${em}", bem)
+    }
     if orig_ret == "char" {
         return (" as u32", "")
     }
@@ -656,7 +662,9 @@ priv fn emit_verify_main_body(
         let (orig_suffix_base, bind_suffix) = verify_result_suffixes_for(f.result, orig_meta_base)
         let ee_map_f = verify_err_enum_map(f)
         let orig_suffix = if !ee_map_f.is_empty() {
-            if is_abi_result(f.result) && abi_result_ok(f.result) == "str" {
+            if orig_meta_base == "ok_unit" {
+                ".map(|_| 0u8)${ee_map_f}"
+            } else if is_abi_result(f.result) && abi_result_ok(f.result) == "str" {
                 ".map(|__s| __s.to_string())${ee_map_f}"
             } else if is_abi_result(f.result) && is_abi_vec_return(abi_result_ok(f.result)) {
                 "${orig_suffix_base}${ee_map_f}"
@@ -716,6 +724,14 @@ priv fn emit_verify_main_body(
                             out.push_str("        let mut __bind_s${j}_f${fi} = ${rhs_init};\n")
                         }
                         orig_args.push_str("&mut __orig_s${j}")
+                    } else if f.args[j].orig_size == "tuple2" && f.args[j].struct_fields.len() == 2 {
+                        let sfs = f.args[j].struct_fields
+                        let l0 = sample_literal_for(sfs[0].ty, s, opts.edges, mut rng)
+                        let l1 = sample_literal_for(sfs[1].ty, s + 1, opts.edges, mut rng)
+                        let o0 = if sfs[0].orig_ty == "usize" || sfs[0].orig_ty == "isize" { "(${l0}) as ${sfs[0].orig_ty}" } else { l0.clone() }
+                        let o1 = if sfs[1].orig_ty == "usize" || sfs[1].orig_ty == "isize" { "(${l1}) as ${sfs[1].orig_ty}" } else { l1.clone() }
+                        orig_args.push_str("(${o0}, ${o1})")
+                        bind_args.push_str("${l0}, ${l1}")
                     } else if f.args[j].struct_fields.len() > 0 {
                         let sfs = f.args[j].struct_fields
                         let osz = f.args[j].orig_size
@@ -991,6 +1007,16 @@ priv fn emit_verify_main_body(
                         orig_args.push_str("Some(original::${ename_v.to_owned()}::${evs[idx]})")
                         bind_args.push_str("Some(${idx}u32)")
                     }
+                    continue
+                }
+                if osz == "tuple2" && f.args[j].struct_fields.len() == 2 {
+                    let sfs = f.args[j].struct_fields
+                    let l0 = sample_literal_for(sfs[0].ty, s, opts.edges, mut rng)
+                    let l1 = sample_literal_for(sfs[1].ty, s + 1, opts.edges, mut rng)
+                    let o0 = if sfs[0].orig_ty == "usize" || sfs[0].orig_ty == "isize" { "(${l0}) as ${sfs[0].orig_ty}" } else { l0.clone() }
+                    let o1 = if sfs[1].orig_ty == "usize" || sfs[1].orig_ty == "isize" { "(${l1}) as ${sfs[1].orig_ty}" } else { l1.clone() }
+                    orig_args.push_str("(${o0}, ${o1})")
+                    bind_args.push_str("${l0}, ${l1}")
                     continue
                 }
                 if f.args[j].struct_fields.len() > 0 {

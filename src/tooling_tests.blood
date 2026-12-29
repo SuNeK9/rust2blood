@@ -4104,3 +4104,38 @@ test "e2e wave 66b bridge verify Result<T, ()> and Option<&[T]/Vec<T>> params" {
         assert dts_src.contains("Buffer | null")
     }
 }
+
+test "e2e wave 67b bridge verify Result<(), E> and 2-tuple scalar params" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave67b_ok_unit_tuple2"
+        let src_path = "${base}/out2.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        pub enum ValErr { Negative, TooBig }
+        pub fn check_range(x: i64) -> Result<(), &'static str> {
+            if x < 0 { Err("neg") } else if x > 100 { Err("big") } else { Ok(()) }
+        }
+        pub fn check_enum(x: i64) -> Result<(), ValErr> {
+            if x < 0 { Err(ValErr::Negative) } else if x > 100 { Err(ValErr::TooBig) } else { Ok(()) }
+        }
+        pub fn check_unit(x: i64) -> Result<(), ()> {
+            if x == 0 { Err(()) } else { Ok(()) }
+        }
+        pub fn dot2(a: (i64, i64), b: (i64, i64)) -> i64 {
+            a.0.wrapping_mul(b.0).wrapping_add(a.1.wrapping_mul(b.1))
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir.clone(), "--verify", "--count", "8", "--namespace", "ou2mod"])
+        assert rc == 0
+
+        let rs_src = std.sys.Fs.read_text("${out_dir}/bindings.rs") catch { _ => { assert false; return } }
+        assert rs_src.contains("-> Result<Result<u8, String>, i32>")
+        assert rs_src.contains("-> Result<Result<u8, u32>, i32>")
+        assert rs_src.contains("-> Result<Result<u8, u8>, i32>")
+
+        let h_src = std.sys.Fs.read_text("${out_dir}/bindings.h") catch { _ => { assert false; return } }
+        assert h_src.contains("int64_t x0_f0, int64_t x0_f1, int64_t x1_f0, int64_t x1_f1")
+    }
+}
