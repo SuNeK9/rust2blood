@@ -818,7 +818,7 @@ priv fn emit_verify_main_body(
         let vectors: Vec<str> = []
         let has_mut_slice = false
         for j in 0..f.args.len() {
-            if is_abi_mut_slice(f.args[j].ty) || ((f.args[j].orig_size.starts_with("mut_struct:") || f.args[j].orig_size.starts_with("mut_slice_struct:") || f.args[j].orig_size.starts_with("mut_vec_struct:") || f.args[j].orig_size.starts_with("mut_arr_struct:")) && f.args[j].struct_fields.len() > 0) {
+            if is_abi_mut_slice(f.args[j].ty) || f.args[j].orig_size == "mut_vec_string" || ((f.args[j].orig_size.starts_with("mut_struct:") || f.args[j].orig_size.starts_with("mut_slice_struct:") || f.args[j].orig_size.starts_with("mut_vec_struct:") || f.args[j].orig_size.starts_with("mut_arr_struct:")) && f.args[j].struct_fields.len() > 0) {
                 has_mut_slice = true
                 break
             }
@@ -942,6 +942,21 @@ priv fn emit_verify_main_body(
                             bind_args.push_str("&mut __bind_a${j}_f${fi}")
                         }
                         orig_args.push_str("&mut __orig_a${j}")
+                    } else if f.args[j].orig_size == "mut_vec_string" {
+                        let (_, be) = verify_str_slice_exprs(BridgeArg { name: "", ty: "[str]", is_mut: false, orig_size: "vec_string", enum_variants: [], struct_fields: [] }, s)
+                        out.push_str("        let mut __orig_a${j}: Vec<String> = (${be}).to_vec();\n        let mut __bind_a${j}: Vec<String> = __orig_a${j}.clone();\n")
+                        orig_args.push_str("&mut __orig_a${j}")
+                        bind_args.push_str("&mut __bind_a${j}")
+                    } else if f.args[j].orig_size == "opt_slice_str" || f.args[j].orig_size == "opt_slice_string" || f.args[j].orig_size == "opt_vec_str" || f.args[j].orig_size == "opt_vec_string" {
+                        if s % 3 == 0 {
+                            orig_args.push_str("None")
+                            bind_args.push_str("None")
+                        } else {
+                            let inner_osz = f.args[j].orig_size[4..f.args[j].orig_size.len()].clone()
+                            let (oe, be) = verify_str_slice_exprs(BridgeArg { name: "", ty: "[str]", is_mut: false, orig_size: inner_osz, enum_variants: [], struct_fields: [] }, s)
+                            orig_args.push_str("Some(${oe})")
+                            bind_args.push_str("Some(${be})")
+                        }
                     } else if f.args[j].orig_size == "slice_str" || f.args[j].orig_size == "slice_string" || f.args[j].orig_size == "vec_str" || f.args[j].orig_size == "vec_string" {
                         let (oe, be) = verify_str_slice_exprs(f.args[j], s)
                         orig_args.push_str(oe)
@@ -1272,6 +1287,8 @@ priv fn emit_verify_main_body(
                             out.push_str("original::${ename}::${evs[ei]} => ${ei}u32")
                         }
                         out.push_str(" }).collect::<Vec<u32>>(), __bind_a${j}, \"${f.name} mut enum slice arg ${j} sample ${s}\");\n")
+                    } else if f.args[j].orig_size == "mut_vec_string" {
+                        out.push_str("                assert_eq!(__orig_a${j}, __bind_a${j}, \"${f.name} mut vec string arg ${j} sample ${s}\");\n")
                     } else if (f.args[j].orig_size.starts_with("mut_slice_struct:") || f.args[j].orig_size.starts_with("mut_vec_struct:") || f.args[j].orig_size.starts_with("mut_arr_struct:")) && f.args[j].struct_fields.len() > 0 {
                         let sfs = f.args[j].struct_fields
                         for fi in 0..sfs.len() {
@@ -1444,6 +1461,18 @@ priv fn emit_verify_main_body(
                     let o1 = if sfs[1].orig_ty == "usize" || sfs[1].orig_ty == "isize" { "(${l1}) as ${sfs[1].orig_ty}" } else { l1.clone() }
                     orig_args.push_str("(${o0}, ${o1})")
                     bind_args.push_str("${l0}, ${l1}")
+                    continue
+                }
+                if osz == "opt_slice_str" || osz == "opt_slice_string" || osz == "opt_vec_str" || osz == "opt_vec_string" {
+                    if s % 3 == 0 {
+                        orig_args.push_str("None")
+                        bind_args.push_str("None")
+                    } else {
+                        let inner_osz = osz[4..osz.len()].clone()
+                        let (oe, be) = verify_str_slice_exprs(BridgeArg { name: "", ty: "[str]", is_mut: false, orig_size: inner_osz, enum_variants: [], struct_fields: [] }, s)
+                        orig_args.push_str("Some(${oe})")
+                        bind_args.push_str("Some(${be})")
+                    }
                     continue
                 }
                 if osz == "slice_str" || osz == "slice_string" || osz == "vec_str" || osz == "vec_string" {

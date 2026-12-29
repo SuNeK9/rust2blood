@@ -1112,6 +1112,8 @@ priv fn push_napi_mut_struct_wb(mut out: std.bytes.Bytes, f: BridgeFn) {
                 out.push_str("        CHECK(napi_set_named_property(env,_el,\"${sfs[fi].name}\",_wb)==napi_ok); }\n")
             }
             out.push_str("        CHECK(napi_set_element(env,args[${j}],(uint32_t)_wi,_el)==napi_ok);\n    }\n")
+        } else if is_mut_vec_str_arg(f.args[j]) {
+            out.push_str("    if (x${j}_out_data_n > 16384) x${j}_out_data_n = 16384;\n    if (x${j}_out_count > 1024) x${j}_out_count = 1024;\n    { napi_value _lv; CHECK(napi_create_uint32(env,(uint32_t)x${j}_out_count,&_lv)==napi_ok); CHECK(napi_set_named_property(env,args[${j}],\"length\",_lv)==napi_ok); }\n    size_t _woff${j}=0;\n    for (uint64_t _wi=0;_wi<x${j}_out_count;_wi++) {\n        size_t _wsl=(size_t)x${j}_out_lens[_wi];\n        size_t _wend=(_wsl<=(size_t)x${j}_out_data_n-_woff${j})?(_woff${j}+_wsl):(size_t)x${j}_out_data_n;\n        napi_value _wev; CHECK(napi_create_string_utf8(env,(const char*)(x${j}_out_data+_woff${j}),_wend-_woff${j},&_wev)==napi_ok);\n        CHECK(napi_set_element(env,args[${j}],(uint32_t)_wi,_wev)==napi_ok);\n        _woff${j}=_wend;\n    }\n")
         }
     }
 }
@@ -1435,7 +1437,7 @@ priv fn is_mut_str_arg(arg: BridgeArg) -> bool {
 }
 
 priv fn is_mut_vec_arg(arg: BridgeArg) -> bool {
-    (arg.orig_size.starts_with("mut_vec") && !arg.orig_size.starts_with("mut_vec_struct:")) || arg.orig_size == "mut_str"
+    (arg.orig_size.starts_with("mut_vec") && !arg.orig_size.starts_with("mut_vec_struct:") && arg.orig_size != "mut_vec_string") || arg.orig_size == "mut_str"
 }
 
 priv fn has_mut_vec_arg(f: BridgeFn) -> bool {
@@ -1602,9 +1604,31 @@ priv fn is_str_slice_arg(arg: BridgeArg) -> bool {
     arg.orig_size == "slice_str" || arg.orig_size == "slice_string" || arg.orig_size == "vec_str" || arg.orig_size == "vec_string"
 }
 
+priv fn is_opt_str_slice_arg(arg: BridgeArg) -> bool {
+    arg.orig_size == "opt_slice_str" || arg.orig_size == "opt_slice_string" || arg.orig_size == "opt_vec_str" || arg.orig_size == "opt_vec_string"
+}
+
+priv fn is_mut_vec_str_arg(arg: BridgeArg) -> bool {
+    arg.orig_size == "mut_vec_string"
+}
+
+priv fn has_opt_str_slice_arg(f: BridgeFn) -> bool {
+    for j in 0..f.args.len() {
+        if is_opt_str_slice_arg(f.args[j]) { return true }
+    }
+    false
+}
+
+priv fn has_mut_vec_str_arg(f: BridgeFn) -> bool {
+    for j in 0..f.args.len() {
+        if is_mut_vec_str_arg(f.args[j]) { return true }
+    }
+    false
+}
+
 priv fn has_str_slice_arg(f: BridgeFn) -> bool {
     for j in 0..f.args.len() {
-        if is_str_slice_arg(f.args[j]) {
+        if is_str_slice_arg(f.args[j]) || is_opt_str_slice_arg(f.args[j]) || is_mut_vec_str_arg(f.args[j]) {
             return true
         }
     }
@@ -1615,8 +1639,22 @@ priv fn push_rs_str_slice_pack(mut wrappers: std.bytes.Bytes, f: BridgeFn) {
     for mj in 0..f.args.len() {
         if is_str_slice_arg(f.args[mj]) {
             wrappers.push_str("        let mut x${mj}_data: Vec<u8> = Vec::new();\n        let mut x${mj}_lens: Vec<u64> = Vec::new();\n        for _s in x${mj} { let _b = _s.as_bytes(); x${mj}_data.extend_from_slice(_b); x${mj}_lens.push(_b.len() as u64); }\n")
+        } else if is_opt_str_slice_arg(f.args[mj]) {
+            wrappers.push_str("        let x${mj}_has: u8 = if x${mj}.is_some() { 1 } else { 0 };\n        let mut x${mj}_data: Vec<u8> = Vec::new();\n        let mut x${mj}_lens: Vec<u64> = Vec::new();\n        if let Some(_xs) = x${mj} { for _s in _xs { let _b = _s.as_bytes(); x${mj}_data.extend_from_slice(_b); x${mj}_lens.push(_b.len() as u64); } }\n")
+        } else if is_mut_vec_str_arg(f.args[mj]) {
+            wrappers.push_str("        let mut x${mj}_data_in: Vec<u8> = Vec::new();\n        let mut x${mj}_lens_in: Vec<u64> = Vec::new();\n        for _s in x${mj}.iter() { let _b = _s.as_bytes(); x${mj}_data_in.extend_from_slice(_b); x${mj}_lens_in.push(_b.len() as u64); }\n        let mut x${mj}_out_data = vec![0u8; 16384];\n        let mut x${mj}_out_data_n = [0u64; 1];\n        let mut x${mj}_out_lens = vec![0u64; 1024];\n        let mut x${mj}_out_count = [0u64; 1];\n")
         }
     }
+}
+
+priv fn push_rs_mut_vec_str_wb(mut wrappers: std.bytes.Bytes, f: BridgeFn) {
+    wrappers.push_str("        if trap == 0 {\n")
+    for mj in 0..f.args.len() {
+        if is_mut_vec_str_arg(f.args[mj]) {
+            wrappers.push_str("            let _dn${mj} = (x${mj}_out_data_n[0] as usize).min(x${mj}_out_data.len());\n            let _cnt${mj} = (x${mj}_out_count[0] as usize).min(x${mj}_out_lens.len());\n            let mut _off${mj} = 0usize;\n            x${mj}.clear();\n            for _si in 0.._cnt${mj} {\n                let _end = _off${mj}.saturating_add(x${mj}_out_lens[_si] as usize).min(_dn${mj});\n                x${mj}.push(String::from_utf8_lossy(&x${mj}_out_data[_off${mj}.._end]).into_owned());\n                _off${mj} = _end;\n            }\n")
+        }
+    }
+    wrappers.push_str("        }\n")
 }
 
 priv fn is_opt_struct_slice_arg(arg: BridgeArg) -> bool {
@@ -1638,7 +1676,7 @@ priv fn is_mut_struct_slice_arg(arg: BridgeArg) -> bool {
 
 priv fn has_mut_struct_slice_arg(f: BridgeFn) -> bool {
     for j in 0..f.args.len() {
-        if is_mut_struct_slice_arg(f.args[j]) || is_mut_vec_struct_arg(f.args[j]) {
+        if is_mut_struct_slice_arg(f.args[j]) || is_mut_vec_struct_arg(f.args[j]) || is_mut_vec_str_arg(f.args[j]) {
             return true
         }
     }
@@ -1916,6 +1954,22 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str, enums: Map<str
             for si in 0..sfs.len() { struct_fs.push(sfs[si].clone()) }
             orig_size = "opt_vec_struct:${sname}"
             ty = "Option<[struct:${sname}]>"
+        } else if rnorm == "Option<&[&str]>" {
+            orig_size = "opt_slice_str"
+            ty = "Option<[str]>"
+        } else if rnorm == "Option<&[String]>" {
+            orig_size = "opt_slice_string"
+            ty = "Option<[str]>"
+        } else if rnorm == "Option<Vec<&str>>" {
+            orig_size = "opt_vec_str"
+            ty = "Option<[str]>"
+        } else if rnorm == "Option<Vec<String>>" {
+            orig_size = "opt_vec_string"
+            ty = "Option<[str]>"
+        } else if rnorm == "&mut Vec<String>" || rnorm == "&mut Vec<&str>" {
+            is_mut = true
+            orig_size = "mut_vec_string"
+            ty = "mut [str]"
         } else if rnorm == "&[&str]" {
             orig_size = "slice_str"
             ty = "[str]"
@@ -2148,6 +2202,15 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str, enums: Map<str
             for si in 0..sfs.len() { struct_fs.push(sfs[si].clone()) }
             orig_size = "opt_vec_struct:${sname}"
             ty = "Option<[struct:${sname}]>"
+        } else if norm == "Option<[str]>" && !is_mut {
+            orig_size = "opt_slice_str"
+            ty = "Option<[str]>"
+        } else if norm == "Option<Vec<str>>" && !is_mut {
+            orig_size = "opt_vec_str"
+            ty = "Option<[str]>"
+        } else if norm == "Vec<str>" && is_mut {
+            orig_size = "mut_vec_string"
+            ty = "mut [str]"
         } else if norm == "[str]" && !is_mut {
             orig_size = "slice_str"
             ty = "[str]"
@@ -2228,7 +2291,7 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str, enums: Map<str
             ty = norm
         }
     }
-    if struct_fs.is_empty() && !is_abi_scalar(ty) && !is_abi_slice(ty) && ty != "[str]" && !(is_abi_option(ty) && (is_abi_scalar(abi_option_inner(ty)) || abi_option_inner(ty) == "str" || is_abi_imm_slice(abi_option_inner(ty)))) {
+    if struct_fs.is_empty() && !is_abi_scalar(ty) && !is_abi_slice(ty) && ty != "[str]" && ty != "mut [str]" && !(is_abi_option(ty) && (is_abi_scalar(abi_option_inner(ty)) || abi_option_inner(ty) == "str" || abi_option_inner(ty) == "[str]" || is_abi_imm_slice(abi_option_inner(ty)))) {
         fail BridgeError { message: "${fn_name}.${field}: unsupported ABI type" }
     }
     BridgeArg { name: field, ty: ty, is_mut: is_mut, orig_size: orig_size, enum_variants: move enum_vs, struct_fields: move struct_fs }
@@ -2799,6 +2862,14 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
             out.push_str("x${i}_in: [${elem}], mut x${i}_out: [${elem}], mut x${i}_out_len: [u64]")
             continue
         }
+        if is_export && is_mut_vec_str_arg(arg) {
+            out.push_str("x${i}_data_in: [u8], x${i}_lens_in: [u64], mut x${i}_out_data: [u8], mut x${i}_out_data_n: [u64], mut x${i}_out_lens: [u64], mut x${i}_out_count: [u64]")
+            continue
+        }
+        if is_export && is_opt_str_slice_arg(arg) {
+            out.push_str("x${i}_has: u8, x${i}_data: [u8], x${i}_lens: [u64]")
+            continue
+        }
         if is_export && is_str_slice_arg(arg) {
             out.push_str("x${i}_data: [u8], x${i}_lens: [u64]")
             continue
@@ -3072,6 +3143,14 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
                 call_buf.push_str("(if x${i}_has != 0 { Option.Some((x${i}_f0, x${i}_f1, x${i}_f2)) } else { Option.None })")
             } else if f.args[i].orig_size == "opt_tuple2" && f.args[i].struct_fields.len() == 2 {
                 call_buf.push_str("(if x${i}_has != 0 { Option.Some((x${i}_f0, x${i}_f1)) } else { Option.None })")
+            } else if is_mut_vec_str_arg(f.args[i]) {
+                call_buf.push_str("mut _ssv${i}")
+            } else if is_opt_str_slice_arg(f.args[i]) {
+                if f.args[i].orig_size == "opt_vec_str" || f.args[i].orig_size == "opt_vec_string" {
+                    call_buf.push_str("(if x${i}_has != 0 { Option.Some(_ssv${i}) } else { Option.None })")
+                } else {
+                    call_buf.push_str("(if x${i}_has != 0 { Option.Some(_ssv${i}.view_of()) } else { Option.None })")
+                }
             } else if is_str_slice_arg(f.args[i]) {
                 if f.args[i].orig_size == "vec_str" || f.args[i].orig_size == "vec_string" {
                     call_buf.push_str("_ssv${i}")
@@ -3155,7 +3234,9 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
         }
         if has_ms {
             for mi in 0..f.args.len() {
-                if is_str_slice_arg(f.args[mi]) {
+                if is_mut_vec_str_arg(f.args[mi]) {
+                    out.push_str("let _ssv${mi}: Vec<str> = Vec.with_capacity(x${mi}_lens_in.len())\n    let _sso${mi}: u64 = 0\n    for _ssi${mi} in 0..x${mi}_lens_in.len() {\n        let _ssl${mi} = x${mi}_lens_in[_ssi${mi}]\n        let _sse${mi} = if _sso${mi} + _ssl${mi} <= x${mi}_data_in.len() { _sso${mi} + _ssl${mi} } else { x${mi}_data_in.len() }\n        let _ssb${mi} = if _sso${mi} < _sse${mi} { std.text.from_utf8_slice(x${mi}_data_in[_sso${mi}.._sse${mi}]) catch { std.Malformed { .. } => \"\" } } else { \"\" }\n        _ssv${mi}.push(_ssb${mi})\n        _sso${mi} = _sse${mi}\n    }\n    ")
+                } else if is_str_slice_arg(f.args[mi]) || is_opt_str_slice_arg(f.args[mi]) {
                     out.push_str("let _ssv${mi}: Vec<str> = Vec.with_capacity(x${mi}_lens.len())\n    let _sso${mi}: u64 = 0\n    for _ssi${mi} in 0..x${mi}_lens.len() {\n        let _ssl${mi} = x${mi}_lens[_ssi${mi}]\n        let _sse${mi} = if _sso${mi} + _ssl${mi} <= x${mi}_data.len() { _sso${mi} + _ssl${mi} } else { x${mi}_data.len() }\n        let _ssb${mi} = if _sso${mi} < _sse${mi} { std.text.from_utf8_slice(x${mi}_data[_sso${mi}.._sse${mi}]) catch { std.Malformed { .. } => \"\" } } else { \"\" }\n        _ssv${mi}.push(_ssb${mi})\n        _sso${mi} = _sse${mi}\n    }\n    ")
                 } else if is_struct_slice_arg(f.args[mi]) || is_opt_struct_slice_arg(f.args[mi]) {
                     let sname = struct_slice_type_name(f.args[mi].orig_size)
@@ -3470,7 +3551,9 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
         if has_ms {
             out.push_str("\n    }\n")
             for mi in 0..f.args.len() {
-                if is_mut_struct_arg(f.args[mi]) {
+                if is_mut_vec_str_arg(f.args[mi]) {
+                    out.push_str("    let _msc${mi} = if _ssv${mi}.len() < x${mi}_out_lens.len() { _ssv${mi}.len() } else { x${mi}_out_lens.len() }\n    let _mdoff${mi}: u64 = 0\n    let _mpacked${mi}: u64 = 0\n    for _msi${mi} in 0.._msc${mi} {\n        let _msw${mi} = _ssv${mi}[_msi${mi}]\n        if _mdoff${mi} + _msw${mi}.len() > x${mi}_out_data.len() { break }\n        for _mbi${mi} in 0.._msw${mi}.len() { x${mi}_out_data[_mdoff${mi} + _mbi${mi}] = _msw${mi}.byte(_mbi${mi}) }\n        x${mi}_out_lens[_msi${mi}] = _msw${mi}.len()\n        _mdoff${mi} += _msw${mi}.len()\n        _mpacked${mi} += 1\n    }\n    if x${mi}_out_data_n.len() > 0 { x${mi}_out_data_n[0] = _mdoff${mi} }\n    if x${mi}_out_count.len() > 0 { x${mi}_out_count[0] = _mpacked${mi} }\n")
+                } else if is_mut_struct_arg(f.args[mi]) {
                     let sfs = f.args[mi].struct_fields
                     for fi in 0..sfs.len() {
                         out.push_str("    if x${mi}_f${fi}.len() > 0 { x${mi}_f${fi}[0] = ")
@@ -3635,6 +3718,10 @@ priv fn push_c_proto(mut out: std.bytes.Bytes, f: BridgeFn) {
                 out.push_str("_ptr, size_t x")
                 out.push_u64(j)
                 out.push_str("_len")
+            } else if is_mut_vec_str_arg(f.args[j]) {
+                out.push_str("const uint8_t *x${j}_data_in_ptr, size_t x${j}_data_in_len, const uint64_t *x${j}_lens_in_ptr, size_t x${j}_lens_in_len, uint8_t *x${j}_out_data_ptr, size_t x${j}_out_data_len, uint64_t *x${j}_out_data_n_ptr, size_t x${j}_out_data_n_len, uint64_t *x${j}_out_lens_ptr, size_t x${j}_out_lens_len, uint64_t *x${j}_out_count_ptr, size_t x${j}_out_count_len")
+            } else if is_opt_str_slice_arg(f.args[j]) {
+                out.push_str("uint8_t x${j}_has, const uint8_t *x${j}_data_ptr, size_t x${j}_data_len, const uint64_t *x${j}_lens_ptr, size_t x${j}_lens_len")
             } else if is_str_slice_arg(f.args[j]) {
                 out.push_str("const uint8_t *x${j}_data_ptr, size_t x${j}_data_len, const uint64_t *x${j}_lens_ptr, size_t x${j}_lens_len")
             } else if is_opt_struct_slice_arg(f.args[j]) {
@@ -3930,6 +4017,19 @@ priv fn gen_bindings_rs(fns: Vec<BridgeFn>, batch_fns: Vec<str>) -> str {
                 }
                 externs.push_str("x${j}_in: *const ${elem}, x${j}_in_len: usize, x${j}_out: *mut ${elem}, x${j}_out_len: usize, x${j}_out_n: *mut u64, x${j}_out_n_len: usize")
                 call_args.push_str("x${j}.as_ptr(), x${j}.len(), x${j}_out.as_mut_ptr(), x${j}_out.len(), x${j}_out_len.as_mut_ptr(), 1")
+                continue
+            }
+            if is_mut_vec_str_arg(f.args[j]) {
+                externs.push_str("x${j}_data_in: *const u8, x${j}_data_in_len: usize, x${j}_lens_in: *const u64, x${j}_lens_in_len: usize, x${j}_out_data: *mut u8, x${j}_out_data_len: usize, x${j}_out_data_n: *mut u64, x${j}_out_data_n_len: usize, x${j}_out_lens: *mut u64, x${j}_out_lens_len: usize, x${j}_out_count: *mut u64, x${j}_out_count_len: usize")
+                wrappers.push_str("x${j}: &mut Vec<String>")
+                call_args.push_str("x${j}_data_in.as_ptr(), x${j}_data_in.len(), x${j}_lens_in.as_ptr(), x${j}_lens_in.len(), x${j}_out_data.as_mut_ptr(), x${j}_out_data.len(), x${j}_out_data_n.as_mut_ptr(), 1, x${j}_out_lens.as_mut_ptr(), x${j}_out_lens.len(), x${j}_out_count.as_mut_ptr(), 1")
+                continue
+            }
+            if is_opt_str_slice_arg(f.args[j]) {
+                let is_owned_s = f.args[j].orig_size == "opt_slice_string" || f.args[j].orig_size == "opt_vec_string"
+                externs.push_str("x${j}_has: u8, x${j}_data: *const u8, x${j}_data_len: usize, x${j}_lens: *const u64, x${j}_lens_len: usize")
+                wrappers.push_str(if is_owned_s { "x${j}: Option<&[String]>" } else { "x${j}: Option<&[&str]>" })
+                call_args.push_str("x${j}_has, x${j}_data.as_ptr(), x${j}_data.len(), x${j}_lens.as_ptr(), x${j}_lens.len()")
                 continue
             }
             if is_str_slice_arg(f.args[j]) {
@@ -4742,6 +4842,7 @@ priv fn gen_bindings_rs(fns: Vec<BridgeFn>, batch_fns: Vec<str>) -> str {
             wrappers.push_str("        let trap = blood_last_trap_code();\n")
             wrappers.push_str("        blood_thread_leave();\n")
             if has_mut_vec_arg(f) { push_rs_mut_vec_wb(mut wrappers, f) }
+            if has_mut_vec_str_arg(f) { push_rs_mut_vec_str_wb(mut wrappers, f) }
             if has_mut_vec_struct_arg(f) {
                 wrappers.push_str("        if trap == 0 {\n")
                 for mj in 0..f.args.len() {
@@ -4814,6 +4915,18 @@ priv fn gen_bindings_py(fns: Vec<BridgeFn>) -> str {
                 methods.push_str(", x${j}")
                 init.push_str("c.POINTER(c.${ct}), c.c_size_t, c.POINTER(c.${ct}), c.c_size_t, c.POINTER(c.c_uint64), c.c_size_t")
                 pcall.push_str("*_bytes(x${j}, False), _mv_out_${j}, 1024, _mv_len_${j}, 1")
+                continue
+            }
+            if is_mut_vec_str_arg(f.args[j]) {
+                methods.push_str(", x${j}")
+                init.push_str("c.POINTER(c.c_uint8), c.c_size_t, c.POINTER(c.c_uint64), c.c_size_t, c.POINTER(c.c_uint8), c.c_size_t, c.POINTER(c.c_uint64), c.c_size_t, c.POINTER(c.c_uint64), c.c_size_t, c.POINTER(c.c_uint64), c.c_size_t")
+                pcall.push_str("*_bytes(_sd_${j}, False), *_bytes(_sl_${j}, False), _mvs_d_${j}, 16384, _mvs_dn_${j}, 1, _mvs_l_${j}, 1024, _mvs_c_${j}, 1")
+                continue
+            }
+            if is_opt_str_slice_arg(f.args[j]) {
+                methods.push_str(", x${j}")
+                init.push_str("c.c_uint8, c.POINTER(c.c_uint8), c.c_size_t, c.POINTER(c.c_uint64), c.c_size_t")
+                pcall.push_str("0 if x${j} is None else 1, *_bytes(_sd_${j}, False), *_bytes(_sl_${j}, False)")
                 continue
             }
             if is_str_slice_arg(f.args[j]) {
@@ -4953,7 +5066,11 @@ priv fn gen_bindings_py(fns: Vec<BridgeFn>) -> str {
         }
         methods.push_str("):\n")
         for mj in 0..f.args.len() {
-            if is_str_slice_arg(f.args[mj]) {
+            if is_mut_vec_str_arg(f.args[mj]) {
+                methods.push_str("        _sb_${mj} = [s.encode(\"utf-8\") if isinstance(s, str) else bytes(s) for s in x${mj}]\n        _sd_${mj} = b\"\".join(_sb_${mj})\n        _sl_${mj} = (c.c_uint64 * len(_sb_${mj}))(*[len(b) for b in _sb_${mj}])\n        _mvs_d_${mj} = (c.c_uint8 * 16384)()\n        _mvs_dn_${mj} = (c.c_uint64 * 1)()\n        _mvs_l_${mj} = (c.c_uint64 * 1024)()\n        _mvs_c_${mj} = (c.c_uint64 * 1)()\n")
+            } else if is_opt_str_slice_arg(f.args[mj]) {
+                methods.push_str("        _sb_${mj} = [] if x${mj} is None else [s.encode(\"utf-8\") if isinstance(s, str) else bytes(s) for s in x${mj}]\n        _sd_${mj} = b\"\".join(_sb_${mj})\n        _sl_${mj} = (c.c_uint64 * len(_sb_${mj}))(*[len(b) for b in _sb_${mj}])\n")
+            } else if is_str_slice_arg(f.args[mj]) {
                 methods.push_str("        _sb_${mj} = [s.encode(\"utf-8\") if isinstance(s, str) else bytes(s) for s in x${mj}]\n        _sd_${mj} = b\"\".join(_sb_${mj})\n        _sl_${mj} = (c.c_uint64 * len(_sb_${mj}))(*[len(b) for b in _sb_${mj}])\n")
             }
         }
@@ -5516,6 +5633,11 @@ priv fn gen_bindings_py(fns: Vec<BridgeFn>) -> str {
             methods.push_str("            trap = self.lib.blood_last_trap_code()\n")
             methods.push_str("            if trap:\n")
             methods.push_str("                raise RuntimeError(f\"Blood trap {trap}\")\n")
+            for mj in 0..f.args.len() {
+                if is_mut_vec_str_arg(f.args[mj]) {
+                    methods.push_str("            _mdn_${mj} = min(int(_mvs_dn_${mj}[0]), 16384)\n            _mcnt_${mj} = min(int(_mvs_c_${mj}[0]), 1024)\n            _mraw_${mj} = bytes(_mvs_d_${mj}[:_mdn_${mj}])\n            _moff_${mj} = 0\n            _mstrs_${mj} = []\n            for _si in range(_mcnt_${mj}):\n                _mend = min(_moff_${mj} + int(_mvs_l_${mj}[_si]), _mdn_${mj})\n                _mstrs_${mj}.append(_mraw_${mj}[_moff_${mj}:_mend].decode(\"utf-8\", errors=\"replace\"))\n                _moff_${mj} = _mend\n            x${mj}[:] = _mstrs_${mj}\n")
+                }
+            }
             methods.push_str(if f.orig_ret == "unit" { "            return None\n" } else { "            return value\n" })
             methods.push_str("        finally:\n")
             methods.push_str("            self.lib.blood_thread_leave()\n")
@@ -5535,7 +5657,7 @@ priv fn gen_bindings_go(fns: Vec<BridgeFn>) -> str {
             has_res_str = true
         }
         for j in 0..fns[i].args.len() {
-            if is_abi_slice(fns[i].args[j].ty) || is_struct_slice_arg(fns[i].args[j]) || is_opt_struct_slice_arg(fns[i].args[j]) || is_str_slice_arg(fns[i].args[j]) {
+            if is_abi_slice(fns[i].args[j].ty) || is_struct_slice_arg(fns[i].args[j]) || is_opt_struct_slice_arg(fns[i].args[j]) || is_str_slice_arg(fns[i].args[j]) || is_opt_str_slice_arg(fns[i].args[j]) || is_mut_vec_str_arg(fns[i].args[j]) {
                 has_slices = true
             }
         }
@@ -5600,6 +5722,16 @@ priv fn gen_bindings_go(fns: Vec<BridgeFn>) -> str {
                 let gty = abi_to_go_type(abi_slice_elem(ty))
                 out.push_str("${x} *[]${gty}")
                 call.push_str("ptr(_mvIn${j}), C.size_t(len(_mvIn${j})), &_mvOut${j}[0], 1024, &_mvLen${j}, 1")
+                continue
+            }
+            if is_mut_vec_str_arg(f.args[j]) {
+                out.push_str("${x} *[]string")
+                call.push_str("ptr(_sd${j}), C.size_t(len(_sd${j})), func() *C.uint64_t { if len(_sl${j})==0 { return new(C.uint64_t) }; return &_sl${j}[0] }(), C.size_t(len(_sl${j})), &_mvsData${j}[0], 16384, &_mvsDataN${j}, 1, &_mvsLens${j}[0], 1024, &_mvsCount${j}, 1")
+                continue
+            }
+            if is_opt_str_slice_arg(f.args[j]) {
+                out.push_str("${x}_has bool, ${x} []string")
+                call.push_str("func() C.uint8_t { if ${x}_has { return 1 }; return 0 }(), ptr(_sd${j}), C.size_t(len(_sd${j})), func() *C.uint64_t { if len(_sl${j})==0 { return new(C.uint64_t) }; return &_sl${j}[0] }(), C.size_t(len(_sl${j}))")
                 continue
             }
             if is_str_slice_arg(f.args[j]) {
@@ -5786,7 +5918,9 @@ priv fn gen_bindings_go(fns: Vec<BridgeFn>) -> str {
         }
         out.push_str("    defer C.blood_thread_leave()\n")
         for mj in 0..f.args.len() {
-            if is_str_slice_arg(f.args[mj]) {
+            if is_mut_vec_str_arg(f.args[mj]) {
+                out.push_str("    var _sd${mj} []byte\n    var _sl${mj} []C.uint64_t\n    if x${mj} != nil { _sl${mj} = make([]C.uint64_t, len(*x${mj})); for _i, _s := range *x${mj} { _sd${mj} = append(_sd${mj}, _s...); _sl${mj}[_i] = C.uint64_t(len(_s)) } }\n    var _mvsData${mj} [16384]C.uint8_t\n    var _mvsDataN${mj} C.uint64_t\n    var _mvsLens${mj} [1024]C.uint64_t\n    var _mvsCount${mj} C.uint64_t\n    defer func() { if C.blood_last_trap_code() == 0 && x${mj} != nil { if _mvsDataN${mj} > 16384 { _mvsDataN${mj} = 16384 }; if _mvsCount${mj} > 1024 { _mvsCount${mj} = 1024 }; _raw := C.GoBytes(unsafe.Pointer(&_mvsData${mj}[0]), C.int(_mvsDataN${mj})); _out := make([]string, int(_mvsCount${mj})); _off := 0; for _k := 0; _k < int(_mvsCount${mj}); _k++ { _sl := int(_mvsLens${mj}[_k]); _end := len(_raw); if _sl <= len(_raw)-_off { _end = _off + _sl }; _out[_k] = string(_raw[_off:_end]); _off = _end }; *x${mj} = _out } }()\n")
+            } else if is_str_slice_arg(f.args[mj]) || is_opt_str_slice_arg(f.args[mj]) {
                 out.push_str("    var _sd${mj} []byte\n    _sl${mj} := make([]C.uint64_t, len(x${mj}))\n    for _i, _s := range x${mj} { _sd${mj} = append(_sd${mj}, _s...); _sl${mj}[_i] = C.uint64_t(len(_s)) }\n")
             }
         }
@@ -6266,6 +6400,16 @@ priv fn gen_node_addon_c(fns: Vec<BridgeFn>) -> str {
                 let mcty = abi_to_go_ctype(abi_slice_elem(ty))
                 out.push_str("    void *x${j}_in = NULL; size_t x${j}_in_l = 0; bool _ok${j} = false; uint8_t _dm${j} = 0;\n    CHECK(napi_is_buffer(env,args[${j}],&_ok${j})==napi_ok && _ok${j});\n    CHECK(napi_get_buffer_info(env,args[${j}],&x${j}_in,&x${j}_in_l)==napi_ok);\n    if (!x${j}_in_l) x${j}_in = &_dm${j};\n    ${mcty} x${j}_out[1024]; uint64_t x${j}_out_l = 0;\n")
                 call.push_str("x${j}_in, x${j}_in_l, x${j}_out, 1024, &x${j}_out_l, 1")
+                continue
+            }
+            if is_mut_vec_str_arg(f.args[j]) {
+                out.push_str("    uint32_t x${j}_n=0; uint8_t x${j}_data[16384]; uint64_t x${j}_lens[1024]; size_t x${j}_off=0;\n    uint8_t x${j}_out_data[16384]; uint64_t x${j}_out_data_n=0; uint64_t x${j}_out_lens[1024]; uint64_t x${j}_out_count=0;\n    CHECK(napi_get_array_length(env,args[${j}],&x${j}_n)==napi_ok);\n    if (x${j}_n>1024) x${j}_n=1024;\n    for (uint32_t _si=0;_si<x${j}_n;_si++) {\n        napi_value _el; size_t _sl=0;\n        CHECK(napi_get_element(env,args[${j}],_si,&_el)==napi_ok);\n        CHECK(napi_get_value_string_utf8(env,_el,(char*)(x${j}_data+x${j}_off),sizeof(x${j}_data)-x${j}_off,&_sl)==napi_ok);\n        x${j}_lens[_si]=(uint64_t)_sl; x${j}_off+=_sl;\n    }\n")
+                call.push_str("x${j}_data, x${j}_off, x${j}_lens, x${j}_n, x${j}_out_data, 16384, &x${j}_out_data_n, 1, x${j}_out_lens, 1024, &x${j}_out_count, 1")
+                continue
+            }
+            if is_opt_str_slice_arg(f.args[j]) {
+                out.push_str("    uint8_t x${j}_has=0; uint32_t x${j}_n=0; uint8_t x${j}_data[16384]; uint64_t x${j}_lens[1024]; size_t x${j}_off=0;\n    napi_valuetype vt${j};\n    CHECK(napi_typeof(env,args[${j}],&vt${j})==napi_ok);\n    if (vt${j}!=napi_null && vt${j}!=napi_undefined) {\n        x${j}_has=1;\n        CHECK(napi_get_array_length(env,args[${j}],&x${j}_n)==napi_ok);\n        if (x${j}_n>1024) x${j}_n=1024;\n        for (uint32_t _si=0;_si<x${j}_n;_si++) {\n            napi_value _el; size_t _sl=0;\n            CHECK(napi_get_element(env,args[${j}],_si,&_el)==napi_ok);\n            CHECK(napi_get_value_string_utf8(env,_el,(char*)(x${j}_data+x${j}_off),sizeof(x${j}_data)-x${j}_off,&_sl)==napi_ok);\n            x${j}_lens[_si]=(uint64_t)_sl; x${j}_off+=_sl;\n        }\n    }\n")
+                call.push_str("x${j}_has, x${j}_data, x${j}_off, x${j}_lens, x${j}_n")
                 continue
             }
             if is_str_slice_arg(f.args[j]) {
@@ -7038,7 +7182,9 @@ priv fn gen_node_dts(fns: Vec<BridgeFn>) -> str {
             out.push_byte('x')
             out.push_u64(j)
             out.push_str(": ")
-            if is_str_slice_arg(f.args[j]) {
+            if is_opt_str_slice_arg(f.args[j]) {
+                out.push_str("string[] | null")
+            } else if is_str_slice_arg(f.args[j]) || is_mut_vec_str_arg(f.args[j]) {
                 out.push_str("string[]")
             } else if is_opt_struct_slice_arg(f.args[j]) {
                 out.push_str("Array<")

@@ -4828,3 +4828,59 @@ test "e2e wave 79b bridge verify packed UTF-8 Vec<String>/Option/Result returns"
         assert dts_src.contains("export function res_words(x0: number): string[];")
     }
 }
+
+test "e2e wave 80b bridge verify Option<&[&str]/Vec<String>> and &mut Vec<String>" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave80b_opt_mut_str_vecs"
+        let src_path = "${base}/omsv.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        pub fn opt_words_len(xs: Option<&[&str]>) -> u64 {
+            match xs {
+                Some(v) => v.len() as u64,
+                None => 0,
+            }
+        }
+        pub fn opt_owned_chars(xs: Option<Vec<String>>) -> u64 {
+            match xs {
+                Some(v) => {
+                    let mut n = 0u64;
+                    for s in v {
+                        n = n.wrapping_add(s.len() as u64);
+                    }
+                    n
+                }
+                None => 0,
+            }
+        }
+        pub fn push_word(xs: &mut Vec<String>, w: &str) -> u64 {
+            let mut s = String::new();
+            s.push_str(w);
+            xs.push(s);
+            xs.len() as u64
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir.clone(), "--verify", "--count", "8", "--namespace", "omsvmod"])
+        assert rc == 0
+
+        let rs_src = std.sys.Fs.read_text("${out_dir}/bindings.rs") catch { _ => { assert false; return } }
+        assert rs_src.contains("pub fn opt_words_len(x0: Option<&[&str]>) -> Result<u64, i32>")
+        assert rs_src.contains("pub fn opt_owned_chars(x0: Option<&[String]>) -> Result<u64, i32>")
+        assert rs_src.contains("pub fn push_word(x0: &mut Vec<String>, x1: &str) -> Result<u64, i32>")
+
+        let h_src = std.sys.Fs.read_text("${out_dir}/bindings.h") catch { _ => { assert false; return } }
+        assert h_src.contains("uint8_t x0_has, const uint8_t *x0_data_ptr, size_t x0_data_len, const uint64_t *x0_lens_ptr, size_t x0_lens_len")
+        assert h_src.contains("const uint8_t *x0_data_in_ptr, size_t x0_data_in_len, const uint64_t *x0_lens_in_ptr, size_t x0_lens_in_len, uint8_t *x0_out_data_ptr")
+
+        let go_src = std.sys.Fs.read_text("${out_dir}/bindings.go") catch { _ => { assert false; return } }
+        assert go_src.contains("x0_has bool, x0 []string")
+        assert go_src.contains("x0 *[]string")
+
+        let dts_src = std.sys.Fs.read_text("${out_dir}/node/index.d.ts") catch { _ => { assert false; return } }
+        assert dts_src.contains("export function opt_words_len(x0: string[] | null): bigint;")
+        assert dts_src.contains("export function opt_owned_chars(x0: string[] | null): bigint;")
+        assert dts_src.contains("export function push_word(x0: string[], x1: string): bigint;")
+    }
+}
