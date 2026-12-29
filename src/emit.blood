@@ -3017,7 +3017,7 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
             for ti in 0..ast.traits.len() {
                 let tr = ast.traits[ti]
                 if escape_blood_ident(span_str(ast.src, tr.name)) == trait_base {
-                    if tr.generics.len == 0 {
+                    if tr.generics.len == 0 && imp.generics.len == 0 {
                         matched_trait_idx = ti
                         break
                     } else if tr.generics.len == 1 {
@@ -3057,7 +3057,7 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
                     }
                 }
             }
-            if matched_trait_idx >= ast.traits.len() && ctx.generic_trait_names.contains(trait_base) && trait_raw.contains("<") && !trait_raw.contains("'") && !trait_raw.contains("&") && !trait_raw.contains("(") {
+            if matched_trait_idx >= ast.traits.len() && imp.generics.len == 0 && ctx.generic_trait_names.contains(trait_base) && trait_raw.contains("<") && !trait_raw.contains("'") && !trait_raw.contains("&") && !trait_raw.contains("(") {
                 let norm_sp = trait_raw.replace(" < ", "<").replace("< ", "<").replace(" >", ">").replace(" ,", ",").replace(", ", ", ")
                 trait_impl_hdr = strip_self_prefix(norm_sp).replace("<usize>", "<u64>").replace("<isize>", "<i64>").replace("<usize,", "<u64,").replace("<isize,", "<i64,")
                 matched_macro_generic_trait = true
@@ -3971,7 +3971,14 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
                     let pname = span_str(ast.src, p.name)
                     let pty = map_rust_type(ast, sema, p.ty)
                     let pty_base = strip_generic_args(pty)
-                    let is_nc_struct = !pty_base.is_empty() && sema.structs.contains_str(pty_base) && struct_has_noncopy_field(sema, pty_base)
+                    let has_owned_sl = false
+                    if !pty_base.is_empty() {
+                        let pref = "${pty_base}."
+                        for osf in ctx.owned_slice_fields.items() {
+                            if osf.starts_with(pref) { has_owned_sl = true; break }
+                        }
+                    }
+                    let is_nc_struct = !pty_base.is_empty() && (has_owned_sl || (sema.structs.contains_str(pty_base) && struct_has_noncopy_field(sema, pty_base)))
                     if !pname.is_empty() && !pty.is_empty() && (pty.starts_with("Vec<") || pty.starts_with("Map<") || pty.starts_with("Set<") || pty.starts_with("std.OrderedMap<") || pty.starts_with("std.VecDeque<") || pty == "str" || is_nc_struct) {
                         if !p.is_mut {
                             let _ = ctx.borrowed_noncopy_params.insert(pname)

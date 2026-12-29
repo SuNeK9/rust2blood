@@ -5780,3 +5780,46 @@ test "emit wave 39a generic trait macro impl hash hasher and struct lit non-shor
     assert out.code.contains("std.hash.Hasher")
     assert out.code.contains("w: input.clone()")
 }
+
+test "emit and e2e blood test wave 40a signed wrapping_neg option u8 unwrap and self owned slice clone" {
+    let src = """
+    pub fn neg_i32(x: i32) -> i32 {
+        x.wrapping_neg()
+    }
+
+    pub fn neg_i64(x: i64) -> i64 {
+        x.wrapping_neg()
+    }
+
+    pub fn unwrap_u8(o: Option<u8>) -> u8 {
+        o.unwrap()
+    }
+
+    pub struct Enc(pub &'static [u8]);
+    pub struct Disp { pub enc: Enc }
+
+    impl Enc {
+        pub fn into_disp(&self) -> Disp {
+            Disp { enc: self }
+        }
+    }
+
+    #[test]
+    fn test_wave40a_runtime() {
+        assert_eq!(neg_i32(5), -5);
+        assert_eq!(neg_i32(i32::MIN), i32::MIN);
+        assert_eq!(neg_i64(7), -7);
+        assert_eq!(unwrap_u8(Some(42u8)), 42u8);
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("std.i32.wrapping_neg(x)")
+    assert out.code.contains("std.i64.wrapping_neg(x)")
+    assert out.code.contains("0u8")
+    assert out.code.contains("enc: val.clone()")
+    provide { std.sys.Host } {
+        test_emitted_pkg("wave40a_wrapping_neg_u8_self_clone", src)?
+    }
+}

@@ -1138,6 +1138,15 @@ pub fn emit_expr(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32) {
                 if expr != NO_ID && expr.to_u64() < ast.exprs.len() {
                     if ast.exprs[expr.to_u64()].kind is .MethodCall { receiver: opt_r, method: okm, args: oka, .. } && oka.len == 1 && oka.start.to_u64() < ast.id_pool.len() {
                         let okmr = span_str(ast.src, okm)
+                        if okmr == "write_str" {
+                            let ws_a0 = ast.id_pool[oka.start.to_u64()]
+                            ctx.out.push_str("{ ")
+                            emit_expr(mut ctx, ast, sema, opt_r)
+                            ctx.out.push_str(".push_str(")
+                            emit_expr(mut ctx, ast, sema, ws_a0)
+                            ctx.out.push_str(") }")
+                            return
+                        }
                         if okmr == "ok_or" || okmr == "ok_or_else" {
                             let ok_a0 = ast.id_pool[oka.start.to_u64()]
                             let err_expr = ok_a0
@@ -5747,7 +5756,7 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                     ctx.out.push_str(".value()?")
                 } else {
                     let ok_t = if extract_two_generic_args(rty, "Result<") is .Some((ot, _)) { ot } else { "" }
-                    let dval = if ok_t == "u64" { "0u64" } else if ok_t == "u32" { "0u32" } else if ok_t == "i64" { "0i64" } else if ok_t == "i32" { "0i32" } else { default_expr_for_blood_type(ok_t) }
+                    let dval = if ok_t == "u64" || ok_t == "u32" || ok_t == "u16" || ok_t == "u8" || ok_t == "i64" || ok_t == "i32" || ok_t == "i16" || ok_t == "i8" { "0${ok_t}" } else { default_expr_for_blood_type(ok_t) }
                     let uv = ctx.fresh_tmp("uv")
                     ctx.out.push_str("(match ")
                     emit_expr(mut ctx, ast, sema, receiver)
@@ -5765,7 +5774,7 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                     ctx.out.push_str(".get()?")
                 } else {
                     let it = if extract_generic_arg(rty, "Option<") is .Some(ot) { ot } else { "" }
-                    let dval = default_expr_for_blood_type(it)
+                    let dval = if it == "u64" || it == "u32" || it == "u16" || it == "u8" || it == "i64" || it == "i32" || it == "i16" || it == "i8" { "0${it}" } else { default_expr_for_blood_type(it) }
                     let uv = ctx.fresh_tmp("uv")
                     ctx.out.push_str("(match ")
                     emit_expr(mut ctx, ast, sema, receiver)
@@ -6418,9 +6427,9 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
         "wrapping_neg" => {
             if args.len == 0 {
                 let recv_ty = infer_expr_type(ast, sema, ctx.locals, receiver)
-                let eff_ty = if recv_ty == "u8" || recv_ty == "u16" || recv_ty == "u32" || recv_ty == "u64" {
+                let eff_ty = if is_int_blood_type(recv_ty) {
                     recv_ty
-                } else if ctx.current_fn_ret == "u8" || ctx.current_fn_ret == "u16" || ctx.current_fn_ret == "u32" || ctx.current_fn_ret == "u64" {
+                } else if is_int_blood_type(ctx.current_fn_ret) {
                     ctx.current_fn_ret.clone()
                 } else {
                     "u32"
@@ -6839,6 +6848,15 @@ priv fn emit_struct_lit(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, path: Span
                     let vpr_cl = span_str(ast.src, vp_cl)
                     if ctx.borrowed_noncopy_params.contains(vpr_cl) {
                         ctx.out.push_str(".clone()")
+                    } else if vpr_cl == "self" && !ctx.current_self_ty.is_empty() {
+                        let sb_cl = strip_generic_args(ctx.current_self_ty)
+                        let pref_cl = "${sb_cl}."
+                        for osf in ctx.owned_slice_fields.items() {
+                            if osf.starts_with(pref_cl) {
+                                ctx.out.push_str(".clone()")
+                                break
+                            }
+                        }
                     }
                 }
             }
