@@ -207,6 +207,49 @@ priv fn check_emitted_pkg(name: str, rust_src: str) needs { std.sys.Env, std.sys
     }
 }
 
+priv fn test_emitted_pkg(name: str, rust_src: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let opts = TranspileOptions {
+        namespace_name: "e2e"
+        emit_tests: true
+        emit_docs: true
+        strict: false
+    }
+    let out = transpile_source(rust_src.clone(), opts)
+    let td = std.r#test.TempDir.with_prefix("r2b_emit_t_${name}")?
+    let dir = td.path().clone()
+    let src_dir = std.path.join(dir, "src")
+    let db_dir = std.path.join(dir, "db")
+    defer { td.close_quiet() }
+    std.sys.Fs.make_dir_all(src_dir)?
+    std.sys.write_text(std.path.join(dir, "package.blood"), "Package {\n    name: \"e2e\"\n}\n")?
+    std.sys.write_text(std.path.join(src_dir, "lib.blood"), out.code)?
+    let cmd = std.sys.command("blood")
+    cmd.args.push("--db")
+    cmd.args.push(db_dir)
+    cmd.args.push("test")
+    cmd.args.push("--all-reaching")
+    cmd.cwd = dir
+    let ok = true
+    let err_msg = ""
+    let res = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            ok = false
+            err_msg = "${output.stdout}\n${output.stderr}"
+            output
+        }
+        std.sys.IoError { .. } => {
+            ok = false
+            err_msg = "failed to spawn blood test"
+            std.sys.Output { status: .Code(1), stdout: "", stderr: "" }
+        }
+    }
+    if !ok {
+        dbg(out.code)
+        dbg(err_msg)
+        assert(false)
+    }
+}
+
 test "e2e blood check structs and enums with discriminants" {
     let src = """
     #[derive(Copy, Clone, PartialEq, Eq)]
@@ -5442,5 +5485,90 @@ test "emit and e2e blood check wave 34a extend_from_slice vec u8 literal and ref
     assert !out.code.contains(".extend_from_slice(")
     provide { std.sys.Host } {
         check_emitted_pkg("wave34a_extend_from_slice_vec_u8", src)?
+    }
+}
+
+test "emit and e2e blood test wave 35a mut slice cursor if slice alias and inline slice copyback" {
+    let src = """
+    fn read_var(input: &mut &[u8]) -> Result<usize, ()> {
+        let mut n: usize = 0;
+        loop {
+            let extra = *input.first().ok_or(())?;
+            *input = &input[1..];
+            n += extra as usize;
+            if extra != 0xFF {
+                break;
+            }
+        }
+        Ok(n)
+    }
+
+    fn trim_tail(data: &mut &[u8]) {
+        if data.len() > 4 {
+            *data = &data[data.len() - 4..];
+        }
+    }
+
+    pub fn consume_cursor(mut data: &[u8]) -> Result<(usize, usize, usize), ()> {
+        let a = read_var(&mut data)?;
+        let b = read_var(&mut data)?;
+        Ok((a, b, data.len()))
+    }
+
+    pub fn trim_len(mut data: &[u8]) -> usize {
+        trim_tail(&mut data);
+        data.len()
+    }
+
+    fn write_two(dst: &mut [u8], x: u8, y: u8) -> usize {
+        dst[0] = x;
+        dst[1] = y;
+        2
+    }
+
+    pub fn fill_with_if_slice(prepend: bool) -> Vec<u8> {
+        let mut buf: Vec<u8> = vec![0u8; 6];
+        let out = if prepend {
+            buf[0] = 9;
+            &mut buf[2..]
+        } else {
+            &mut buf
+        };
+        let n = write_two(out, 11, 22);
+        let pos = if prepend { 2 + n } else { n };
+        let _ = write_two(&mut buf[pos..], 33, 44);
+        buf
+    }
+
+    #[test]
+    fn test_wave35a_runtime() {
+        let input = [0xFFu8, 5u8, 7u8, 99u8];
+        let (a, b, rem) = consume_cursor(&input).unwrap();
+        assert_eq!(a, 260);
+        assert_eq!(b, 7);
+        assert_eq!(rem, 1);
+        assert_eq!(trim_len(&[1u8, 2u8, 3u8, 4u8, 5u8, 6u8]), 4);
+        let p = fill_with_if_slice(true);
+        assert_eq!(p[0], 9);
+        assert_eq!(p[2], 11);
+        assert_eq!(p[3], 22);
+        assert_eq!(p[4], 33);
+        assert_eq!(p[5], 44);
+        let q = fill_with_if_slice(false);
+        assert_eq!(q[0], 11);
+        assert_eq!(q[1], 22);
+        assert_eq!(q[2], 33);
+        assert_eq!(q[3], 44);
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("read_var__cur(")
+    assert out.code.contains("trim_tail__cur(")
+    assert out.code.contains("let _sloff_")
+    assert out.code.contains("for _mci_")
+    provide { std.sys.Host } {
+        test_emitted_pkg("wave35a_cursor_if_slice_inline_cb", src)?
     }
 }

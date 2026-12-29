@@ -142,6 +142,8 @@ pub struct EmitCtx {
     pub trait_supers_map: Map<str, Vec<str>>
     pub mut_slice_aliases: Map<str, (str, str)>
     pub shadowed_slice_params: Set<str>
+    pub cursor_slice_fns: Map<str, Vec<u32>>
+    pub active_cursor_params: Map<str, (str, str)>
     pub fn_call_arg_vars: Set<str>
     pub trait_method_muts: Map<str, Vec<u32>>
     pub fn_generic_bounds: Map<str, Vec<str>>
@@ -523,6 +525,8 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         trait_supers_map: Map.new<str, Vec<str>>()
         mut_slice_aliases: Map.new<str, (str, str)>()
         shadowed_slice_params: Set.new<str>()
+        cursor_slice_fns: Map.new<str, Vec<u32>>()
+        active_cursor_params: Map.new<str, (str, str)>()
         fn_call_arg_vars: Set.new<str>()
         trait_method_muts: Map.new<str, Vec<u32>>()
         fn_generic_bounds: Map.new<str, Vec<str>>()
@@ -602,6 +606,8 @@ pub fn EmitCtx.reset_for_file(mut ctx: EmitCtx) {
     ctx.trait_supers_map.clear()
     ctx.mut_slice_aliases.clear()
     ctx.shadowed_slice_params.clear()
+    ctx.cursor_slice_fns.clear()
+    ctx.active_cursor_params.clear()
     ctx.fn_call_arg_vars.clear()
     ctx.trait_method_muts.clear()
     ctx.fn_generic_bounds.clear()
@@ -3782,6 +3788,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     let saved_local_closures = std.mem.replace(mut ctx.local_closures, Map.new<str, u32>())
     let saved_mut_slice_aliases = std.mem.replace(mut ctx.mut_slice_aliases, Map.new<str, (str, str)>())
     let saved_shadowed_slices = std.mem.replace(mut ctx.shadowed_slice_params, Set.new<str>())
+    let saved_active_cursors = std.mem.replace(mut ctx.active_cursor_params, Map.new<str, (str, str)>())
     let saved_call_arg_vars = std.mem.replace(mut ctx.fn_call_arg_vars, Set.new<str>())
     let saved_fn_gen_bounds = std.mem.replace(mut ctx.fn_generic_bounds, Map.new<str, Vec<str>>())
     let saved_const_gparams = std.mem.replace(mut ctx.const_generic_params, Set.new<str>())
@@ -4003,8 +4010,11 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     }
 
     let shadow_decls: Vec<(str, str)> = []
+    let cursor_decls: Vec<(str, u32, str, str)> = []
+    let track_cursors = owner_ty.is_empty() && !ctx.in_trait_impl && !fn_d.derives.is_test && fn_d.body != NO_ID && ctx.cursor_slice_fns.contains_str(raw_name)
     if fn_d.body != NO_ID {
         collect_call_arg_vars(ast, fn_d.body, mut ctx.fn_call_arg_vars)
+        let cur_ns_idx: u32 = 0
         for pi in 0..fn_d.params.len {
             let pidx = (fn_d.params.start + pi).to_u64()
             if pidx >= ast.id_pool.len() { continue }
@@ -4019,14 +4029,22 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
                         let ep = escape_blood_ident(praw)
                         shadow_decls.push((ep.clone(), pbty))
                         let _ = ctx.shadowed_slice_params.insert(praw.clone())
-                        let _ = ctx.shadowed_slice_params.insert(ep)
-                    } else if is_by_val_mut_scalar_param(ast, p, pbty) {
+                        let _ = ctx.shadowed_slice_params.insert(ep.clone())
+                        if track_cursors && is_mut_slice_cursor_param(ast, p, fn_d.body) {
+                            let co_tmp = ctx.fresh_tmp("co")
+                            let clen_tmp = ctx.fresh_tmp("clen")
+                            cursor_decls.push((ep.clone(), cur_ns_idx, co_tmp.clone(), clen_tmp.clone()))
+                            ctx.active_cursor_params.insert(praw.clone(), (co_tmp.clone(), clen_tmp.clone()))
+                            ctx.active_cursor_params.insert(ep, (co_tmp, clen_tmp))
+                        }
+                    } else if is_by_val_mut_scalar_param(ast, p, pbty) || is_by_val_mut_slice_param(ast, p, pbty) {
                         let ep = escape_blood_ident(praw)
                         shadow_decls.push((ep.clone(), pbty))
                         let _ = ctx.shadowed_slice_params.insert(praw.clone())
                         let _ = ctx.shadowed_slice_params.insert(ep)
                     }
                 }
+                cur_ns_idx += 1
             }
         }
     }
@@ -4054,6 +4072,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
         ctx.local_closures = saved_local_closures
         ctx.mut_slice_aliases = saved_mut_slice_aliases
         ctx.shadowed_slice_params = saved_shadowed_slices
+        ctx.active_cursor_params = saved_active_cursors
         ctx.fn_call_arg_vars = saved_call_arg_vars
         ctx.fn_generic_bounds = saved_fn_gen_bounds
         ctx.const_generic_params = saved_const_gparams
@@ -4084,21 +4103,17 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
         ctx.out.push_str(rendered_body)
         ctx.out.push_str("}\n\n")
     } else {
-        if ctx.in_trait_impl {
-            ctx.out.push_str("fn ")
-            ctx.out.push_str(method_name)
-        } else if is_pub {
-            ctx.out.push_str("pub fn ")
-            ctx.out.push_str(blood_name)
-        } else {
-            ctx.out.push_str("priv fn ")
-            ctx.out.push_str(blood_name)
-        }
+        let hdr_gen_buf = std.bytes.Bytes.with_capacity(64)
+        let saved_hdr_gen = std.mem.replace(mut ctx.out, hdr_gen_buf)
         let where_bounds = extract_where_bounds(ast.src, fn_d.span, fn_d.body, ast)
         emit_merged_generics(mut ctx, ast, sema, owner_ty, owner_generics, fn_d.generics, where_bounds)
-        ctx.out.push_byte('(')
+        let hdr_generics = std.mem.replace(mut ctx.out, saved_hdr_gen).to_str() catch { std.Malformed => "" }
+
+        let hdr_par_buf = std.bytes.Bytes.with_capacity(64)
+        let saved_hdr_par = std.mem.replace(mut ctx.out, hdr_par_buf)
         let const_emitted: u64 = 0
         let seen_consts = Set.new<str>()
+        let wrap_args: Vec<(str, bool)> = []
         let c_ranges: Vec<IdRange> = [owner_generics, fn_d.generics]
         for cri in 0..c_ranges.len() {
             let cr = c_ranges[cri]
@@ -4130,6 +4145,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
                 } else {
                     ctx.out.push_str("u64")
                 }
+                wrap_args.push((cname, false))
                 const_emitted += 1
             }
         }
@@ -4137,7 +4153,10 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
             ctx.out.push_str(", ")
         }
         emit_param_list(mut ctx, ast, sema, fn_d.params, owner_ty)
-        ctx.out.push_byte(')')
+        let hdr_params = std.mem.replace(mut ctx.out, saved_hdr_par).to_str() catch { std.Malformed => "" }
+
+        let hdr_tail_buf = std.bytes.Bytes.with_capacity(64)
+        let saved_hdr_tail = std.mem.replace(mut ctx.out, hdr_tail_buf)
         if fn_d.ret_ty != NO_ID {
             ctx.out.push_str(" -> ")
             ctx.out.push_str(ret_str)
@@ -4207,33 +4226,172 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
                 ctx.out.push_str(" }")
             }
         }
-        ctx.out.push_str(" {\n")
-        for ssi in 0..shadow_decls.len() {
-            let (spn, spt) = shadow_decls[ssi]
+        let hdr_tail = std.mem.replace(mut ctx.out, saved_hdr_tail).to_str() catch { std.Malformed => "" }
+
+        if !cursor_decls.is_empty() {
+            // Emit `<name>__cur(..., mut _co_N: u64)` so same-file callers observe `&mut &[T]` advances.
+            if is_pub {
+                ctx.out.push_str("pub fn ")
+            } else {
+                ctx.out.push_str("priv fn ")
+            }
+            ctx.out.push_str(blood_name)
+            ctx.out.push_str("__cur")
+            ctx.out.push_str(hdr_generics)
+            ctx.out.push_byte('(')
+            ctx.out.push_str(hdr_params)
+            for cdi in 0..cursor_decls.len() {
+                let (_, _, co_t, _) = cursor_decls[cdi]
+                if !hdr_params.is_empty() || cdi > 0 {
+                    ctx.out.push_str(", ")
+                }
+                ctx.out.push_str("mut ")
+                ctx.out.push_str(co_t)
+                ctx.out.push_str(": u64")
+            }
+            ctx.out.push_byte(')')
+            ctx.out.push_str(hdr_tail)
+            ctx.out.push_str(" {\n")
+            for ssi in 0..shadow_decls.len() {
+                let (spn, spt) = shadow_decls[ssi]
+                ctx.write_indent()
+                ctx.out.push_str("    let ")
+                ctx.out.push_str(spn)
+                ctx.out.push_str(": ")
+                ctx.out.push_str(spt)
+                ctx.out.push_str(" = ")
+                ctx.out.push_str(spn)
+                ctx.out.push_byte('\n')
+            }
+            for cdi in 0..cursor_decls.len() {
+                let (cep, _, _, clen_t) = cursor_decls[cdi]
+                ctx.write_indent()
+                ctx.out.push_str("    let ")
+                ctx.out.push_str(clen_t)
+                ctx.out.push_str(": u64 = ")
+                ctx.out.push_str(cep)
+                ctx.out.push_str(".len()\n")
+            }
+            let dparams = std.mem.replace(mut ctx.destructured_params, [])
+            for di in 0..dparams.len() {
+                let (darg, dpat) = dparams[di]
+                ctx.write_indent()
+                ctx.out.push_str("    let ")
+                emit_pat(mut ctx, ast, sema, dpat)
+                ctx.out.push_str(" = ")
+                ctx.out.push_str(darg)
+                ctx.out.push_byte('\n')
+            }
+            ctx.out.push_str(rendered_body)
             ctx.write_indent()
-            ctx.out.push_str("    let ")
-            ctx.out.push_str(spn)
-            ctx.out.push_str(": ")
-            ctx.out.push_str(spt)
-            ctx.out.push_str(" = ")
-            ctx.out.push_str(spn)
-            ctx.out.push_byte('\n')
-        }
-        let dparams = std.mem.replace(mut ctx.destructured_params, [])
-        for di in 0..dparams.len() {
-            let (darg, dpat) = dparams[di]
+            ctx.out.push_str("}\n\n")
+            // Emit delegating wrapper with original signature for cross-file callers.
+            let seen_wn = Set.new<str>()
+            for pi in 0..fn_d.params.len {
+                let pidx = (fn_d.params.start + pi).to_u64()
+                if pidx >= ast.id_pool.len() { continue }
+                let pid = ast.id_pool[pidx]
+                if pid.to_u64() >= ast.params.len() { continue }
+                let p = ast.params[pid.to_u64()]
+                if p.kind is .Normal {
+                    let raw = span_str(ast.src, p.name)
+                    let base_pn = escape_blood_ident(raw)
+                    let pn = base_pn.clone()
+                    let dup_n: u32 = 2
+                    while seen_wn.contains(pn) {
+                        pn = "${base_pn}_${dup_n}"
+                        dup_n += 1
+                    }
+                    let _ = seen_wn.insert(pn.clone())
+                    let pbty = if p.ty != NO_ID { map_rust_type(ast, sema, p.ty) } else { "i64" }
+                    let is_fb = ctx.fn_bound_substs.contains_str(pbty)
+                    let is_m = is_param_mut(ast, p) && !ctx.shadowed_slice_params.contains(raw) && !is_fb
+                    wrap_args.push((pn, is_m))
+                }
+            }
             ctx.write_indent()
-            ctx.out.push_str("    let ")
-            emit_pat(mut ctx, ast, sema, dpat)
-            ctx.out.push_str(" = ")
-            ctx.out.push_str(darg)
-            ctx.out.push_byte('\n')
-        }
-        ctx.out.push_str(rendered_body)
-        ctx.write_indent()
-        ctx.out.push_str("}\n")
-        if !ctx.in_trait_impl {
-            ctx.out.push_byte('\n')
+            if is_pub {
+                ctx.out.push_str("pub fn ")
+            } else {
+                ctx.out.push_str("priv fn ")
+            }
+            ctx.out.push_str(blood_name)
+            ctx.out.push_str(hdr_generics)
+            ctx.out.push_byte('(')
+            ctx.out.push_str(hdr_params)
+            ctx.out.push_byte(')')
+            ctx.out.push_str(hdr_tail)
+            ctx.out.push_str(" {\n")
+            for cdi in 0..cursor_decls.len() {
+                let (_, _, co_t, _) = cursor_decls[cdi]
+                ctx.write_indent()
+                ctx.out.push_str("    let ")
+                ctx.out.push_str(co_t)
+                ctx.out.push_str(": u64 = 0\n")
+            }
+            ctx.write_indent()
+            ctx.out.push_str("    ")
+            ctx.out.push_str(blood_name)
+            ctx.out.push_str("__cur(")
+            for wi in 0..wrap_args.len() {
+                if wi > 0 { ctx.out.push_str(", ") }
+                let (wn, wm) = wrap_args[wi]
+                if wm { ctx.out.push_str("mut ") }
+                ctx.out.push_str(wn)
+            }
+            for cdi in 0..cursor_decls.len() {
+                let (_, _, co_t, _) = cursor_decls[cdi]
+                if !wrap_args.is_empty() || cdi > 0 { ctx.out.push_str(", ") }
+                ctx.out.push_str("mut ")
+                ctx.out.push_str(co_t)
+            }
+            ctx.out.push_str(")\n")
+            ctx.write_indent()
+            ctx.out.push_str("}\n\n")
+        } else {
+            if ctx.in_trait_impl {
+                ctx.out.push_str("fn ")
+                ctx.out.push_str(method_name)
+            } else if is_pub {
+                ctx.out.push_str("pub fn ")
+                ctx.out.push_str(blood_name)
+            } else {
+                ctx.out.push_str("priv fn ")
+                ctx.out.push_str(blood_name)
+            }
+            ctx.out.push_str(hdr_generics)
+            ctx.out.push_byte('(')
+            ctx.out.push_str(hdr_params)
+            ctx.out.push_byte(')')
+            ctx.out.push_str(hdr_tail)
+            ctx.out.push_str(" {\n")
+            for ssi in 0..shadow_decls.len() {
+                let (spn, spt) = shadow_decls[ssi]
+                ctx.write_indent()
+                ctx.out.push_str("    let ")
+                ctx.out.push_str(spn)
+                ctx.out.push_str(": ")
+                ctx.out.push_str(spt)
+                ctx.out.push_str(" = ")
+                ctx.out.push_str(spn)
+                ctx.out.push_byte('\n')
+            }
+            let dparams = std.mem.replace(mut ctx.destructured_params, [])
+            for di in 0..dparams.len() {
+                let (darg, dpat) = dparams[di]
+                ctx.write_indent()
+                ctx.out.push_str("    let ")
+                emit_pat(mut ctx, ast, sema, dpat)
+                ctx.out.push_str(" = ")
+                ctx.out.push_str(darg)
+                ctx.out.push_byte('\n')
+            }
+            ctx.out.push_str(rendered_body)
+            ctx.write_indent()
+            ctx.out.push_str("}\n")
+            if !ctx.in_trait_impl {
+                ctx.out.push_byte('\n')
+            }
         }
     }
 
@@ -4253,6 +4411,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     ctx.local_closures = saved_local_closures
     ctx.mut_slice_aliases = saved_mut_slice_aliases
     ctx.shadowed_slice_params = saved_shadowed_slices
+    ctx.active_cursor_params = saved_active_cursors
     ctx.fn_call_arg_vars = saved_call_arg_vars
     ctx.fn_generic_bounds = saved_fn_gen_bounds
     ctx.const_generic_params = saved_const_gparams
@@ -6338,9 +6497,30 @@ pub fn transpile_parsed_with_ctx(mut ctx: EmitCtx, ast: Ast, sema: SemaResult) -
                 }
                 .Fn(fid) => {
                     if fid.to_u64() < ast.fns.len() && !ast.fns[fid.to_u64()].derives.is_test {
-                        let fname = span_str(ast.src, ast.fns[fid.to_u64()].name)
+                        let fd = ast.fns[fid.to_u64()]
+                        let fname = span_str(ast.src, fd.name)
                         if !fname.is_empty() {
-                            let _ = ctx.seen_fn_names.insert(fname)
+                            let _ = ctx.seen_fn_names.insert(fname.clone())
+                            if fd.body != NO_ID {
+                                let c_idxs: Vec<u32> = []
+                                let ns_i: u32 = 0
+                                for pi in 0..fd.params.len {
+                                    let pidx = (fd.params.start + pi).to_u64()
+                                    if pidx >= ast.id_pool.len() { continue }
+                                    let pid = ast.id_pool[pidx]
+                                    if pid.to_u64() >= ast.params.len() { continue }
+                                    let p = ast.params[pid.to_u64()]
+                                    if p.kind is .Normal {
+                                        if is_mut_slice_cursor_param(ast, p, fd.body) {
+                                            c_idxs.push(ns_i)
+                                        }
+                                        ns_i += 1
+                                    }
+                                }
+                                if !c_idxs.is_empty() {
+                                    ctx.cursor_slice_fns.insert(strip_raw_ident(fname), c_idxs)
+                                }
+                            }
                         }
                     }
                 }

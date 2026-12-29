@@ -1269,6 +1269,15 @@ pub fn is_by_val_mut_scalar_param(ast: Ast, p: Param, blood_ty: str) -> bool {
     is_copy_scalar_or_tuple_ty(blood_ty)
 }
 
+/// True when a Rust param `mut x: &[T]` (not `&mut ...`) is a by-value slice binding
+/// that should be emitted as `x: [T]` + `let x: [T] = x` instead of a Blood `mut x: [T]` borrow.
+pub fn is_by_val_mut_slice_param(ast: Ast, p: Param, blood_ty: str) -> bool {
+    if !p.is_mut || p.ty == NO_ID || is_mut_ref_ty(ast, p.ty) {
+        return false
+    }
+    blood_ty.starts_with("[") && !blood_ty.contains(";")
+}
+
 /// Builds a `FnSigInfo` and returns its direct `BodyFacts`.
 priv fn build_fn_sig(ast: Ast, sema: SemaResult, fn_id: u32, owner_type: str, is_method: bool) -> (FnSigInfo, BodyFacts) {
     let f = ast.fns[fn_id.to_u64()]
@@ -1291,7 +1300,7 @@ priv fn build_fn_sig(ast: Ast, sema: SemaResult, fn_id: u32, owner_type: str, is
             .Normal => {
                 let raw_t = map_rust_type(ast, sema, p.ty)
                 let pt = subst_self_ty(raw_t, owner_type)
-                let is_bvm = is_by_val_mut_scalar_param(ast, p, pt)
+                let is_bvm = is_by_val_mut_scalar_param(ast, p, pt) || is_by_val_mut_slice_param(ast, p, pt)
                 by_val_mut_flags.push(is_bvm)
                 param_types.push(pt.clone())
                 param_names.push(strip_raw_ident(span_str(ast.src, p.name)))
