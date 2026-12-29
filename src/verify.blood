@@ -724,6 +724,16 @@ priv fn emit_verify_main_body(
                             out.push_str("        let mut __bind_s${j}_f${fi} = ${rhs_init};\n")
                         }
                         orig_args.push_str("&mut __orig_s${j}")
+                    } else if f.args[j].orig_size == "tuple3" && f.args[j].struct_fields.len() == 3 {
+                        let sfs = f.args[j].struct_fields
+                        let l0 = sample_literal_for(sfs[0].ty, s, opts.edges, mut rng)
+                        let l1 = sample_literal_for(sfs[1].ty, s + 1, opts.edges, mut rng)
+                        let l2 = sample_literal_for(sfs[2].ty, s + 2, opts.edges, mut rng)
+                        let o0 = if sfs[0].orig_ty == "usize" || sfs[0].orig_ty == "isize" { "(${l0}) as ${sfs[0].orig_ty}" } else { l0.clone() }
+                        let o1 = if sfs[1].orig_ty == "usize" || sfs[1].orig_ty == "isize" { "(${l1}) as ${sfs[1].orig_ty}" } else { l1.clone() }
+                        let o2 = if sfs[2].orig_ty == "usize" || sfs[2].orig_ty == "isize" { "(${l2}) as ${sfs[2].orig_ty}" } else { l2.clone() }
+                        orig_args.push_str("(${o0}, ${o1}, ${o2})")
+                        bind_args.push_str("${l0}, ${l1}, ${l2}")
                     } else if f.args[j].orig_size == "tuple2" && f.args[j].struct_fields.len() == 2 {
                         let sfs = f.args[j].struct_fields
                         let l0 = sample_literal_for(sfs[0].ty, s, opts.edges, mut rng)
@@ -759,6 +769,18 @@ priv fn emit_verify_main_body(
                             }
                         }
                         orig_args.push_str(verify_rust_struct_ctor(sname, sfs, leaf_exprs, is_ref_s, false))
+                    } else if f.args[j].orig_size.starts_with("mut_vec") {
+                        let osz = f.args[j].orig_size
+                        let lit = sample_int_vec_literal(abi_slice_elem(aty), s, mut rng)
+                        out.push_str("        let mut __bind_a${j} = ${lit};\n")
+                        if osz == "mut_vec_usize" || osz == "mut_vec_isize" {
+                            let target = if osz == "mut_vec_usize" { "usize" } else { "isize" }
+                            out.push_str("        let mut __orig_a${j}: Vec<${target}> = __bind_a${j}.iter().map(|&v| v as ${target}).collect();\n")
+                        } else {
+                            out.push_str("        let mut __orig_a${j} = __bind_a${j}.clone();\n")
+                        }
+                        orig_args.push_str("&mut __orig_a${j}")
+                        bind_args.push_str("&mut __bind_a${j}")
                     } else if f.args[j].orig_size.starts_with("mut_arr") {
                         let osz = f.args[j].orig_size
                         let elem = abi_slice_elem(aty)
@@ -1007,6 +1029,18 @@ priv fn emit_verify_main_body(
                         orig_args.push_str("Some(original::${ename_v.to_owned()}::${evs[idx]})")
                         bind_args.push_str("Some(${idx}u32)")
                     }
+                    continue
+                }
+                if osz == "tuple3" && f.args[j].struct_fields.len() == 3 {
+                    let sfs = f.args[j].struct_fields
+                    let l0 = sample_literal_for(sfs[0].ty, s, opts.edges, mut rng)
+                    let l1 = sample_literal_for(sfs[1].ty, s + 1, opts.edges, mut rng)
+                    let l2 = sample_literal_for(sfs[2].ty, s + 2, opts.edges, mut rng)
+                    let o0 = if sfs[0].orig_ty == "usize" || sfs[0].orig_ty == "isize" { "(${l0}) as ${sfs[0].orig_ty}" } else { l0.clone() }
+                    let o1 = if sfs[1].orig_ty == "usize" || sfs[1].orig_ty == "isize" { "(${l1}) as ${sfs[1].orig_ty}" } else { l1.clone() }
+                    let o2 = if sfs[2].orig_ty == "usize" || sfs[2].orig_ty == "isize" { "(${l2}) as ${sfs[2].orig_ty}" } else { l2.clone() }
+                    orig_args.push_str("(${o0}, ${o1}, ${o2})")
+                    bind_args.push_str("${l0}, ${l1}, ${l2}")
                     continue
                 }
                 if osz == "tuple2" && f.args[j].struct_fields.len() == 2 {
