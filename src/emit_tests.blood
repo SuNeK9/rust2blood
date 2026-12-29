@@ -5271,3 +5271,37 @@ test "emit and e2e blood check wave 28a bool bitor assign nested wrapping self t
         check_emitted_pkg("wave28a_bool_bitor_wrapping_self_tup_uninit", src)?
     }
 }
+
+test "emit and e2e blood check wave 29a array repeat to_vec split_first_chunk split_at_mut slice get deref" {
+    let src = """
+    pub fn make_tbl() -> Vec<u32> {
+        vec![0; 16].to_vec()
+    }
+
+    pub fn first_two(mut input: &[u8]) -> Option<u16> {
+        let (&b, rest) = input.split_first_chunk::<2>()?;
+        input = rest;
+        Some(u16::from_le_bytes(b))
+    }
+
+    pub fn read_deref_byte(input: &mut &[u8]) -> Option<u8> {
+        let b = (*input).get(0)?;
+        Some(*b)
+    }
+
+    pub fn split_copy(buf: &mut [u8], mid: usize) {
+        let (a, b) = buf.split_at_mut(mid);
+        if a.len() > 0 && b.len() > 0 {
+            b[0] = a[0];
+        }
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert !out.code.contains("Vec.filled(16, 0).to_vec()")
+    assert out.code.contains(".len() >= 2")
+    assert !out.code.contains(".split_first_chunk(")
+    assert !out.code.contains(".split_at_mut(")
+    assert !out.code.contains(".get_view(0)")
+}
