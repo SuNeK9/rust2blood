@@ -900,7 +900,7 @@ priv fn parse_pair_vec_tys(ty: str) -> (str, str) {
 
 priv fn is_iter_terminal(m: str) -> bool {
     match m {
-        "sum" | "product" | "count" | "fold" | "try_fold" | "reduce"
+        "sum" | "product" | "count" | "fold" | "rfold" | "try_fold" | "reduce"
         | "any" | "all" | "find" | "find_map" | "position" | "rposition"
         | "min" | "max" | "min_by_key" | "max_by_key"
         | "nth" | "last" | "collect" | "partition" | "unzip" | "for_each"
@@ -2378,6 +2378,9 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             .Rev => has_rev = true
         }
     }
+    if chain.terminal == "rfold" {
+        has_rev = !has_rev
+    }
 
     let source_is_chars = chain.src_kind is .Chars
     let source_is_bytes = chain.src_kind is .Bytes
@@ -2578,7 +2581,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             }
         }
         "position" | "rposition" => ctx.push_line("let ${acc}: Option<u64> = .None")
-        "fold" => {
+        "fold" | "rfold" => {
             ctx.write_indent()
             ctx.out.push_str("let ")
             ctx.out.push_str(acc)
@@ -3465,7 +3468,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                 ctx.push_line("if ${acc}_bkey is .Some(${bkv}) { if ${kv} ${cmp} ${bkv} { ${acc}_bkey = .Some(${kv}); ${acc} = .Some(${cur_elem}) } } else { ${acc}_bkey = .Some(${kv}); ${acc} = .Some(${cur_elem}) }")
             }
         }
-        "fold" => {
+        "fold" | "rfold" => {
             if chain.term_args.len >= 2 && (chain.term_args.start + 1).to_u64() < ast.id_pool.len() {
                 let cb = ast.id_pool[(chain.term_args.start + 1).to_u64()]
                 let (_, _, b) = unpack_closure2(ast, cb)
@@ -4895,5 +4898,30 @@ test "iter wave21b write writeln on std.text.Builder e2e" {
     assert(!out.code.contains("f.push("))
     provide { std.sys.Host } {
         check_iter_e2e("wave21b_write_builder", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave23c rfold chars slice rev e2e" {
+    let src = """
+    pub fn rfold_str_acc(s: &str, init: u64) -> u64 {
+        let (sum, _) = s.chars().rfold((0u64, init), |(sum, prev), c| {
+            let v = c as u64;
+            (sum + v + prev, v)
+        });
+        sum
+    }
+
+    pub fn rfold_slice_build(xs: &[i64]) -> i64 {
+        xs.iter().copied().rfold(0i64, |acc, x| acc * 10 + x)
+    }
+
+    pub fn rfold_rev_cancels(xs: &[i64]) -> i64 {
+        xs.iter().copied().rev().rfold(0i64, |acc, x| acc * 10 + x)
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(!out.code.contains(".rfold("))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave23c_rfold", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }
