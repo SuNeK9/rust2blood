@@ -3469,3 +3469,83 @@ test "e2e wave 55b cross-file struct fields and noncopy propagate in workspace" 
         assert lib_blood.contains("fn rot0(")
     }
 }
+
+test "wave 56b ws_collect exports const and type alias metadata" {
+    let rs = """
+    pub type Word = u32;
+    pub type ByteBuf = [u8; 4];
+    pub const MAGIC: u32 = 0x1234;
+    pub const LABEL: &str = "ok";
+    """
+    let ast = parse_rust(rs)
+    let sema = analyze_ast(ast)
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    ws_collect_fn_ret_types(sema, mut seen, mut out)
+    ws_collect_type_aliases(ast, sema, mut seen, mut out)
+
+    assert ws_contains(out, "@const:MAGIC=u32")
+    assert ws_contains(out, "@const:LABEL=str")
+    assert ws_contains(out, "@type:Word=u32")
+    assert ws_contains(out, "@type:ByteBuf=Vec<u8>")
+}
+
+test "e2e wave 56b bridge verify &mut Struct and Option/Result<UnitEnum>" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave56b_mut_struct_enum"
+        let src_path = "${base}/mut_se.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        pub enum Color { Red, Green, Blue }
+        pub struct Point {
+            pub x: i64,
+            pub y: i64,
+        }
+        pub fn shift_and_sum(p: &mut Point, dx: i64, dy: i64) -> i64 {
+            p.x = p.x.wrapping_add(dx);
+            p.y = p.y.wrapping_add(dy);
+            p.x.wrapping_add(p.y)
+        }
+        pub fn parse_color_opt(v: u32) -> Option<Color> {
+            match v % 4 {
+                0 => Some(Color::Red),
+                1 => Some(Color::Green),
+                2 => Some(Color::Blue),
+                _ => None,
+            }
+        }
+        pub fn parse_color_res(v: u32) -> Result<Color, &'static str> {
+            match v % 4 {
+                0 => Ok(Color::Red),
+                1 => Ok(Color::Green),
+                2 => Ok(Color::Blue),
+                _ => Err("bad"),
+            }
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir.clone(), "--verify", "--count", "8", "--namespace", "msemod"])
+        assert rc == 0
+
+        let h_src = std.sys.Fs.read_text("${out_dir}/bindings.h") catch { _ => { assert false; return } }
+        assert h_src.contains("int64_t *x0_f0_ptr, size_t x0_f0_len, int64_t *x0_f1_ptr, size_t x0_f1_len")
+
+        let rs_src = std.sys.Fs.read_text("${out_dir}/bindings.rs") catch { _ => { assert false; return } }
+        assert rs_src.contains("x0_f0: &mut i64, x0_f1: &mut i64")
+        assert rs_src.contains("-> Result<Option<u32>, i32>")
+        assert rs_src.contains("-> Result<Result<u32, String>, i32>")
+
+        let go_src = std.sys.Fs.read_text("${out_dir}/bindings.go") catch { _ => { assert false; return } }
+        assert go_src.contains("x0_f0 *int64, x0_f1 *int64")
+        assert go_src.contains("defer func() { if C.blood_last_trap_code() == 0")
+
+        let napi_src = std.sys.Fs.read_text("${out_dir}/node/addon.c") catch { _ => { assert false; return } }
+        assert napi_src.contains("napi_set_named_property(env,args[0],\"x\"")
+        assert napi_src.contains("napi_set_named_property(env,args[0],\"y\"")
+
+        let dts_src = std.sys.Fs.read_text("${out_dir}/node/index.d.ts") catch { _ => { assert false; return } }
+        assert dts_src.contains("{ x: bigint; y: bigint }")
+        assert dts_src.contains("number | null")
+    }
+}

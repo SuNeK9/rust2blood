@@ -1773,6 +1773,23 @@ priv fn ws_propagate_noncopy_structs(mut seen: Set<str>, mut out: Vec<str>) {
     }
 }
 
+priv fn ws_collect_type_aliases(ast: Ast, sema: SemaResult, mut seen: Set<str>, mut out: Vec<str>) {
+    for (tk, ty_id) in sema.type_aliases.entries() {
+        if tk.is_empty() || ty_id == NO_ID {
+            continue
+        }
+        let tkey = "@type:${tk}"
+        if seen.contains(tkey) {
+            continue
+        }
+        let bty = map_rust_type(ast, sema, ty_id).trim()
+        if !bty.is_empty() {
+            let _ = seen.insert(tkey.clone())
+            out.push("${tkey}=${bty}")
+        }
+    }
+}
+
 priv fn ws_collect_fn_ret_types(sema: SemaResult, mut seen: Set<str>, mut out: Vec<str>) {
     for (fk, fsig) in sema.fn_sigs.entries() {
         if fsig.is_method || fk.is_empty() || seen.contains(fk) {
@@ -1790,6 +1807,16 @@ priv fn ws_collect_fn_ret_types(sema: SemaResult, mut seen: Set<str>, mut out: V
         if !msig.ret_type.is_empty() && msig.ret_type != "()" {
             let _ = seen.insert(mk.clone())
             out.push("${mk}=${msig.ret_type}")
+        }
+    }
+    for (ck, cinfo) in sema.consts.entries() {
+        if ck.is_empty() || cinfo.blood_ty.is_empty() {
+            continue
+        }
+        let ckey = "@const:${ck}"
+        if !seen.contains(ckey) {
+            let _ = seen.insert(ckey.clone())
+            out.push("${ckey}=${cinfo.blood_ty}")
         }
     }
     for (sk, sinfo) in sema.structs.entries() {
@@ -4856,6 +4883,7 @@ priv fn run_single_crate_into(
         let ast = parse_rust(move src)
         let sema = analyze_ast(ast)
         ws_collect_fn_ret_types(sema, mut sc_fn_ret_seen, mut sc_fn_ret_types)
+        ws_collect_type_aliases(ast, sema, mut sc_fn_ret_seen, mut sc_fn_ret_types)
         let sl: u64 = 0
         for ci in 0..rel.len() {
             if rel.byte(ci) == '/' { sl = ci + 1 }
@@ -5093,6 +5121,7 @@ priv fn run_single_crate_into(
                 let new_ast = parse_rust(move rw)
                 let new_sema = analyze_ast(new_ast)
                 ws_collect_fn_ret_types(new_sema, mut sc_fn_ret_seen, mut sc_fn_ret_types)
+                ws_collect_type_aliases(new_ast, new_sema, mut sc_fn_ret_seen, mut sc_fn_ret_types)
                 parsed_asts[ki] = move new_ast
                 parsed_semas[ki] = move new_sema
             }
@@ -6321,6 +6350,7 @@ pub fn run_workspace(
             let r_list: Vec<str> = []
             for fi in 0..parsed_by_idx[i].files.len() {
                 ws_collect_fn_ret_types(parsed_by_idx[i].files[fi].sema, mut r_seen, mut r_list)
+                ws_collect_type_aliases(parsed_by_idx[i].files[fi].ast, parsed_by_idx[i].files[fi].sema, mut r_seen, mut r_list)
             }
             crate_fn_rets.insert(mpkg, r_list)
         }

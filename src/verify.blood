@@ -405,6 +405,39 @@ priv fn verify_result_suffixes(result_ty: str) -> (str, str) {
     ("", "")
 }
 
+priv fn verify_enum_ret_exprs(f: BridgeFn, orig_raw: str, bind_raw: str) -> (str, str) {
+    let is_opt = f.orig_ret.starts_with("opt_enum:")
+    let is_res = f.orig_ret.starts_with("res_enum:")
+    let off: u64 = if is_opt || is_res { 9 } else { 5 }
+    let ename_v: view str = f.orig_ret[off..f.orig_ret.len()]
+    let ename = ename_v.to_owned()
+    let arms = std.bytes.Bytes.with_capacity(64)
+    for ei in 0..f.ret_enum_variants.len() {
+        if ei > 0 { arms.push_str(", ") }
+        arms.push_str("original::${ename}::${f.ret_enum_variants[ei]} => ${ei}u32")
+    }
+    let arms_s = verify_bytes_str(move arms)
+    if is_opt {
+        (
+            "${orig_raw}.map(|__ev| match __ev { ${arms_s} })",
+            bind_raw.clone(),
+        )
+    } else if is_res {
+        let err_t = abi_result_err(f.result)
+        let em = if err_t == "str" { ".map_err(|e| e.to_string())" } else if err_t.starts_with("f") { ".map_err(|e| e.to_bits())" } else if err_t == "u64" { ".map_err(|e| e as u64)" } else if err_t == "i64" { ".map_err(|e| e as i64)" } else { "" }
+        let bem = if err_t.starts_with("f") { ".map_err(|e| e.to_bits())" } else { "" }
+        (
+            "${orig_raw}.map(|__ev| match __ev { ${arms_s} })${em}",
+            "${bind_raw}${bem}",
+        )
+    } else {
+        (
+            "match ${orig_raw} { ${arms_s} }",
+            bind_raw.clone(),
+        )
+    }
+}
+
 priv fn verify_tuple2_exprs(result_ty: str, orig_call: str, bind_call: str) -> (str, str) {
     let a = abi_tuple2_first(result_ty)
     let b = abi_tuple2_second(result_ty)
@@ -450,7 +483,7 @@ priv fn emit_verify_main_body(
         let vectors: Vec<str> = []
         let has_mut_slice = false
         for j in 0..f.args.len() {
-            if is_abi_mut_slice(f.args[j].ty) {
+            if is_abi_mut_slice(f.args[j].ty) || (f.args[j].orig_size.starts_with("mut_struct:") && f.args[j].struct_fields.len() > 0) {
                 has_mut_slice = true
                 break
             }
@@ -466,7 +499,48 @@ priv fn emit_verify_main_body(
                         bind_args.push_str(", ")
                     }
                     let aty = f.args[j].ty
-                    if is_abi_mut_slice(aty) {
+                    if f.args[j].orig_size.starts_with("mut_struct:") && f.args[j].struct_fields.len() > 0 {
+                        let sfs = f.args[j].struct_fields
+                        let osz = f.args[j].orig_size
+                        let sname_v: view str = osz[11..osz.len()]
+                        let sname = sname_v.to_owned()
+                        out.push_str("        let mut __orig_s${j} = original::${sname} { ")
+                        for fi in 0..sfs.len() {
+                            if fi > 0 { out.push_str(", "); bind_args.push_str(", ") }
+                            let lit_f = sample_literal_for(sfs[fi].ty, s + fi, opts.edges, mut rng)
+                            if sfs[fi].orig_ty == "usize" || sfs[fi].orig_ty == "isize" {
+                                out.push_str("${sfs[fi].name}: (${lit_f}) as ${sfs[fi].orig_ty}")
+                            } else {
+                                out.push_str("${sfs[fi].name}: ${lit_f}")
+                            }
+                            bind_args.push_str("&mut __bind_s${j}_f${fi}")
+                        }
+                        out.push_str(" };\n")
+                        for fi in 0..sfs.len() {
+                            let cast_s = if sfs[fi].orig_ty == "usize" || sfs[fi].orig_ty == "isize" { " as ${sfs[fi].ty}" } else { "" }
+                            out.push_str("        let mut __bind_s${j}_f${fi} = __orig_s${j}.${sfs[fi].name}${cast_s};\n")
+                        }
+                        orig_args.push_str("&mut __orig_s${j}")
+                    } else if f.args[j].struct_fields.len() > 0 {
+                        let sfs = f.args[j].struct_fields
+                        let osz = f.args[j].orig_size
+                        let is_ref_s = osz.starts_with("ref_struct:")
+                        let off: u64 = if is_ref_s { 11 } else { 7 }
+                        let sname_v: view str = osz[off..osz.len()]
+                        let sname = sname_v.to_owned()
+                        orig_args.push_str(if is_ref_s { "&original::${sname} { " } else { "original::${sname} { " })
+                        for fi in 0..sfs.len() {
+                            if fi > 0 { orig_args.push_str(", "); bind_args.push_str(", ") }
+                            let lit_f = sample_literal_for(sfs[fi].ty, s + fi, opts.edges, mut rng)
+                            if sfs[fi].orig_ty == "usize" || sfs[fi].orig_ty == "isize" {
+                                orig_args.push_str("${sfs[fi].name}: (${lit_f}) as ${sfs[fi].orig_ty}")
+                            } else {
+                                orig_args.push_str("${sfs[fi].name}: ${lit_f}")
+                            }
+                            bind_args.push_str(lit_f)
+                        }
+                        orig_args.push_str(" }")
+                    } else if is_abi_mut_slice(aty) {
                         let osz = f.args[j].orig_size
                         let lit = sample_int_vec_literal(abi_slice_elem(aty), s, mut rng)
                         out.push_str("        let mut __bind_a")
@@ -545,18 +619,8 @@ priv fn emit_verify_main_body(
                     "{ let __s = original::${prefix}${f.name}(${orig_a_str}); ${verify_bytes_str(move ob)} }",
                     "{ let __t = bindings::${f.name}(${bind_a_str}).unwrap(); ${verify_bytes_str(move bb)} }",
                 )
-            } else if f.orig_ret.starts_with("enum:") && f.ret_enum_variants.len() > 0 {
-                let ename_v: view str = f.orig_ret[5..f.orig_ret.len()]
-                let ename = ename_v.to_owned()
-                let arms = std.bytes.Bytes.with_capacity(64)
-                for ei in 0..f.ret_enum_variants.len() {
-                    if ei > 0 { arms.push_str(", ") }
-                    arms.push_str("original::${ename}::${f.ret_enum_variants[ei]} => ${ei}u32")
-                }
-                (
-                    "match original::${prefix}${f.name}(${orig_a_str}) { ${verify_bytes_str(move arms)} }",
-                    "bindings::${f.name}(${bind_a_str}).unwrap()",
-                )
+            } else if (f.orig_ret.starts_with("enum:") || f.orig_ret.starts_with("opt_enum:") || f.orig_ret.starts_with("res_enum:")) && f.ret_enum_variants.len() > 0 {
+                verify_enum_ret_exprs(f, "original::${prefix}${f.name}(${orig_a_str})", "bindings::${f.name}(${bind_a_str}).unwrap()")
             } else if is_abi_tuple2(f.result) {
                     verify_tuple2_exprs(f.result, "original::${prefix}${f.name}(${orig_a_str})", "bindings::${f.name}(${bind_a_str}).unwrap()")
                 } else if is_abi_tuple3(f.result) {
@@ -574,7 +638,19 @@ priv fn emit_verify_main_body(
                 out.push_u64(s)
                 out.push_str("\");\n")
                 for j in 0..f.args.len() {
-                    if is_abi_mut_slice(f.args[j].ty) {
+                    if f.args[j].orig_size.starts_with("mut_struct:") && f.args[j].struct_fields.len() > 0 {
+                        let sfs = f.args[j].struct_fields
+                        for fi in 0..sfs.len() {
+                            let ft = sfs[fi].ty
+                            if ft.starts_with("f") {
+                                out.push_str("                assert_eq!(__orig_s${j}.${sfs[fi].name}.to_bits(), __bind_s${j}_f${fi}.to_bits(), \"${f.name} mut struct arg ${j} field ${sfs[fi].name} sample ${s}\");\n")
+                            } else if sfs[fi].orig_ty == "usize" || sfs[fi].orig_ty == "isize" {
+                                out.push_str("                assert_eq!(__orig_s${j}.${sfs[fi].name} as ${ft}, __bind_s${j}_f${fi}, \"${f.name} mut struct arg ${j} field ${sfs[fi].name} sample ${s}\");\n")
+                            } else {
+                                out.push_str("                assert_eq!(__orig_s${j}.${sfs[fi].name}, __bind_s${j}_f${fi}, \"${f.name} mut struct arg ${j} field ${sfs[fi].name} sample ${s}\");\n")
+                            }
+                        }
+                    } else if is_abi_mut_slice(f.args[j].ty) {
                         let elem = abi_slice_elem(f.args[j].ty)
                         let osz = f.args[j].orig_size
                         if elem == "f32" || elem == "f64" {
@@ -774,18 +850,8 @@ priv fn emit_verify_main_body(
                         "{ let __t = bindings::${f.name}(${args_str}).unwrap(); ${bb_s} }",
                     )
                 }
-            } else if f.orig_ret.starts_with("enum:") && f.ret_enum_variants.len() > 0 {
-                let ename_v: view str = f.orig_ret[5..f.orig_ret.len()]
-                let ename = ename_v.to_owned()
-                let arms = std.bytes.Bytes.with_capacity(64)
-                for ei in 0..f.ret_enum_variants.len() {
-                    if ei > 0 { arms.push_str(", ") }
-                    arms.push_str("original::${ename}::${f.ret_enum_variants[ei]} => ${ei}u32")
-                }
-                (
-                    "match original::${prefix}${f.name}(${orig_args_str}) { ${verify_bytes_str(move arms)} }",
-                    "bindings::${f.name}(${args_str}).unwrap()",
-                )
+            } else if (f.orig_ret.starts_with("enum:") || f.orig_ret.starts_with("opt_enum:") || f.orig_ret.starts_with("res_enum:")) && f.ret_enum_variants.len() > 0 {
+                verify_enum_ret_exprs(f, "original::${prefix}${f.name}(${orig_args_str})", "bindings::${f.name}(${args_str}).unwrap()")
             } else if is_abi_tuple2(f.result) {
                 verify_tuple2_exprs(f.result, "original::${prefix}${f.name}(${orig_args_str})", "bindings::${f.name}(${args_str}).unwrap()")
             } else if is_abi_tuple3(f.result) {
