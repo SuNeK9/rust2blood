@@ -2687,3 +2687,38 @@ test "e2e wave 38b bridge verify immutable numeric slices and usize slice" {
         assert rc == 0
     }
 }
+
+test "e2e wave 38c bridge verify usize isize scalar and slice params" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave38c_size_params_verify"
+        let src_path = "${base}/size_params.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        pub fn scale_idx(n: usize, flag: bool) -> usize {
+            if flag { n.wrapping_mul(2).wrapping_add(1) } else { n }
+        }
+        pub fn shift_off(d: isize) -> isize {
+            d.wrapping_sub(3)
+        }
+        pub fn sum_usize_slice(xs: &[usize]) -> usize {
+            let mut acc: usize = 0;
+            for i in 0..xs.len() {
+                acc = acc.wrapping_add(xs[i]);
+            }
+            acc
+        }
+        pub fn bump_isize_slice(xs: &mut [isize], d: isize) -> isize {
+            let mut acc: isize = 0;
+            for i in 0..xs.len() {
+                xs[i] = xs[i].wrapping_add(d);
+                acc = acc.wrapping_add(xs[i]);
+            }
+            acc
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir, "--verify", "--count", "6", "--namespace", "sizeparams"])
+        assert rc == 0
+    }
+}

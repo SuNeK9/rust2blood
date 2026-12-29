@@ -341,23 +341,48 @@ priv fn emit_verify_main_body(
                     }
                     let aty = f.args[j].ty
                     if is_abi_mut_slice(aty) {
+                        let osz = f.args[j].orig_size
                         let lit = sample_int_vec_literal(abi_slice_elem(aty), s, mut rng)
-                        out.push_str("        let mut __orig_a")
+                        out.push_str("        let mut __bind_a")
                         out.push_u64(j)
                         out.push_str(" = ")
                         out.push_str(lit)
-                        out.push_str(";\n        let mut __bind_a")
+                        out.push_str(";\n        let mut __orig_a")
                         out.push_u64(j)
-                        out.push_str(" = __orig_a")
-                        out.push_u64(j)
-                        out.push_str(".clone();\n")
+                        if osz == "usize" || osz == "isize" {
+                            out.push_str(": Vec<")
+                            out.push_str(osz)
+                            out.push_str("> = __bind_a")
+                            out.push_u64(j)
+                            out.push_str(".iter().map(|&v| v as ")
+                            out.push_str(osz)
+                            out.push_str(").collect();\n")
+                        } else {
+                            out.push_str(" = __bind_a")
+                            out.push_u64(j)
+                            out.push_str(".clone();\n")
+                        }
                         orig_args.push_str("&mut __orig_a")
                         orig_args.push_u64(j)
                         bind_args.push_str("&mut __bind_a")
                         bind_args.push_u64(j)
                     } else {
+                        let osz = f.args[j].orig_size
                         let lit = sample_literal_for(aty, s, opts.edges, mut rng)
-                        orig_args.push_str(lit)
+                        if (osz == "usize" || osz == "isize") && is_abi_imm_slice(aty) {
+                            orig_args.push_str("&(")
+                            orig_args.push_str(lit)
+                            orig_args.push_str(").iter().map(|&v| v as ")
+                            orig_args.push_str(osz)
+                            orig_args.push_str(").collect::<Vec<_>>()")
+                        } else if osz == "usize" || osz == "isize" {
+                            orig_args.push_str("(")
+                            orig_args.push_str(lit)
+                            orig_args.push_str(") as ")
+                            orig_args.push_str(osz)
+                        } else {
+                            orig_args.push_str(lit)
+                        }
                         bind_args.push_str(lit)
                     }
                 }
@@ -384,12 +409,21 @@ priv fn emit_verify_main_body(
                 for j in 0..f.args.len() {
                     if is_abi_mut_slice(f.args[j].ty) {
                         let elem = abi_slice_elem(f.args[j].ty)
+                        let osz = f.args[j].orig_size
                         if elem == "f32" || elem == "f64" {
                             out.push_str("                assert_eq!(__orig_a")
                             out.push_u64(j)
                             out.push_str(".iter().map(|v| v.to_bits()).collect::<Vec<_>>(), __bind_a")
                             out.push_u64(j)
                             out.push_str(".iter().map(|v| v.to_bits()).collect::<Vec<_>>(), \"")
+                        } else if osz == "usize" || osz == "isize" {
+                            out.push_str("                assert_eq!(__orig_a")
+                            out.push_u64(j)
+                            out.push_str(".iter().map(|&v| v as ")
+                            out.push_str(elem)
+                            out.push_str(").collect::<Vec<_>>(), __bind_a")
+                            out.push_u64(j)
+                            out.push_str(", \"")
                         } else {
                             out.push_str("                assert_eq!(__orig_a")
                             out.push_u64(j)
@@ -416,15 +450,34 @@ priv fn emit_verify_main_body(
                 out.push_str("\"),\n        }\n    }\n")
                 continue
             }
-            let args = std.bytes.Bytes.with_capacity(64)
+            let orig_args = std.bytes.Bytes.with_capacity(64)
+            let bind_args = std.bytes.Bytes.with_capacity(64)
             for j in 0..f.args.len() {
                 if j > 0 {
-                    args.push_str(", ")
+                    orig_args.push_str(", ")
+                    bind_args.push_str(", ")
                 }
-                let lit = sample_literal_for(f.args[j].ty, s, opts.edges, mut rng)
-                args.push_str(lit)
+                let aty = f.args[j].ty
+                let osz = f.args[j].orig_size
+                let lit = sample_literal_for(aty, s, opts.edges, mut rng)
+                if (osz == "usize" || osz == "isize") && is_abi_imm_slice(aty) {
+                    orig_args.push_str("&(")
+                    orig_args.push_str(lit)
+                    orig_args.push_str(").iter().map(|&v| v as ")
+                    orig_args.push_str(osz)
+                    orig_args.push_str(").collect::<Vec<_>>()")
+                } else if osz == "usize" || osz == "isize" {
+                    orig_args.push_str("(")
+                    orig_args.push_str(lit)
+                    orig_args.push_str(") as ")
+                    orig_args.push_str(osz)
+                } else {
+                    orig_args.push_str(lit)
+                }
+                bind_args.push_str(lit)
             }
-            let args_str = verify_bytes_str(move args)
+            let orig_args_str = verify_bytes_str(move orig_args)
+            let args_str = verify_bytes_str(move bind_args)
             if is_batch {
                 vectors.push(args_str.clone())
             }
@@ -432,7 +485,7 @@ priv fn emit_verify_main_body(
             out.push_str(prefix)
             out.push_str(f.name)
             out.push_byte('(')
-            out.push_str(args_str)
+            out.push_str(orig_args_str)
             out.push_byte(')')
             out.push_str(orig_suffix)
             out.push_str(")) {\n        Ok(__orig_v) => assert_eq!(__orig_v, bindings::")

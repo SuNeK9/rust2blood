@@ -12,6 +12,7 @@ pub struct BridgeArg {
     pub name: str
     pub ty: str
     pub is_mut: bool
+    pub orig_size: str = ""
 }
 
 pub struct BridgeFn {
@@ -652,7 +653,14 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str) -> BridgeArg f
         fail BridgeError { message: "${fn_name}: invalid argument name '$field'" }
     }
     let ty: str = ""
+    let orig_size: str = ""
     if is_rust {
+        let rnorm = normalize_spaces(rhs_raw)
+        if rnorm == "usize" || rnorm == "&[usize]" || rnorm == "&mut [usize]" {
+            orig_size = "usize"
+        } else if rnorm == "isize" || rnorm == "&[isize]" || rnorm == "&mut [isize]" {
+            orig_size = "isize"
+        }
         ty = rust_to_abi_type(rhs_raw)
         if is_abi_mut_slice(ty) {
             is_mut = true
@@ -672,7 +680,7 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str) -> BridgeArg f
     if !is_abi_scalar(ty) && !is_abi_slice(ty) {
         fail BridgeError { message: "${fn_name}.${field}: unsupported ABI type" }
     }
-    BridgeArg { name: field, ty: ty, is_mut: is_mut }
+    BridgeArg { name: field, ty: ty, is_mut: is_mut, orig_size: orig_size }
 }
 
 priv fn parse_pub_fn_line(line: str, is_rust: bool) -> Option<BridgeFn> fails { BridgeError } {
