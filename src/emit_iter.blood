@@ -146,15 +146,9 @@ priv fn try_emit_binary_search(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, rec
         ctx.push_line("let ${el_v} = ${src_v}[${mid_v}]")
         if body_id != NO_ID {
             emit_closure_param_pat(mut ctx, ast, sema, arg_id, 0, el_v)
-            let bbuf = std.bytes.Bytes.with_capacity(64)
-            let saved_out = std.mem.replace(mut ctx.out, bbuf)
-            emit_closure_body_expr(mut ctx, ast, sema, body_id, false)
-            let body_s = ctx.out.to_str() catch { std.Malformed => "" }
-            ctx.out = saved_out
-            let body_fixed = body_s.replace("std.sync.Ordering.", "Ordering.")
             ctx.write_indent()
             ctx.out.push_str("let ${ord_v}: Ordering = ")
-            ctx.out.push_str(body_fixed)
+            emit_closure_body_expr(mut ctx, ast, sema, body_id, false)
             ctx.out.push_byte('\n')
         } else {
             ctx.write_indent()
@@ -180,11 +174,117 @@ priv fn try_emit_binary_search(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, rec
     true
 }
 
+priv fn parse_fixed_array_len(ty: str) -> str {
+    let t = ty.trim()
+    if !t.starts_with("[") || !t.ends_with("]") || t.len() < 5 {
+        return ""
+    }
+    let inner_v: view str = t[1..(t.len() - 1)]
+    let s = inner_v.to_owned()
+    let depth: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '<' || b == '(' || b == '[' { depth += 1 }
+        else if (b == '>' || b == ')' || b == ']') && depth > 0 { depth -= 1 }
+        else if b == ';' && depth == 0 {
+            let lv: view str = s[(i + 1)..s.len()]
+            return lv.to_owned().trim()
+        }
+    }
+    ""
+}
+
+priv fn try_emit_array_from_fn(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32, target_ty: str) -> bool {
+    if expr_id == NO_ID || expr_id.to_u64() >= ast.exprs.len() {
+        return false
+    }
+    let .Call { callee, args } = ast.exprs[expr_id.to_u64()].kind else {
+        return false
+    }
+    if args.len != 1 || args.start.to_u64() >= ast.id_pool.len() {
+        return false
+    }
+    let c_id = unwrap_parens_id(ast, callee)
+    if c_id == NO_ID || c_id.to_u64() >= ast.exprs.len() {
+        return false
+    }
+    let .Path { path, turbofish } = ast.exprs[c_id.to_u64()].kind else {
+        return false
+    }
+    let praw = span_str(ast.src, path)
+    if praw != "core::array::from_fn" && praw != "std::array::from_fn" && praw != "array::from_fn" {
+        return false
+    }
+    let len_str = parse_fixed_array_len(target_ty)
+    let elem_ty = seq_elem_ty(target_ty)
+    if len_str.is_empty() && turbofish.len >= 2 && (turbofish.start + 1).to_u64() < ast.id_pool.len() {
+        let t0 = map_rust_type(ast, sema, ast.id_pool[turbofish.start.to_u64()])
+        if !t0.is_empty() && !has_infer_placeholder(t0) {
+            elem_ty = t0
+        }
+        let n_id = ast.id_pool[(turbofish.start + 1).to_u64()]
+        if n_id != NO_ID && n_id.to_u64() < ast.tys.len() {
+            let nraw = span_str(ast.src, ast.tys[n_id.to_u64()].span).trim()
+            if !nraw.is_empty() && nraw != "_" {
+                len_str = nraw
+            }
+        }
+    }
+    if len_str.is_empty() {
+        return false
+    }
+    if elem_ty.is_empty() || has_infer_placeholder(elem_ty) {
+        let ret_el = seq_elem_ty(ctx.current_fn_ret)
+        if !ret_el.is_empty() && !has_infer_placeholder(ret_el) {
+            elem_ty = ret_el
+        }
+    }
+    let cb = ast.id_pool[args.start.to_u64()]
+    let (_, body_id) = unpack_closure1(ast, cb)
+    let v = ctx.fresh_tmp("afn")
+    let iv = ctx.fresh_tmp("afni")
+    let ev = ctx.fresh_tmp("afne")
+    ctx.out.push_str("{\n")
+    ctx.indent += 1
+    if !elem_ty.is_empty() {
+        ctx.push_line("let ${v}: Vec<${elem_ty}> = []")
+    } else {
+        ctx.push_line("let ${v} = []")
+    }
+    ctx.push_line("let ${iv}: u64 = 0")
+    ctx.push_line("while ${iv} < ${len_str} {")
+    ctx.indent += 1
+    if body_id != NO_ID {
+        emit_closure_param_pat(mut ctx, ast, sema, cb, 0, iv)
+        ctx.write_indent()
+        ctx.out.push_str("let ${ev} = ")
+        emit_closure_body_expr(mut ctx, ast, sema, body_id, false)
+        ctx.out.push_byte('\n')
+    } else {
+        ctx.write_indent()
+        ctx.out.push_str("let ${ev} = ")
+        emit_unary_fn_call(mut ctx, ast, sema, cb, iv)
+        ctx.out.push_byte('\n')
+    }
+    ctx.push_line("${v}.push(${ev})")
+    ctx.push_line("${iv} += 1")
+    ctx.indent -= 1
+    ctx.push_line("}")
+    ctx.push_line(v)
+    ctx.indent -= 1
+    ctx.write_indent()
+    ctx.out.push_byte('}')
+    true
+}
+
 pub fn try_emit_iter_chain_typed(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32, target_ty: str) -> bool {
     if expr_id == NO_ID || expr_id.to_u64() >= ast.exprs.len() {
         return false
     }
     let e = ast.exprs[expr_id.to_u64()]
+    if e.kind is .Call { .. } {
+        return try_emit_array_from_fn(mut ctx, ast, sema, expr_id, target_ty)
+    }
     let .MethodCall { receiver, method, turbofish: term_turbofish, args } = e.kind else {
         return false
     }
@@ -803,7 +903,8 @@ priv fn is_iter_terminal(m: str) -> bool {
         "sum" | "product" | "count" | "fold" | "try_fold" | "reduce"
         | "any" | "all" | "find" | "find_map" | "position" | "rposition"
         | "min" | "max" | "min_by_key" | "max_by_key"
-        | "nth" | "last" | "collect" | "partition" | "unzip" | "for_each" => true
+        | "nth" | "last" | "collect" | "partition" | "unzip" | "for_each"
+        | "eq" | "ne" | "cmp" => true
         _ => false
     }
 }
@@ -1208,6 +1309,8 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
     let take_expr = NO_ID
     let has_skip = false
     let skip_expr = NO_ID
+    let has_step = false
+    let step_expr = NO_ID
     let has_chain = false
     let chain_others: Vec<u32> = []
     let has_zip = false
@@ -1224,6 +1327,12 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
             let m = span_str(ast.src, method)
             if m == "enumerate" && args.len == 0 {
                 has_enum = true
+                matched_any = true
+                cur = receiver
+                continue
+            } else if m == "step_by" && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                has_step = true
+                step_expr = ast.id_pool[args.start.to_u64()]
                 matched_any = true
                 cur = receiver
                 continue
@@ -1334,8 +1443,8 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
     if !matched_any || src_expr == NO_ID {
         return false
     }
-    // Only intercept when we actually transform the source or add enumerate/rev/take/skip/chain/zip
-    let needs_special = has_enum || has_rev || has_take || has_skip || has_chain || has_zip || !(src_kind is .Normal)
+    // Only intercept when we actually transform the source or add enumerate/rev/take/skip/step/chain/zip
+    let needs_special = has_enum || has_rev || has_take || has_skip || has_step || has_chain || has_zip || !(src_kind is .Normal)
     if !needs_special || (has_zip && has_rev) || (has_zip && has_chain) {
         return false
     }
@@ -1344,12 +1453,25 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
     let eidx = ctx.fresh_tmp("feidx")
     let skip_var = ctx.fresh_tmp("fskip")
     let taken_var = ctx.fresh_tmp("ftake")
+    let step_val = ctx.fresh_tmp("fstep")
+    let step_idx = ctx.fresh_tmp("fsidx")
     let src_unwrap = unwrap_parens_id(ast, src_expr)
     let src_is_range = (src_kind is .Normal) && src_unwrap != NO_ID && src_unwrap.to_u64() < ast.exprs.len() && ast.exprs[src_unwrap.to_u64()].kind is .Range { .. }
-    let wrap_block = has_enum || has_rev || has_take || has_skip || has_chain || has_zip || src_is_range || (src_kind is .Chunks { .. }) || (src_kind is .Windows { .. }) || (src_kind is .CharIndices) || (src_kind is .SplitWhitespace)
+    // Let try_emit_for_step_by emit its direct O(N/k) stride loop for plain `(a..b).step_by(k)`.
+    if has_step && src_is_range && !has_enum && !has_rev && !has_skip && !has_take && !has_chain && !has_zip {
+        return false
+    }
+    let wrap_block = has_enum || has_rev || has_take || has_skip || has_step || has_chain || has_zip || src_is_range || (src_kind is .Chunks { .. }) || (src_kind is .Windows { .. }) || (src_kind is .CharIndices) || (src_kind is .SplitWhitespace)
     if wrap_block {
         ctx.out.push_str("{\n")
         ctx.indent += 1
+    }
+    if has_step {
+        ctx.write_indent()
+        ctx.out.push_str("let ${step_val}: u64 = ")
+        emit_expr(mut ctx, ast, sema, step_expr)
+        ctx.out.push_byte('\n')
+        ctx.push_line("let ${step_idx}: u64 = 0")
     }
     if has_enum {
         ctx.push_line("let ${eidx}: u64 = 0")
@@ -1677,6 +1799,13 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
             }
             elem = znext
         }
+    }
+
+    if has_step {
+        let fsc = ctx.fresh_tmp("fscur")
+        ctx.push_line("let ${fsc} = ${step_idx}")
+        ctx.push_line("${step_idx} += 1")
+        ctx.push_line("if ${fsc} % ${step_val} != 0 { continue }")
     }
 
     if has_skip {
@@ -2366,6 +2495,54 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         }
         "any" => ctx.push_line("let ${acc} = false")
         "all" => ctx.push_line("let ${acc} = true")
+        "eq" | "ne" | "cmp" => {
+            if chain.terminal == "eq" {
+                ctx.push_line("let ${acc} = true")
+            } else if chain.terminal == "ne" {
+                ctx.push_line("let ${acc} = false")
+            } else {
+                ctx.push_line("let ${acc}: Ordering = Ordering.Equal")
+            }
+            ctx.push_line("let ${acc}_idx: u64 = 0")
+            if chain.term_args.len >= 1 && chain.term_args.start.to_u64() < ast.id_pool.len() {
+                let o_arg = ast.id_pool[chain.term_args.start.to_u64()]
+                let o_id = unwrap_parens_id(ast, o_arg)
+                let o_is_chars = false
+                let o_is_bytes = false
+                let o_recv = NO_ID
+                if o_id != NO_ID && o_id.to_u64() < ast.exprs.len() {
+                    if ast.exprs[o_id.to_u64()].kind is .MethodCall { receiver: cr, method: cm, turbofish: _, args: ca } {
+                        let mname = span_str(ast.src, cm)
+                        if mname == "chars" && ca.len == 0 {
+                            o_is_chars = true
+                            o_recv = cr
+                        } else if mname == "bytes" && ca.len == 0 {
+                            o_is_bytes = true
+                            o_recv = cr
+                        }
+                    }
+                }
+                if o_is_chars {
+                    ctx.push_line("let ${acc}_other: Vec<u32> = []")
+                    ctx.write_indent()
+                    ctx.out.push_str("for _cmch in ")
+                    emit_expr(mut ctx, ast, sema, o_recv)
+                    ctx.out.push_str(".chars() { let _cmchv: u32 = _cmch; ${acc}_other.push(_cmchv) }\n")
+                } else if o_is_bytes {
+                    ctx.write_indent()
+                    ctx.out.push_str("let ${acc}_other = std.bytes.of_str(")
+                    emit_expr(mut ctx, ast, sema, o_recv)
+                    ctx.out.push_str(")\n")
+                } else {
+                    ctx.write_indent()
+                    ctx.out.push_str("let ${acc}_other = ")
+                    emit_iter_source_expr(mut ctx, ast, sema, o_arg)
+                    ctx.out.push_byte('\n')
+                }
+            } else {
+                ctx.push_line("let ${acc}_other = []")
+            }
+        }
         "find" | "find_map" | "reduce" | "min" | "max" | "min_by_key" | "max_by_key" | "nth" | "last" => {
             let el_ty = if chain.terminal != "find_map" {
                 infer_chain_elem_ty(ast, sema, ctx.locals, chain)
@@ -3228,6 +3405,20 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                 ctx.push_line("if ${fmv} is .Some(${fmv_val}) { ${acc} = .Some(${fmv_val}); break }")
             }
         }
+        "eq" => {
+            ctx.push_line("if ${acc}_idx >= ${acc}_other.len() || ${cur_elem} != ${acc}_other[${acc}_idx] { ${acc} = false; break }")
+            ctx.push_line("${acc}_idx += 1")
+        }
+        "ne" => {
+            ctx.push_line("if ${acc}_idx >= ${acc}_other.len() || ${cur_elem} != ${acc}_other[${acc}_idx] { ${acc} = true; break }")
+            ctx.push_line("${acc}_idx += 1")
+        }
+        "cmp" => {
+            ctx.push_line("if ${acc}_idx >= ${acc}_other.len() { ${acc} = Ordering.Greater; break }")
+            ctx.push_line("if ${cur_elem} < ${acc}_other[${acc}_idx] { ${acc} = Ordering.Less; break }")
+            ctx.push_line("if ${cur_elem} > ${acc}_other[${acc}_idx] { ${acc} = Ordering.Greater; break }")
+            ctx.push_line("${acc}_idx += 1")
+        }
         "reduce" => {
             if chain.term_args.len == 1 && chain.term_args.start.to_u64() < ast.id_pool.len() {
                 let cb = ast.id_pool[chain.term_args.start.to_u64()]
@@ -3338,6 +3529,14 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         ctx.push_line("}")
     }
 
+    if chain.terminal == "eq" {
+        ctx.push_line("if ${acc}_idx != ${acc}_other.len() { ${acc} = false }")
+    } else if chain.terminal == "ne" {
+        ctx.push_line("if ${acc}_idx != ${acc}_other.len() { ${acc} = true }")
+    } else if chain.terminal == "cmp" {
+        ctx.push_line("if ${acc} is .Equal && ${acc}_idx < ${acc}_other.len() { ${acc} = Ordering.Less }")
+    }
+
     if chain.terminal == "try_fold" {
         if try_fold_is_result {
             ctx.push_line(try_fold_res_var)
@@ -3421,6 +3620,21 @@ priv fn emit_unary_fn_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, fn_expr
     if fn_expr != NO_ID && fn_expr.to_u64() < ast.exprs.len() {
         if ast.exprs[fn_expr.to_u64()].kind is .Path { path, turbofish: _ } {
             let praw = span_str(ast.src, path)
+            if ctx.local_closures.lookup(praw) is .Some(cid) {
+                let (_, body_id) = unpack_closure1(ast, cid)
+                if body_id != NO_ID {
+                    ctx.out.push_str("{\n")
+                    ctx.indent += 1
+                    emit_closure_param_pat(mut ctx, ast, sema, cid, 0, arg_var)
+                    ctx.write_indent()
+                    emit_closure_body_expr(mut ctx, ast, sema, body_id, false)
+                    ctx.out.push_byte('\n')
+                    ctx.indent -= 1
+                    ctx.write_indent()
+                    ctx.out.push_byte('}')
+                    return
+                }
+            }
             match praw {
                 "Some" | "Option::Some" | "core::option::Option::Some" | "std::option::Option::Some" => {
                     ctx.out.push_str(".Some(")
@@ -3531,6 +3745,22 @@ priv fn emit_binary_fn_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, fn_exp
     if fn_expr != NO_ID && fn_expr.to_u64() < ast.exprs.len() {
         if ast.exprs[fn_expr.to_u64()].kind is .Path { path, turbofish: _ } {
             let praw = span_str(ast.src, path)
+            if ctx.local_closures.lookup(praw) is .Some(cid) {
+                let (_, _, body_id) = unpack_closure2(ast, cid)
+                if body_id != NO_ID {
+                    ctx.out.push_str("{\n")
+                    ctx.indent += 1
+                    emit_closure_param_pat(mut ctx, ast, sema, cid, 0, lhs_var)
+                    emit_closure_param_pat(mut ctx, ast, sema, cid, 1, rhs_var)
+                    ctx.write_indent()
+                    emit_closure_body_expr(mut ctx, ast, sema, body_id, false)
+                    ctx.out.push_byte('\n')
+                    ctx.indent -= 1
+                    ctx.write_indent()
+                    ctx.out.push_byte('}')
+                    return
+                }
+            }
             match praw {
                 "std::cmp::min" | "core::cmp::min" => {
                     ctx.out.push_str("std.num.min(")
@@ -4590,5 +4820,56 @@ test "iter wave19b binary_search_by binary_search macro use alias e2e" {
     assert(!out.code.contains("unsupported macro: safety_assert!"))
     provide { std.sys.Host } {
         check_iter_e2e("wave19b_bsearch_and_macro_alias", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave20b eq ne cmp step_by enum rev array from_fn e2e" {
+    let src = """
+    use core::cmp::Ordering;
+
+    pub fn slices_eq(a: &[i64], b: &[i64]) -> bool {
+        a.iter().copied().eq(b.iter().copied())
+    }
+
+    pub fn slices_ne(a: &[i64], b: &[i64]) -> bool {
+        a.iter().copied().ne(b.iter().copied())
+    }
+
+    pub fn slices_cmp_is_eq(a: &[i64], b: &[i64]) -> bool {
+        a.iter().copied().cmp(b.iter().copied()) == Ordering::Equal
+    }
+
+    pub fn step_enum_and_rev(xs: &[i64], n: usize) -> i64 {
+        let mut s = 0i64;
+        for (i, x) in xs.iter().step_by(2).enumerate() {
+            s += i as i64 + x;
+        }
+        for i in (0..n).rev().step_by(3) {
+            s += i as i64;
+        }
+        for x in xs.iter().rev().step_by(2) {
+            s += x;
+        }
+        s
+    }
+
+    pub fn make_squares() -> Vec<i64> {
+        let arr: Vec<i64> = std::array::from_fn::<i64, 5, _>(|i| (i * i) as i64);
+        arr
+    }
+
+    pub fn count_trailing_pad(input: &[u8], values: &[u8], pad: u8) -> usize {
+        let is_pad = |x: &&u8| values[**x as usize] == pad;
+        input.iter().rev().take_while(is_pad).count()
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(!out.code.contains(".eq("))
+    assert(!out.code.contains(".ne("))
+    assert(!out.code.contains(".cmp("))
+    assert(!out.code.contains(".step_by("))
+    assert(!out.code.contains("from_fn"))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave20b_eq_ne_cmp_step_from_fn", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }
