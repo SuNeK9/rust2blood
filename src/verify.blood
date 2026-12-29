@@ -121,9 +121,23 @@ pub fn sample_byte_slice(index: u64, mut rng: Rng) -> str {
     verify_bytes_str(move buf)
 }
 
+pub fn sample_str(index: u64) -> str {
+    match index % 6 {
+        0 => "\"\""
+        1 => "\"hello\""
+        2 => "\"caf\\u{00e9}\""
+        3 => "\"rust2blood\""
+        4 => "\"a\\nb\\tc\""
+        _ => "\"\\u{2603} snowman\""
+    }
+}
+
 pub fn sample_literal_for(ty: str, index: u64, edges: bool, mut rng: Rng) -> str {
     if ty == "bool" {
         return if index % 2 == 0 { "false" } else { "true" }
+    }
+    if ty == "str" || ty == "&str" {
+        return sample_str(index)
     }
     if ty == "[u8]" || ty == "&[u8]" {
         return sample_byte_slice(index, mut rng)
@@ -180,6 +194,12 @@ priv fn verify_result_suffixes(result_ty: str) -> (str, str) {
     }
     if result_ty.starts_with("f") {
         return (".to_bits()", ".to_bits()")
+    }
+    if result_ty == "u64" {
+        return (" as u64", "")
+    }
+    if result_ty == "i64" {
+        return (" as i64", "")
     }
     ("", "")
 }

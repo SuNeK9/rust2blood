@@ -1814,3 +1814,94 @@ test "e2e issue 37 workspace use as alias across crate super self and grouped im
         assert rep.verified_fns == 1
     }
 }
+
+test "e2e wave 2 single crate path attr nested mod cfg test and sibling dedup" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave2_single_crate_multimod"
+        let in_dir = "${base}/crate"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all("${in_dir}/src/sub") catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[package]\nname = \"multimod\"\nversion = \"0.1.0\"\nedition = \"2021\"\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/lib.rs", "pub mod sub;\n#[path = \"custom_extra.rs\"]\npub mod extra;\npub use self::sub::Kind;\npub const OFFSET: i32 = 10;\npub fn base_val() -> i32 { OFFSET + extra::extra_val() }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn check_base() {\n        assert_eq!(base_val(), 22);\n    }\n}\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/sub/mod.rs", "pub mod leaf;\npub enum Kind { Fast, Slow }\nconst LOCAL_K: i32 = 2;\npub fn sub_val() -> i32 { LOCAL_K + leaf::leaf_val() }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/sub/leaf.rs", "const LOCAL_K: i32 = 5;\npub fn leaf_val() -> i32 { LOCAL_K + 1 }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/custom_extra.rs", "pub const EXTRA_K: i32 = 12;\npub fn extra_val() -> i32 { EXTRA_K }\n") catch { _ => {} }
+
+        let rep = run_workspace("${in_dir}/Cargo.toml", out_dir, WorkspaceOptions {
+            namespace_name: "multimod",
+            check: true,
+            emit_tests: true,
+        }) catch { _ => { assert false; return } }
+        assert rep.total_files == 4
+        let leaf_blood = std.sys.Fs.read_text("${out_dir}/src/sub_leaf.blood") catch { _ => "" }
+        assert leaf_blood.contains("LOCAL_K_sub_leaf")
+        assert rep.check_ok
+    }
+}
+
+test "e2e wave 2 workspace multi-file pub use super const and sibling helper dedup" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave2_ws_multifile"
+        let in_dir = "${base}/in"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all("${in_dir}/core_lib/src") catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[workspace]\nmembers = [\"core_lib\"]\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/core_lib/Cargo.toml", "[package]\nname = \"core_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/core_lib/src/lib.rs", "pub mod a;\npub mod b;\npub use self::a::Mode;\npub const ROOT_OFF: i32 = 3;\npub fn run_all(x: i32) -> i32 { a::compute(x) + b::compute(x) + ROOT_OFF }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/core_lib/src/a.rs", "pub enum Mode { One, Two }\nfn helper(x: i32) -> i32 { x + 1 }\npub fn compute(x: i32) -> i32 { helper(x) * 2 }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/core_lib/src/b.rs", "use super::ROOT_OFF;\nfn helper(x: i32) -> i32 { x + ROOT_OFF }\npub fn compute(x: i32) -> i32 { helper(x) + 4 }\n") catch { _ => {} }
+
+        let rep = run_workspace("${in_dir}/Cargo.toml", out_dir, WorkspaceOptions {
+            namespace_name: "ws_root",
+            check: true,
+        }) catch { _ => { assert false; return } }
+        let b_blood = std.sys.Fs.read_text("${out_dir}/core_lib/src/b.blood") catch { _ => "" }
+        assert b_blood.contains("b_helper(")
+        assert rep.check_ok
+    }
+}
+
+test "workspace extracts #[path] module overrides cleanly" {
+    let src = """
+    pub mod alpha;
+    #[path = "alt/custom_beta.rs"]
+    pub mod beta;
+    #[cfg(test)]
+    mod tests;
+    """
+    let decls = ws_extract_mod_decls_with_paths(src)
+    assert decls.len() == 3
+    assert decls[0].name == "alpha"
+    assert decls[0].path_override == ""
+    assert decls[1].name == "beta"
+    assert decls[1].path_override == "alt/custom_beta.rs"
+    assert decls[2].name == "tests"
+}
+
+test "e2e bridge verify &str param usize return and flattened inline mod" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave2_bridge_str_usize"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        pub mod inner {
+            pub fn hidden_count(data: &[u8]) -> u32 {
+                data.len() as u32
+            }
+        }
+        pub fn excess(s: &str) -> usize {
+            s.len() - s.chars().count()
+        }
+        pub fn byte_sum(s: &str) -> u32 {
+            s.bytes().map(u32::from).sum()
+        }
+        pub fn count_gt2(xs: &[u8]) -> usize {
+            xs.iter().copied().filter(|n| *n > 2).count()
+        }
+        """
+        let src_path = "${base}/text_bytes.rs"
+        let out_dir = "${base}/out"
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir, "--verify", "--count", "8", "--namespace", "txtbytes"])
+        assert rc == 0
+    }
+}

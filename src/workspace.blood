@@ -114,12 +114,46 @@ pub fn ws_strip_rs_ext(name: str) -> str {
     }
 }
 
-pub fn ws_extract_mod_decls(src: str) -> Vec<str> {
-    let out: Vec<str> = []
+pub struct WsModDecl {
+    pub name: str
+    pub path_override: str = ""
+}
+
+priv fn ws_extract_attr_path(line: str) -> str {
+    let t = line.trim()
+    if !t.starts_with("#[path") {
+        return ""
+    }
+    let eq = t.find("=") catch { NotFound { .. } => return "" }
+    let rhs_v: view str = t[(eq + 1)..t.len()]
+    let rhs = rhs_v.trim()
+    if !rhs.starts_with("\"") {
+        return ""
+    }
+    let inner_v: view str = rhs[1..rhs.len()]
+    let q2 = inner_v.find("\"") catch { NotFound { .. } => return "" }
+    let pv: view str = inner_v[0..q2]
+    pv.trim()
+}
+
+pub fn ws_extract_mod_decls_with_paths(src: str) -> Vec<WsModDecl> {
+    let out: Vec<WsModDecl> = []
     let lines = src.lines()
+    let pending_path = ""
+    let pending_cfg_test = false
     for i in 0..lines.len() {
         let trimmed = lines[i].trim()
-        if trimmed.starts_with("//") {
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue
+        }
+        if trimmed.starts_with("#[") {
+            let p = ws_extract_attr_path(trimmed)
+            if p.len() > 0 {
+                pending_path = p
+            }
+            if trimmed.contains("cfg(test)") {
+                pending_cfg_test = true
+            }
             continue
         }
         let tail: str = ""
@@ -136,18 +170,34 @@ pub fn ws_extract_mod_decls(src: str) -> Vec<str> {
             let v: view str = trimmed[4..trimmed.len()]
             tail = v.trim()
         } else {
+            pending_path = ""
+            pending_cfg_test = false
             continue
         }
         if tail.contains("{") {
+            pending_path = ""
+            pending_cfg_test = false
             continue
         }
         if tail.ends_with(";") {
             let name_v: view str = tail[0..tail.len() - 1]
             let mod_name = name_v.trim()
             if mod_name.len() > 0 && bridge_is_valid_id(mod_name) {
-                out.push(mod_name)
+                let _ = pending_cfg_test
+                out.push(WsModDecl { name: mod_name, path_override: pending_path.clone() })
             }
         }
+        pending_path = ""
+        pending_cfg_test = false
+    }
+    out
+}
+
+pub fn ws_extract_mod_decls(src: str) -> Vec<str> {
+    let decls = ws_extract_mod_decls_with_paths(src)
+    let out: Vec<str> = []
+    for i in 0..decls.len() {
+        out.push(decls[i].name.clone())
     }
     out
 }
@@ -210,10 +260,28 @@ pub fn format_workspace_report_json(report: WorkspaceReport) -> str {
 priv fn ws_collect_mod_files(
     dir: str,
     prefix: str,
-    mod_name: str,
+    decl: WsModDecl,
     mut seen: Vec<str>,
     mut out_rel: Vec<str>,
 ) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let mod_name = decl.name
+    if decl.path_override.len() > 0 {
+        let ov = decl.path_override.replace("\\", "/")
+        let ov_rel = if prefix.len() == 0 { ov.clone() } else { "${prefix}/${ov}" }
+        let ov_abs = std.path.join(dir, ov)
+        if (std.sys.Fs.exists(ov_abs)?) && !ws_contains(seen, ov_rel) {
+            seen.push(ov_rel.clone())
+            out_rel.push(ov_rel.clone())
+            let sub_src = std.sys.Fs.read_text(ov_abs)?
+            let sub_mods = ws_extract_mod_decls_with_paths(sub_src)
+            let ov_parent = std.path.parent(ov_abs) catch { NotFound { .. } => dir.clone() }
+            let next_prefix = std.path.parent(ov_rel) catch { NotFound { .. } => "" }
+            for i in 0..sub_mods.len() {
+                ws_collect_mod_files(ov_parent, next_prefix, sub_mods[i], mut seen, mut out_rel)?
+            }
+            return
+        }
+    }
     let direct_rel = if prefix.len() == 0 { "${mod_name}.rs" } else { "${prefix}/${mod_name}.rs" }
     let nested_rel = if prefix.len() == 0 { "${mod_name}/mod.rs" } else { "${prefix}/${mod_name}/mod.rs" }
     let direct_abs = std.path.join(dir, "${mod_name}.rs")
@@ -222,7 +290,7 @@ priv fn ws_collect_mod_files(
         seen.push(direct_rel.clone())
         out_rel.push(direct_rel)
         let sub_src = std.sys.Fs.read_text(direct_abs)?
-        let sub_mods = ws_extract_mod_decls(sub_src)
+        let sub_mods = ws_extract_mod_decls_with_paths(sub_src)
         let sub_dir = std.path.join(dir, mod_name)
         let next_prefix = if prefix.len() == 0 { mod_name.clone() } else { "${prefix}/${mod_name}" }
         for i in 0..sub_mods.len() {
@@ -232,7 +300,7 @@ priv fn ws_collect_mod_files(
         seen.push(nested_rel.clone())
         out_rel.push(nested_rel)
         let sub_src = std.sys.Fs.read_text(nested_abs)?
-        let sub_mods = ws_extract_mod_decls(sub_src)
+        let sub_mods = ws_extract_mod_decls_with_paths(sub_src)
         let sub_dir = std.path.join(dir, mod_name)
         let next_prefix = if prefix.len() == 0 { mod_name.clone() } else { "${prefix}/${mod_name}" }
         for i in 0..sub_mods.len() {
@@ -256,11 +324,20 @@ pub fn ws_discover_rs_files(input_path: str) -> (str, Vec<str>) needs { std.sys.
     let seen: Vec<str> = []
     let rels: Vec<str> = []
     let lib_rs = std.path.join(root_dir, "lib.rs")
+    let main_rs = std.path.join(root_dir, "main.rs")
     if std.sys.Fs.exists(lib_rs)? {
         seen.push("lib.rs")
         rels.push("lib.rs")
         let lib_src = std.sys.Fs.read_text(lib_rs)?
-        let mods = ws_extract_mod_decls(lib_src)
+        let mods = ws_extract_mod_decls_with_paths(lib_src)
+        for i in 0..mods.len() {
+            ws_collect_mod_files(root_dir, "", mods[i], mut seen, mut rels)?
+        }
+    } else if std.sys.Fs.exists(main_rs)? {
+        seen.push("main.rs")
+        rels.push("main.rs")
+        let main_src = std.sys.Fs.read_text(main_rs)?
+        let mods = ws_extract_mod_decls_with_paths(main_src)
         for i in 0..mods.len() {
             ws_collect_mod_files(root_dir, "", mods[i], mut seen, mut rels)?
         }
@@ -305,6 +382,67 @@ priv fn extract_decl_name(after: view str) -> str {
     name.to_owned()
 }
 
+priv fn ws_is_ident_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn ws_rewrite_renamed_refs(line: str, renames: Map<str, str>) -> str {
+    if renames.is_empty() {
+        return line.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(line.len() + 16)
+    let n = line.len()
+    let i: u64 = 0
+    let in_str = false
+    while i < n {
+        let ch = line.byte(i)
+        if in_str {
+            out.push_byte(ch)
+            if ch == '\\' && i + 1 < n {
+                i += 1
+                out.push_byte(line.byte(i))
+            } else if ch == '"' {
+                in_str = false
+            }
+            i += 1
+            continue
+        }
+        if ch == '"' {
+            in_str = true
+            out.push_byte(ch)
+            i += 1
+            continue
+        }
+        if ch == '/' && i + 1 < n && line.byte(i + 1) == '/' {
+            let tail: view str = line[i..n]
+            out.push_str(tail)
+            break
+        }
+        if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' {
+            let prev_dot = i > 0 && line.byte(i - 1) == '.'
+            let j = i + 1
+            while j < n && ws_is_ident_char(line.byte(j)) {
+                j += 1
+            }
+            let tok_v: view str = line[i..j]
+            let tok = tok_v.to_owned()
+            if !prev_dot {
+                if renames.get_view(tok) is .Some(repl) {
+                    out.push_str(repl)
+                    i = j
+                    continue
+                }
+            }
+            out.push_str(tok)
+            i = j
+            continue
+        }
+        out.push_byte(ch)
+        i += 1
+    }
+    ws_bytes_str(move out)
+}
+
 priv fn dedup_workspace_code(
     code: str,
     unit: str,
@@ -312,9 +450,10 @@ priv fn dedup_workspace_code(
     mut seen_types: Set<str>,
     mut seen_consts: Set<str>,
 ) -> str {
-    let out = std.bytes.Bytes.with_capacity(code.len() + 64)
-    let renamed_types = Map.new<str, str>()
     let lines = code.lines()
+    let renamed_types = Map.new<str, str>()
+    let renamed_refs = Map.new<str, str>()
+    let out_lines: Vec<str> = []
     for line in lines {
         let trim = line.trim()
         // Check top-level struct / enum / trait declarations
@@ -346,11 +485,9 @@ priv fn dedup_workspace_code(
                 if idx < line.len() {
                     let pre: view str = line[0..idx]
                     let post: view str = line[(idx + tstr.len())..line.len()]
-                    out.push_str(pre)
-                    out.push_str(renamed)
-                    out.push_str(post)
-                    out.push_byte('\n')
-                    renamed_types.insert(tstr, renamed.clone())
+                    out_lines.push("${pre}${renamed}${post}")
+                    renamed_types.insert(tstr.clone(), renamed.clone())
+                    renamed_refs.insert(tstr, renamed.clone())
                     seen_types.insert(renamed)
                     continue
                 }
@@ -358,8 +495,7 @@ priv fn dedup_workspace_code(
             if !tstr.is_empty() {
                 seen_types.insert(tstr)
             }
-            out.push_str(line)
-            out.push_byte('\n')
+            out_lines.push(line.clone())
             continue
         }
         // Check top-level const declarations
@@ -379,10 +515,8 @@ priv fn dedup_workspace_code(
                 if idx < line.len() {
                     let pre: view str = line[0..idx]
                     let post: view str = line[(idx + cstr.len())..line.len()]
-                    out.push_str(pre)
-                    out.push_str(renamed)
-                    out.push_str(post)
-                    out.push_byte('\n')
+                    out_lines.push("${pre}${renamed}${post}")
+                    renamed_refs.insert(cstr, renamed.clone())
                     seen_consts.insert(renamed)
                     continue
                 }
@@ -390,8 +524,7 @@ priv fn dedup_workspace_code(
             if !cstr.is_empty() {
                 seen_consts.insert(cstr)
             }
-            out.push_str(line)
-            out.push_byte('\n')
+            out_lines.push(line.clone())
             continue
         }
         // Check top-level fn and Owner.method declarations
@@ -433,10 +566,10 @@ priv fn dedup_workspace_code(
                 if idx < updated_line.len() {
                     let pre: view str = updated_line[0..idx]
                     let post: view str = updated_line[(idx + effective.len())..updated_line.len()]
-                    out.push_str(pre)
-                    out.push_str(renamed)
-                    out.push_str(post)
-                    out.push_byte('\n')
+                    out_lines.push("${pre}${renamed}${post}")
+                    if !clean_fn.contains(".") {
+                        renamed_refs.insert(effective, renamed.clone())
+                    }
                     seen_fns.insert(renamed)
                     continue
                 }
@@ -444,11 +577,44 @@ priv fn dedup_workspace_code(
             if !effective.is_empty() {
                 seen_fns.insert(effective)
             }
-            out.push_str(updated_line)
-            out.push_byte('\n')
+            out_lines.push(updated_line)
             continue
         }
-        out.push_str(line)
+        out_lines.push(line.clone())
+    }
+    let out = std.bytes.Bytes.with_capacity(code.len() + 64)
+    let has_renames = !renamed_refs.is_empty()
+    for i in 0..out_lines.len() {
+        let ln = out_lines[i]
+        let lt = ln.trim()
+        let is_decl = lt.starts_with("pub fn ") || lt.starts_with("priv fn ")
+            || lt.starts_with("pub const ") || lt.starts_with("priv const ")
+            || lt.starts_with("pub struct ") || lt.starts_with("priv struct ")
+            || lt.starts_with("pub enum ") || lt.starts_with("priv enum ")
+            || lt.starts_with("pub trait ") || lt.starts_with("priv trait ")
+            || lt.starts_with("pub type ") || lt.starts_with("priv type ")
+        if !has_renames {
+            out.push_str(ln)
+        } else if is_decl {
+            // Only rewrite tokens after the declaration name (types/params/body/value),
+            // never the newly mangled declaration name itself.
+            let colon = ln.find(":") catch { NotFound => ln.len() }
+            let paren = ln.find("(") catch { NotFound => ln.len() }
+            let eq = ln.find("=") catch { NotFound => ln.len() }
+            let cut = colon
+            if paren < cut { cut = paren }
+            if eq < cut { cut = eq }
+            if cut < ln.len() {
+                let head: view str = ln[0..cut]
+                let tail: view str = ln[cut..ln.len()]
+                out.push_str(head)
+                out.push_str(ws_rewrite_renamed_refs(tail.to_owned(), renamed_refs))
+            } else {
+                out.push_str(ln)
+            }
+        } else {
+            out.push_str(ws_rewrite_renamed_refs(ln, renamed_refs))
+        }
         out.push_byte('\n')
     }
     out.to_str() catch { std.Malformed => code.clone() }
@@ -1829,15 +1995,53 @@ priv fn run_single_crate_into(
     let seen_fns = Set.new<str>()
     let seen_types = Set.new<str>()
     let seen_consts = Set.new<str>()
+    // Pre-parse sibling files so single-crate runs index enum variants, prelude imports,
+    // module names, macros, and local defs across all files (including `#[cfg(test)]`).
+    let parsed_asts: Vec<Ast> = []
+    let parsed_semas: Vec<SemaResult> = []
+    let kept_rels: Vec<str> = []
+    let kept_units: Vec<str> = []
     let local_mods: Vec<str> = []
     let lm_seen = Set.new<str>()
+    let empty_ms = Set.new<str>()
+    let tmp_defs = Set.new<str>()
+    let sc_local_defs: Vec<str> = []
+    for ld_i in 0..local_defs.len() {
+        let _ = tmp_defs.insert(local_defs[ld_i].clone())
+        sc_local_defs.push(local_defs[ld_i].clone())
+    }
+    let sc_enum_vars: Vec<str> = []
+    for ev_i in 0..known_enum_variants.len() {
+        sc_enum_vars.push(known_enum_variants[ev_i].clone())
+    }
+    let sc_pre_vars: Vec<str> = []
+    for pv_i in 0..prelude_variants.len() {
+        sc_pre_vars.push(prelude_variants[pv_i].clone())
+    }
+    let sc_pre_imps: Vec<str> = []
+    for pi_i in 0..prelude_imports.len() {
+        sc_pre_imps.push(prelude_imports[pi_i].clone())
+    }
+    let sc_macros = ws_clone_macro_defs(macro_defs)
+    let sc_col_tests: Vec<str> = []
+    let test_seen = Set.new<str>()
+    let col_test_seen = Set.new<str>()
     for ri in 0..rel_files.len() {
-        let rel_f = rel_files[ri]
-        let sl: u64 = 0
-        for ci in 0..rel_f.len() {
-            if rel_f.byte(ci) == '/' { sl = ci + 1 }
+        let rel = rel_files[ri]
+        if !opts.emit_tests && is_test_rs_file(rel) {
+            continue
         }
-        let base_v: view str = rel_f[sl..rel_f.len()]
+        let abs = std.path.join(src_root, rel)
+        let raw_unit = ws_strip_rs_ext(rel.replace("/", "_"))
+        let unit = ws_sanitize_unit_name(raw_unit)
+        let src = std.sys.Fs.read_text(abs)?
+        let ast = parse_rust(move src)
+        let sema = analyze_ast(ast)
+        let sl: u64 = 0
+        for ci in 0..rel.len() {
+            if rel.byte(ci) == '/' { sl = ci + 1 }
+        }
+        let base_v: view str = rel[sl..rel.len()]
         let base = base_v.to_owned()
         if base.ends_with(".rs") && base.len() > 3 {
             let sv: view str = base[0..(base.len() - 3)]
@@ -1847,6 +2051,82 @@ priv fn run_single_crate_into(
                 local_mods.push(stem)
             }
         }
+        for mi in 0..ast.mods.len() {
+            let mnm = escape_blood_ident(span_str(ast.src, ast.mods[mi].name))
+            if !mnm.is_empty() && !lm_seen.contains(mnm) {
+                let _ = lm_seen.insert(mnm.clone())
+                local_mods.push(mnm)
+            }
+        }
+        let file_ev = Map.new<str, Vec<str>>()
+        let file_rx = Map.new<str, str>()
+        let file_gl: Vec<str> = []
+        let is_pre = ws_is_prelude_file(rel)
+        for ii in 0..ast.root_items.len() {
+            let iid = ast.root_items[ii]
+            ws_collect_index_item(ast, iid, empty_ms, pkg_name, mut tmp_defs, mut sc_local_defs, mut file_ev, mut file_rx, mut file_gl)
+            if iid.to_u64() < ast.items.len() {
+                let ik = ast.items[iid.to_u64()].kind
+                if is_pre && ik is .Use(uid) && uid.to_u64() < ast.uses.len() {
+                    let up = span_str(ast.src, ast.uses[uid.to_u64()].path).trim()
+                    if up.starts_with("::") {
+                        let v: view str = up[2..up.len()]
+                        up = v.trim()
+                    }
+                    let sep = up.find("::") catch { NotFound => up.len() }
+                    if sep < up.len() {
+                        let rv: view str = up[0..sep]
+                        let root = rv.trim().replace("-", "_")
+                        let rest_v: view str = up[(sep + 2)..up.len()]
+                        if root == "crate" || root == "self" || root == "super" {
+                            ws_collect_explicit_enum_vars(rest_v.trim(), "", pkg_name, pkg_name, true, mut sc_pre_vars)
+                        }
+                    }
+                } else if ik is .Unsupported(_) {
+                    if parse_macro_rules_def(ast.src, ast.items[iid.to_u64()].span, pkg_name.clone(), false) is .Some(mdef) {
+                        sc_macros.push(mdef)
+                    }
+                }
+            }
+        }
+        for (ek, ev) in file_ev.entries() {
+            let vbuf = std.bytes.Bytes.with_capacity(32)
+            for vi in 0..ev.len() {
+                if vi > 0 { vbuf.push_byte(',') }
+                vbuf.push_str(ev[vi])
+                if is_pre {
+                    let edot = ek.find(".") catch { NotFound => ek.len() }
+                    let short_ev = if edot < ek.len() {
+                        let sv: view str = ek[(edot + 1)..ek.len()]
+                        sv.to_owned()
+                    } else {
+                        ek.clone()
+                    }
+                    sc_pre_vars.push("${ev[vi]}=${short_ev}.${ev[vi]}")
+                }
+            }
+            sc_enum_vars.push("${ek}=${ws_bytes_str(move vbuf)}")
+        }
+        if opts.emit_tests {
+            for fni in 0..ast.fns.len() {
+                let fd = ast.fns[fni]
+                if fd.derives.is_test {
+                    let tnm = span_str(ast.src, fd.name)
+                    if test_seen.contains(tnm) || tmp_defs.contains(tnm) {
+                        if !col_test_seen.contains(tnm) {
+                            let _ = col_test_seen.insert(tnm.clone())
+                            sc_col_tests.push(tnm)
+                        }
+                    } else {
+                        let _ = test_seen.insert(tnm)
+                    }
+                }
+            }
+        }
+        kept_rels.push(rel.clone())
+        kept_units.push(unit)
+        parsed_asts.push(move ast)
+        parsed_semas.push(move sema)
     }
     let crate_t_opts = TranspileOptions {
         namespace_name: pkg_name.clone(),
@@ -1857,36 +2137,30 @@ priv fn run_single_crate_into(
         reexports: reexports.clone(),
         dep_exports: dep_exports.clone(),
         dep_type_aliases: dep_type_aliases.clone(),
-        known_enum_variants: known_enum_variants.clone(),
-        prelude_imports: prelude_imports.clone(),
-        prelude_variants: prelude_variants.clone(),
+        known_enum_variants: sc_enum_vars,
+        prelude_imports: sc_pre_imps,
+        prelude_variants: sc_pre_vars,
         dep_pub_mods: dep_pub_mods.clone(),
-        macro_defs: ws_clone_macro_defs(macro_defs),
+        macro_defs: sc_macros,
         known_trait_assocs: known_trait_assocs.clone(),
         mod_reexports: mod_reexports.clone(),
-        local_defs: local_defs.clone(),
+        local_defs: sc_local_defs,
         local_mods: local_mods,
+        colliding_tests: sc_col_tests,
     }
     let ctx = EmitCtx.new(crate_t_opts)
 
-    for i in 0..rel_files.len() {
-        let rel = rel_files[i]
-        if !opts.emit_tests && is_test_rs_file(rel) {
-            continue
-        }
-        let abs = std.path.join(src_root, rel)
-        let raw_unit = ws_strip_rs_ext(rel.replace("/", "_"))
-        let unit = ws_sanitize_unit_name(raw_unit)
+    for i in 0..kept_rels.len() {
+        let rel = kept_rels[i]
+        let unit = kept_units[i]
         let blood_rel = if file_prefix.is_empty() {
             "src/${unit}.blood"
         } else {
             "${file_prefix}/src/${unit}.blood"
         }
         let blood_abs = std.path.join(out_src, "${unit}.blood")
-        let src = std.sys.Fs.read_text(abs)?
-        let ast = parse_rust(move src)
-        let sema = analyze_ast(ast)
-        let result = transpile_parsed_with_ctx(mut ctx, ast, sema)
+        ctx.opts.unit_name = unit.clone()
+        let result = transpile_parsed_with_ctx(mut ctx, parsed_asts[i], parsed_semas[i])
         ctx.reset_for_file()
         let deduped = dedup_workspace_code(result.code, unit, mut seen_fns, mut seen_types, mut seen_consts)
         std.sys.write_text(blood_abs, deduped)?
@@ -1905,7 +2179,7 @@ priv fn run_single_crate_into(
             ""
         }
         reports.push(WorkspaceFileReport {
-            unit: unit,
+            unit: unit.clone(),
             rel_path: rel.clone(),
             blood_file: blood_rel,
             blood_namespace: pkg_name.clone(),
@@ -1916,7 +2190,7 @@ priv fn run_single_crate_into(
             error: first_err,
         })
     }
-    (rel_files.len(), total_translated, total_blocked)
+    (kept_rels.len(), total_translated, total_blocked)
 }
 
 pub fn run_workspace(

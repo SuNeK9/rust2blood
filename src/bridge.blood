@@ -86,7 +86,7 @@ pub fn is_abi_scalar(ty: str) -> bool {
 }
 
 pub fn is_abi_slice(ty: str) -> bool {
-    ty == "[u8]" || ty == "mut [u8]"
+    ty == "[u8]" || ty == "mut [u8]" || ty == "str"
 }
 
 pub fn is_abi_option(ty: str) -> bool {
@@ -145,6 +145,12 @@ pub fn is_abi_return(ty: str) -> bool {
 
 pub fn parse_abi_return_type(raw: str) -> str {
     let norm = normalize_spaces(raw)
+    if norm == "usize" {
+        return "u64"
+    }
+    if norm == "isize" {
+        return "i64"
+    }
     if is_abi_scalar(norm) {
         return norm
     }
@@ -191,7 +197,7 @@ pub fn abi_to_c_type(ty: str) -> str {
         "u64" => "uint64_t"
         "f32" => "float"
         "f64" => "double"
-        "[u8]" => "const uint8_t *"
+        "[u8]" | "str" => "const uint8_t *"
         "mut [u8]" => "uint8_t *"
         _ => "int64_t"
     }
@@ -201,6 +207,7 @@ pub fn abi_to_rust_type(ty: str) -> str {
     match ty {
         "[u8]" => "&[u8]"
         "mut [u8]" => "&mut [u8]"
+        "str" => "&str"
         _ => ty.clone()
     }
 }
@@ -236,6 +243,7 @@ pub fn abi_to_go_type(ty: str) -> str {
         "f32" => "float32"
         "f64" => "float64"
         "[u8]" | "mut [u8]" => "[]byte"
+        "str" => "string"
         _ => "int64"
     }
 }
@@ -253,7 +261,7 @@ pub fn abi_to_go_ctype(ty: str) -> str {
         "u64" => "uint64_t"
         "f32" => "float"
         "f64" => "double"
-        "[u8]" | "mut [u8]" => "uint8_t"
+        "[u8]" | "mut [u8]" | "str" => "uint8_t"
         _ => "int64_t"
     }
 }
@@ -261,6 +269,7 @@ pub fn abi_to_go_ctype(ty: str) -> str {
 pub fn abi_to_js_type(ty: str) -> str {
     match ty {
         "[u8]" | "mut [u8]" => "Buffer"
+        "str" => "string"
         "i64" | "u64" => "bigint"
         _ => "number"
     }
@@ -463,6 +472,12 @@ pub fn rust_to_abi_type(raw: str) -> str {
         "[u8]"
     } else if norm == "&mut [u8]" {
         "mut [u8]"
+    } else if norm == "&str" || norm == "&'static str" || norm == "str" {
+        "str"
+    } else if norm == "usize" {
+        "u64"
+    } else if norm == "isize" {
+        "i64"
     } else if is_abi_scalar(norm) {
         norm
     } else {
@@ -749,7 +764,7 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
             out.push_str(arg.name)
         }
         out.push_str(": ")
-        if is_mut_slice {
+        if is_mut_slice || (is_export && arg.ty == "str") {
             out.push_str("[u8]")
         } else {
             out.push_str(arg.ty)
@@ -793,8 +808,14 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
             if f.args[i].ty == "mut [u8]" {
                 call_buf.push_str("mut ")
             }
-            call_buf.push_byte('x')
-            call_buf.push_u64(i)
+            if f.args[i].ty == "str" {
+                call_buf.push_str("(std.text.from_utf8_slice(x")
+                call_buf.push_u64(i)
+                call_buf.push_str(") catch { std.Malformed { .. } => \"\" })")
+            } else {
+                call_buf.push_byte('x')
+                call_buf.push_u64(i)
+            }
         }
         call_buf.push_byte(')')
         let call_str = bridge_bytes_str(move call_buf)
@@ -916,7 +937,7 @@ priv fn push_c_proto(mut out: std.bytes.Bytes, f: BridgeFn) {
             }
             let ty = f.args[j].ty
             if is_abi_slice(ty) {
-                if ty == "[u8]" {
+                if ty == "[u8]" || ty == "str" {
                     out.push_str("const ")
                 }
                 out.push_str("uint8_t *x")
@@ -1259,9 +1280,19 @@ priv fn gen_bindings_py(fns: Vec<BridgeFn>) -> str {
                     mut_ids.push("id(x${j})")
                 }
                 init.push_str("c.POINTER(c.c_uint8), c.c_size_t")
-                pcall.push_str("*_bytes(x")
-                pcall.push_u64(j)
-                pcall.push_str(if is_m { ", True)" } else { ", False)" })
+                if ty == "str" {
+                    pcall.push_str("*_bytes(x")
+                    pcall.push_u64(j)
+                    pcall.push_str(".encode(\"utf-8\") if isinstance(x")
+                    pcall.push_u64(j)
+                    pcall.push_str(", str) else x")
+                    pcall.push_u64(j)
+                    pcall.push_str(", False)")
+                } else {
+                    pcall.push_str("*_bytes(x")
+                    pcall.push_u64(j)
+                    pcall.push_str(if is_m { ", True)" } else { ", False)" })
+                }
             } else {
                 let ct = abi_to_ctypes(ty)
                 init.push_str("c.")
@@ -1472,11 +1503,19 @@ priv fn gen_bindings_go(fns: Vec<BridgeFn>) -> str {
                 }
                 seen_names.push(x.clone())
                 seen_tys.push(ty.clone())
-                call.push_str("ptr(")
-                call.push_str(x)
-                call.push_str("), C.size_t(len(")
-                call.push_str(x)
-                call.push_str("))")
+                if ty == "str" {
+                    call.push_str("ptr([]byte(")
+                    call.push_str(x)
+                    call.push_str(")), C.size_t(len(")
+                    call.push_str(x)
+                    call.push_str("))")
+                } else {
+                    call.push_str("ptr(")
+                    call.push_str(x)
+                    call.push_str("), C.size_t(len(")
+                    call.push_str(x)
+                    call.push_str("))")
+                }
             } else {
                 call.push_str("C.")
                 call.push_str(abi_to_go_ctype(ty))
@@ -1599,7 +1638,7 @@ priv fn gen_node_addon_c(fns: Vec<BridgeFn>) -> str {
             let ty = f.args[j].ty
             let js = abi_to_js_type(ty)
             let cty = abi_to_go_ctype(ty)
-            if js == "Buffer" {
+            if js == "Buffer" || js == "string" {
                 out.push_str("    void *x")
                 out.push_u64(j)
                 out.push_str("; size_t l")
@@ -2013,12 +2052,17 @@ pub fn build_bridge_dir(
         std.Malformed { .. } => ""
         std.sys.IoError { .. } => ""
     }
-    let fns = parse_bridge_signatures(port_text, false)?
+    let parsed_fns = parse_bridge_signatures(port_text, false)?
+    let fns: Vec<BridgeFn> = []
     let batch_fns: Vec<str> = []
-    for i in 0..fns.len() {
-        if exports_text.contains("@export(\"ba_${fns[i].name}_batch\")") {
-            batch_fns.push(fns[i].name.clone())
+    Vec.drain_with(move parsed_fns, { move pf =>
+        let nm = pf.name
+        if exports_text.contains("@export(\"ba_${nm}\")") {
+            if exports_text.contains("@export(\"ba_${nm}_batch\")") {
+                batch_fns.push(nm.clone())
+            }
+            fns.push(move pf)
         }
-    }
+    })
     check_generated_header(header_text, fns, batch_fns)?
 }
