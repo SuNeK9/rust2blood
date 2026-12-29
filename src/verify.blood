@@ -289,6 +289,9 @@ priv fn verify_result_suffixes(result_ty: str) -> (str, str) {
     }
     if is_abi_option(result_ty) {
         let inner = abi_option_inner(result_ty)
+        if inner == "str" {
+            return (".map(|v| v.to_string())", "")
+        }
         if inner.starts_with("f") {
             return (".map(|v| v.to_bits())", ".map(|v| v.to_bits())")
         }
@@ -303,7 +306,9 @@ priv fn verify_result_suffixes(result_ty: str) -> (str, str) {
     if is_abi_result(result_ty) {
         let ok_t = abi_result_ok(result_ty)
         let err_t = abi_result_err(result_ty)
-        let ok_map = if ok_t.starts_with("f") {
+        let ok_map = if ok_t == "str" {
+            ".map(|v| v.to_string())"
+        } else if ok_t.starts_with("f") {
             ".map(|v| v.to_bits())"
         } else if ok_t == "u64" {
             ".map(|v| v as u64)"

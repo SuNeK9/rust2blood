@@ -2960,3 +2960,72 @@ test "e2e wave 43b bridge verify numeric result errors and String param" {
         assert go_src.contains("Blood err %v")
     }
 }
+
+test "wave 44b workspace glob members and exclude filtering" {
+    provide { std.sys.Host } {
+        let base = "/tmp/r2b_wave44b_ws_glob"
+        std.sys.Fs.make_dir_all("${base}/crates/alpha/src") catch { _ => {} }
+        std.sys.Fs.make_dir_all("${base}/crates/beta/src") catch { _ => {} }
+        std.sys.Fs.make_dir_all("${base}/crates/skip_me/src") catch { _ => {} }
+        std.sys.Fs.make_dir_all("${base}/examples/demo/src") catch { _ => {} }
+        std.sys.write_text("${base}/Cargo.toml", "[workspace]\nmembers = [\"./crates/*\", \"examples/demo/\"]\nexclude = [\"crates/skip_me\", \"./examples\"]\n") catch { _ => {} }
+        std.sys.write_text("${base}/crates/alpha/Cargo.toml", "[package]\nname = \"alpha\"\n") catch { _ => {} }
+        std.sys.write_text("${base}/crates/alpha/src/lib.rs", "pub fn a() -> i32 { 1 }\n") catch { _ => {} }
+        std.sys.write_text("${base}/crates/beta/Cargo.toml", "[package]\nname = \"beta\"\n") catch { _ => {} }
+        std.sys.write_text("${base}/crates/beta/src/lib.rs", "pub fn b() -> i32 { 2 }\n") catch { _ => {} }
+        std.sys.write_text("${base}/crates/skip_me/Cargo.toml", "[package]\nname = \"skip_me\"\n") catch { _ => {} }
+        std.sys.write_text("${base}/crates/skip_me/src/lib.rs", "pub fn s() -> i32 { 3 }\n") catch { _ => {} }
+        std.sys.write_text("${base}/examples/demo/Cargo.toml", "[package]\nname = \"demo\"\n") catch { _ => {} }
+        std.sys.write_text("${base}/examples/demo/src/main.rs", "fn main() {}\n") catch { _ => {} }
+
+        let ms = ws_discover_workspace_members(base) catch { _ => { assert false; return } }
+        assert ws_contains(ms, "crates/alpha")
+        assert ws_contains(ms, "crates/beta")
+        assert !ws_contains(ms, "crates/skip_me")
+        assert !ws_contains(ms, "examples/demo")
+    }
+}
+
+test "e2e wave 44b bridge verify Option<String> and Result<String, E>" {
+    assert parse_abi_return_type("Option<String>") == "Option<str>"
+    assert parse_abi_return_type("Option<&'static str>") == "Option<str>"
+    assert parse_abi_return_type("Result<String, i32>") == "Result<str, i32>"
+    assert parse_abi_return_type("Result<&'static str, &'static str>") == "Result<str, str>"
+
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave44b_opt_res_str_verify"
+        let src_path = "${base}/opt_res_str.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        pub fn maybe_label(n: i32) -> Option<&'static str> {
+            if n == 0 { None } else if n > 0 { Some("pos") } else { Some("neg") }
+        }
+        pub fn check_label_num(n: i32) -> Result<&'static str, i32> {
+            if n < 0 { Err(n) } else if n == 0 { Ok("zero") } else { Ok("pos") }
+        }
+        pub fn check_label_str(n: i32) -> Result<&'static str, &'static str> {
+            if n < 0 { Err("negative") } else { Ok("ok") }
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir.clone(), "--verify", "--count", "8", "--namespace", "orsmod"])
+        assert rc == 0
+
+        let rs_src = std.sys.Fs.read_text("${out_dir}/bindings.rs") catch { _ => { assert false; return } }
+        assert rs_src.contains("-> Result<Option<String>, i32>")
+        assert rs_src.contains("-> Result<Result<String, i32>, i32>")
+        assert rs_src.contains("-> Result<Result<String, String>, i32>")
+
+        let go_src = std.sys.Fs.read_text("${out_dir}/bindings.go") catch { _ => { assert false; return } }
+        assert go_src.contains("(string,bool,error)")
+        assert go_src.contains("import \"unsafe\"")
+
+        let napi_src = std.sys.Fs.read_text("${out_dir}/node/addon.c") catch { _ => { assert false; return } }
+        assert napi_src.contains("napi_create_string_utf8")
+        assert napi_src.contains("napi_get_null")
+
+        let dts_src = std.sys.Fs.read_text("${out_dir}/node/index.d.ts") catch { _ => { assert false; return } }
+        assert dts_src.contains("): string | null;")
+    }
+}
