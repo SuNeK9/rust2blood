@@ -1300,6 +1300,28 @@ priv fn expr_is_set(ast: Ast, sema: SemaResult, locals: Map<str, str>, expr_id: 
     false
 }
 
+priv fn expr_is_custom_iter(ast: Ast, sema: SemaResult, locals: Map<str, str>, expr_id: u32) -> bool {
+    let ty = strip_generic_args(infer_expr_type(ast, sema, locals, expr_id))
+    if !ty.is_empty() && sema.method_sigs.contains_str("${ty}.next") {
+        return true
+    }
+    let e = unwrap_parens_id(ast, expr_id)
+    if e != NO_ID && e.to_u64() < ast.exprs.len() {
+        if ast.exprs[e.to_u64()].kind is .Call { callee, args: _ } {
+            if callee != NO_ID && callee.to_u64() < ast.exprs.len() && ast.exprs[callee.to_u64()].kind is .Path { path, turbofish: _ } {
+                let full = span_str(ast.src, path)
+                if full.contains("::") {
+                    let owner = strip_generic_args(escape_blood_ident(last_path_segment(strip_path_prefix(full))))
+                    if !owner.is_empty() && sema.method_sigs.contains_str("${owner}.next") {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 priv fn expr_is_option(ast: Ast, sema: SemaResult, locals: Map<str, str>, expr_id: u32) -> bool {
     let ty = infer_expr_type(ast, sema, locals, expr_id)
     if ty.starts_with("Option<") {
@@ -3396,6 +3418,7 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
     let fzip_end_vars: Vec<str> = []
     let fzip_is_range: Vec<bool> = []
     let fzip_is_incl: Vec<bool> = []
+    let fzip_is_iter: Vec<bool> = []
     let zip_rhs_wb_src = NO_ID
     let zip_rhs_wb_idx = ""
     let zip_rhs_wb_var = ""
@@ -3435,6 +3458,7 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
         fzip_end_vars.push("")
         fzip_is_range.push(false)
         fzip_is_incl.push(false)
+        fzip_is_iter.push(false)
     } else if has_zip {
         let zi = zip_others.len()
         while zi > 0 {
@@ -3458,6 +3482,7 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                 fzip_end_vars.push(zev)
                 fzip_is_range.push(true)
                 fzip_is_incl.push(inclusive)
+                fzip_is_iter.push(false)
             } else {
                 let is_other_chars = false
                 let is_other_bytes = false
@@ -3491,12 +3516,14 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                     emit_iter_source_expr(mut ctx, ast, sema, other)
                     ctx.out.push_byte('\n')
                 }
+                let is_cust_it = !is_other_chars && !is_other_bytes && expr_is_custom_iter(ast, sema, ctx.locals, o_id)
                 ctx.push_line("let ${ziv}: u64 = 0")
                 fzip_vars.push(zv)
                 fzip_idx_vars.push(ziv)
                 fzip_end_vars.push(zev)
                 fzip_is_range.push(false)
                 fzip_is_incl.push(false)
+                fzip_is_iter.push(is_cust_it)
             }
         }
     }
@@ -3660,16 +3687,22 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
             let use_slice_mut = is_chunks_mut && src_ty.starts_with("Vec<")
             let single_enum = has_enum && for_stages_rev.len() == 1 && for_stages_rev[0] is .Enumerate
             let zip_chunks_mut = has_zip && !has_enum && !has_rev && for_stages_rev.is_empty() && pat != NO_ID && pat.to_u64() < ast.pats.len() && ast.pats[pat.to_u64()].kind is .Tuple { .. }
+            let zip_chunks_mut_enum = has_zip && single_enum && !has_rev && pat != NO_ID && pat.to_u64() < ast.pats.len() && ast.pats[pat.to_u64()].kind is .Tuple { elems: ze_p } && ze_p.len == 2 && (ze_p.start + 1).to_u64() < ast.id_pool.len() && ast.id_pool[(ze_p.start + 1).to_u64()] != NO_ID && ast.pats[ast.id_pool[(ze_p.start + 1).to_u64()].to_u64()].kind is .Tuple { .. }
             let wb_pat_id = if !has_enum && !has_zip {
                 pat
-            } else if single_enum && pat != NO_ID && pat.to_u64() < ast.pats.len() && ast.pats[pat.to_u64()].kind is .Tuple { elems: e_p } && e_p.len == 2 && (e_p.start + 1).to_u64() < ast.id_pool.len() {
+            } else if single_enum && !has_zip && pat != NO_ID && pat.to_u64() < ast.pats.len() && ast.pats[pat.to_u64()].kind is .Tuple { elems: e_p } && e_p.len == 2 && (e_p.start + 1).to_u64() < ast.id_pool.len() {
                 ast.id_pool[(e_p.start + 1).to_u64()]
             } else if zip_chunks_mut && pat != NO_ID && pat.to_u64() < ast.pats.len() && ast.pats[pat.to_u64()].kind is .Tuple { elems: e_p } && e_p.len == 2 && e_p.start.to_u64() < ast.id_pool.len() {
                 ast.id_pool[e_p.start.to_u64()]
+            } else if zip_chunks_mut_enum && pat != NO_ID && pat.to_u64() < ast.pats.len() && ast.pats[pat.to_u64()].kind is .Tuple { elems: ze_p } && ze_p.len == 2 {
+                let inner_pid = ast.id_pool[(ze_p.start + 1).to_u64()]
+                if ast.pats[inner_pid.to_u64()].kind is .Tuple { elems: ip_e } && ip_e.len == 2 && ip_e.start.to_u64() < ast.id_pool.len() {
+                    ast.id_pool[ip_e.start.to_u64()]
+                } else { NO_ID }
             } else {
                 NO_ID
             }
-            let use_wb_direct = is_chunks_mut && !use_slice_mut && (!has_enum || single_enum) && (!has_zip || zip_chunks_mut) && (!has_pred || single_enum) && wb_pat_id != NO_ID && wb_pat_id.to_u64() < ast.pats.len() && ast.pats[wb_pat_id.to_u64()].kind is .Ident { .. }
+            let use_wb_direct = is_chunks_mut && !use_slice_mut && (!has_enum || single_enum) && (!has_zip || zip_chunks_mut || zip_chunks_mut_enum) && (!has_pred || single_enum) && wb_pat_id != NO_ID && wb_pat_id.to_u64() < ast.pats.len() && ast.pats[wb_pat_id.to_u64()].kind is .Ident { .. }
             let csv = ctx.fresh_tmp("fcsrc")
             let csz = ctx.fresh_tmp("fcsz")
             let civ = ctx.fresh_tmp("fci")
@@ -4334,6 +4367,22 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                     emit_pat(mut ctx, ast, sema, pb)
                     ctx.out.push_str(" = ${ziv}\n")
                     ctx.push_line("${ziv} += 1")
+                } else if fzip_is_iter[0] {
+                    let zval = ctx.fresh_tmp("fzit")
+                    ctx.push_line("let ${zval} = match ${zv}.next() { .Some(_ziv) => _ziv, .None => break }")
+                    ctx.write_indent()
+                    ctx.out.push_str("let ")
+                    emit_pat(mut ctx, ast, sema, p_idx)
+                    ctx.out.push_str(" = ${ev}\n")
+                    ctx.push_line("${ev} += 1")
+                    ctx.write_indent()
+                    ctx.out.push_str("let ")
+                    emit_pat(mut ctx, ast, sema, pa)
+                    ctx.out.push_str(" = ${elem}\n")
+                    ctx.write_indent()
+                    ctx.out.push_str("let ")
+                    emit_pat(mut ctx, ast, sema, pb)
+                    ctx.out.push_str(" = ${zval}\n")
                 } else {
                     ctx.push_line("if ${ziv} >= ${zv}.len() { break }")
                     ctx.write_indent()
@@ -4392,6 +4441,17 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                 ctx.out.push_str(" = ")
                 emit_expr(mut ctx, ast, sema, zip_rhs_wb_src)
                 ctx.out.push_str("[${zip_rhs_wb_idx}]\n")
+            } else if fzip_is_iter[0] {
+                let zval = ctx.fresh_tmp("fzit")
+                ctx.push_line("let ${zval} = match ${zv}.next() { .Some(_ziv) => _ziv, .None => break }")
+                ctx.write_indent()
+                ctx.out.push_str("let ")
+                emit_pat(mut ctx, ast, sema, p0)
+                ctx.out.push_str(" = ${elem}\n")
+                ctx.write_indent()
+                ctx.out.push_str("let ")
+                emit_pat(mut ctx, ast, sema, p1)
+                ctx.out.push_str(" = ${zval}\n")
             } else {
                 ctx.push_line("if ${ziv} >= ${zv}.len() { break }")
                 ctx.write_indent()
@@ -4418,6 +4478,10 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                 ctx.push_line("if !(${ziv} ${cmp} ${zev}) { break }")
                 ctx.push_line("let ${znext} = (${elem}, ${ziv})")
                 ctx.push_line("${ziv} += 1")
+            } else if fzip_is_iter[zi] {
+                let zval = ctx.fresh_tmp("fzit")
+                ctx.push_line("let ${zval} = match ${zv}.next() { .Some(_ziv) => _ziv, .None => break }")
+                ctx.push_line("let ${znext} = (${elem}, ${zval})")
             } else {
                 ctx.push_line("if ${ziv} >= ${zv}.len() { break }")
                 ctx.push_line("let ${znext} = (${elem}, ${zv}[${ziv}])")
@@ -12286,5 +12350,72 @@ test "iter wave71d str matches rmatches neg range matches signed hex bin oct e2e
     assert(!out.code.contains(".rmatch_indices("))
     provide { std.sys.Host } {
         check_iter_e2e("wave71d_strmatch_negrng_shex", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave72d chunks_mut zip enum custom iterator next e2e" {
+    let src = """
+    pub struct CounterIter {
+        pub cur: u8,
+        pub limit: u8,
+    }
+
+    impl CounterIter {
+        pub fn new(limit: u8) -> CounterIter {
+            CounterIter { cur: 0, limit }
+        }
+    }
+
+    impl Iterator for CounterIter {
+        type Item = u8;
+        fn next(&mut self) -> Option<u8> {
+            if self.cur >= self.limit {
+                None
+            } else {
+                let v = self.cur;
+                self.cur += 1;
+                Some(v)
+            }
+        }
+    }
+
+    pub fn fill_chunks_zip(buf: &mut [u8], limit: u8) -> usize {
+        let mut count: usize = 0;
+        for (dst, val) in buf.chunks_mut(2).zip(CounterIter::new(limit)) {
+            for i in 0..dst.len() {
+                dst[i] = val + 1;
+            }
+            count += 1;
+        }
+        count
+    }
+
+    pub fn fill_chunks_zip_enum(buf: &mut [u8], limit: u8) -> usize {
+        let mut acc: usize = 0;
+        for (idx, (dst, val)) in buf.chunks_mut(2).zip(CounterIter::new(limit)).enumerate() {
+            for i in 0..dst.len() {
+                dst[i] = val + (idx as u8) * 10;
+            }
+            acc += idx + 1;
+        }
+        acc
+    }
+
+    #[test]
+    fn test_wave72d_runtime() {
+        let mut b1 = [0u8, 0, 0, 0, 0];
+        let c1 = fill_chunks_zip(&mut b1, 2);
+        assert_eq!(c1, 2);
+        assert_eq!(b1, [1, 1, 2, 2, 0]);
+        let mut b2 = [0u8, 0, 0, 0, 0];
+        let c2 = fill_chunks_zip_enum(&mut b2, 3);
+        assert_eq!(c2, 6);
+        assert_eq!(b2, [0, 0, 11, 11, 22]);
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(out.code.contains(".next()"))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave72d_cmut_zip_enum_iter", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }
