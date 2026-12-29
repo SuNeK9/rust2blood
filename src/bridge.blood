@@ -129,7 +129,7 @@ pub fn abi_result_err(ty: str) -> str {
 }
 
 pub fn is_abi_return(ty: str) -> bool {
-    if is_abi_scalar(ty) {
+    if is_abi_scalar(ty) || ty == "str" {
         return true
     }
     if is_abi_option(ty) {
@@ -143,21 +143,32 @@ pub fn is_abi_return(ty: str) -> bool {
     false
 }
 
-pub fn parse_abi_return_type(raw: str) -> str {
+priv fn normalize_abi_scalar_or_size(raw: str) -> str {
     let norm = normalize_spaces(raw)
     if norm == "usize" {
-        return "u64"
+        "u64"
+    } else if norm == "isize" {
+        "i64"
+    } else if is_abi_scalar(norm) {
+        norm
+    } else {
+        ""
     }
-    if norm == "isize" {
-        return "i64"
+}
+
+pub fn parse_abi_return_type(raw: str) -> str {
+    let norm = normalize_spaces(raw)
+    if norm == "str" || norm == "&'static str" || norm == "&str" || norm == "String" {
+        return "str"
     }
-    if is_abi_scalar(norm) {
-        return norm
+    let sc = normalize_abi_scalar_or_size(norm)
+    if sc.len() > 0 {
+        return sc
     }
     if norm.starts_with("Option<") && norm.ends_with(">") && norm.len() > 8 {
         let inner_v: view str = norm[7..norm.len() - 1]
-        let inner = normalize_spaces(inner_v.to_owned())
-        if is_abi_scalar(inner) {
+        let inner = normalize_abi_scalar_or_size(inner_v.to_owned())
+        if inner.len() > 0 {
             return "Option<${inner}>"
         }
         return ""
@@ -168,13 +179,14 @@ pub fn parse_abi_return_type(raw: str) -> str {
         let comma = inner.find(",") catch { NotFound { .. } => return "" }
         let ok_v: view str = inner[0..comma]
         let err_v: view str = inner[comma + 1..inner.len()]
-        let ok_t = normalize_spaces(ok_v.to_owned())
+        let ok_t = normalize_abi_scalar_or_size(ok_v.to_owned())
         let err_raw = normalize_spaces(err_v.to_owned())
-        if !is_abi_scalar(ok_t) {
+        if ok_t.len() == 0 {
             return ""
         }
-        if is_abi_scalar(err_raw) {
-            return "Result<${ok_t}, ${err_raw}>"
+        let err_sc = normalize_abi_scalar_or_size(err_raw)
+        if err_sc.len() > 0 {
+            return "Result<${ok_t}, ${err_sc}>"
         }
         if err_raw == "str" || err_raw == "&'static str" || err_raw == "&str" || err_raw == "String" {
             return "Result<${ok_t}, str>"
@@ -777,6 +789,11 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
         out.push_str("mut out_val: [")
         out.push_str(abi_option_inner(f.result))
         out.push_str("]) -> u8 {\n    ")
+    } else if is_export && f.result == "str" {
+        if f.args.len() > 0 {
+            out.push_str(", ")
+        }
+        out.push_str("mut out_str: [u8], mut out_str_len: [u64]) -> u8 {\n    ")
     } else if is_export && is_abi_result(f.result) {
         let ok_t = abi_result_ok(f.result)
         let err_t = abi_result_err(f.result)
@@ -826,6 +843,10 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
             out.push_str("match ")
             out.push_str(call_str)
             out.push_str(" {\n        .Some(v) => {\n            if out_val.len() > 0 { out_val[0] = v }\n            1\n        }\n        .None => 0\n    }")
+        } else if f.result == "str" {
+            out.push_str("let _s = ")
+            out.push_str(call_str)
+            out.push_str("\n    let _n = if _s.len() < out_str.len() { _s.len() } else { out_str.len() }\n    for i in 0.._n { out_str[i] = _s.byte(i) }\n    if out_str_len.len() > 0 { out_str_len[0] = _n }\n    1")
         } else if is_abi_result(f.result) {
             let err_t = abi_result_err(f.result)
             out.push_str("match ")
@@ -919,7 +940,7 @@ priv fn gen_port_stub(ns: str, fns: Vec<BridgeFn>) -> str {
 
 priv fn push_c_proto(mut out: std.bytes.Bytes, f: BridgeFn) {
     out.push_str("extern ")
-    if is_abi_option(f.result) || is_abi_result(f.result) {
+    if is_abi_option(f.result) || is_abi_result(f.result) || f.result == "str" {
         out.push_str("uint8_t")
     } else {
         out.push_str(abi_to_c_type(f.result))
@@ -927,7 +948,7 @@ priv fn push_c_proto(mut out: std.bytes.Bytes, f: BridgeFn) {
     out.push_str(" ba_")
     out.push_str(f.name)
     out.push_byte('(')
-    let has_params = f.args.len() > 0 || is_abi_option(f.result) || is_abi_result(f.result)
+    let has_params = f.args.len() > 0 || is_abi_option(f.result) || is_abi_result(f.result) || f.result == "str"
     if !has_params {
         out.push_str("void")
     } else {
@@ -957,6 +978,11 @@ priv fn push_c_proto(mut out: std.bytes.Bytes, f: BridgeFn) {
             }
             out.push_str(abi_to_c_type(abi_option_inner(f.result)))
             out.push_str(" *out_val_ptr, size_t out_val_len")
+        } else if f.result == "str" {
+            if f.args.len() > 0 {
+                out.push_str(", ")
+            }
+            out.push_str("uint8_t *out_str_ptr, size_t out_str_len, uint64_t *out_str_len_ptr, size_t out_str_len_len")
         } else if is_abi_result(f.result) {
             let ok_t = abi_result_ok(f.result)
             let err_t = abi_result_err(f.result)
@@ -1129,6 +1155,32 @@ priv fn gen_bindings_rs(fns: Vec<BridgeFn>, batch_fns: Vec<str>) -> str {
             wrappers.push_str("        let trap = blood_last_trap_code();\n")
             wrappers.push_str("        blood_thread_leave();\n")
             wrappers.push_str("        if trap == 0 { Ok(if tag != 0 { Some(out_val[0]) } else { None }) } else { Err(trap) }\n")
+            wrappers.push_str("    }\n}\n")
+        } else if f.result == "str" {
+            if f.args.len() > 0 {
+                externs.push_str(", ")
+                call_args.push_str(", ")
+            }
+            externs.push_str("out_str: *mut u8, out_str_len: usize, out_str_n: *mut u64, out_str_n_len: usize) -> u8;\n")
+            call_args.push_str("out_str.as_mut_ptr(), out_str.len(), out_str_len.as_mut_ptr(), 1")
+            let call_str = bridge_bytes_str(move call_args)
+            wrappers.push_str(") -> Result<String, i32> {\n")
+            wrappers.push_str("    // SAFETY: slices and out buffers live through the synchronous call.\n")
+            wrappers.push_str("    unsafe {\n")
+            wrappers.push_str("        let status = blood_thread_enter();\n")
+            wrappers.push_str("        if status != 0 { return Err(status); }\n")
+            wrappers.push_str("        let mut out_str = [0u8; 4096];\n")
+            wrappers.push_str("        let mut out_str_len = [0u64; 1];\n")
+            wrappers.push_str("        let _tag = ba_")
+            wrappers.push_str(f.name)
+            wrappers.push_byte('(')
+            wrappers.push_str(call_str)
+            wrappers.push_str(");\n")
+            wrappers.push_str("        let trap = blood_last_trap_code();\n")
+            wrappers.push_str("        blood_thread_leave();\n")
+            wrappers.push_str("        if trap != 0 { return Err(trap); }\n")
+            wrappers.push_str("        let n = (out_str_len[0] as usize).min(out_str.len());\n")
+            wrappers.push_str("        Ok(String::from_utf8_lossy(&out_str[..n]).into_owned())\n")
             wrappers.push_str("    }\n}\n")
         } else if is_abi_result(f.result) {
             let ok_t = abi_result_ok(f.result)
@@ -1347,6 +1399,32 @@ priv fn gen_bindings_py(fns: Vec<BridgeFn>) -> str {
             methods.push_str("            return _out_val[0] if tag else None\n")
             methods.push_str("        finally:\n")
             methods.push_str("            self.lib.blood_thread_leave()\n")
+        } else if f.result == "str" {
+            if f.args.len() > 0 {
+                init.push_str(", ")
+                pcall.push_str(", ")
+            }
+            init.push_str("c.POINTER(c.c_uint8), c.c_size_t, c.POINTER(c.c_uint64), c.c_size_t]\n        self.lib.ba_")
+            init.push_str(f.name)
+            init.push_str(".restype = c.c_uint8\n")
+            pcall.push_str("_out_str, 4096, _out_str_len, 1")
+            let pcall_str = bridge_bytes_str(move pcall)
+            methods.push_str("        _out_str = (c.c_uint8 * 4096)()\n        _out_str_len = (c.c_uint64 * 1)()\n")
+            methods.push_str("        if self.lib.blood_thread_enter() != 0:\n")
+            methods.push_str("            raise RuntimeError(\"Blood thread entry failed\")\n")
+            methods.push_str("        try:\n")
+            methods.push_str("            self.lib.ba_")
+            methods.push_str(f.name)
+            methods.push_byte('(')
+            methods.push_str(pcall_str)
+            methods.push_str(")\n")
+            methods.push_str("            trap = self.lib.blood_last_trap_code()\n")
+            methods.push_str("            if trap:\n")
+            methods.push_str("                raise RuntimeError(f\"Blood trap {trap}\")\n")
+            methods.push_str("            n = min(int(_out_str_len[0]), 4096)\n")
+            methods.push_str("            return bytes(_out_str[:n]).decode(\"utf-8\", errors=\"replace\")\n")
+            methods.push_str("        finally:\n")
+            methods.push_str("            self.lib.blood_thread_leave()\n")
         } else if is_abi_result(f.result) {
             let ok_ct = abi_to_ctypes(abi_result_ok(f.result))
             let err_t = abi_result_err(f.result)
@@ -1446,7 +1524,7 @@ priv fn gen_bindings_go(fns: Vec<BridgeFn>) -> str {
     let has_slices: bool = false
     let has_res_str: bool = false
     for i in 0..fns.len() {
-        if is_abi_result(fns[i].result) && abi_result_err(fns[i].result) == "str" {
+        if fns[i].result == "str" || (is_abi_result(fns[i].result) && abi_result_err(fns[i].result) == "str") {
             has_res_str = true
         }
         for j in 0..fns[i].args.len() {
@@ -1468,9 +1546,10 @@ priv fn gen_bindings_go(fns: Vec<BridgeFn>) -> str {
         let f = fns[i]
         let is_opt = is_abi_option(f.result)
         let is_res = is_abi_result(f.result)
+        let is_str_ret = f.result == "str"
         let val_ty = if is_opt { abi_option_inner(f.result) } else if is_res { abi_result_ok(f.result) } else { f.result.clone() }
         let ret = abi_to_go_type(val_ty)
-        let zero_ret = if val_ty == "bool" { "false" } else { "0" }
+        let zero_ret = if val_ty == "bool" { "false" } else if is_str_ret { "\"\"" } else { "0" }
         out.push_str("\nfunc ")
         out.push_str(capitalize_ascii(f.name))
         out.push_byte('(')
@@ -1561,6 +1640,17 @@ priv fn gen_bindings_go(fns: Vec<BridgeFn>) -> str {
             out.push_str(",false,nil }\n    return ")
             out.push_str(ret)
             out.push_str("(outVal),true,nil\n}\n")
+        } else if is_str_ret {
+            if f.args.len() > 0 { call.push_str(", ") }
+            call.push_str("&outStr[0], 4096, &outStrLen, 1")
+            out.push_str("    var outStr [4096]C.uint8_t\n    var outStrLen C.uint64_t\n")
+            out.push_str("    _=C.ba_")
+            out.push_str(f.name)
+            out.push_byte('(')
+            out.push_str(bridge_bytes_str(move call))
+            out.push_str(")\n    if s:=C.blood_last_trap_code(); s!=0 { return \"\",fmt.Errorf(\"Blood trap %d\",s) }\n")
+            out.push_str("    if outStrLen > 4096 { outStrLen = 4096 }\n")
+            out.push_str("    return C.GoStringN((*C.char)(unsafe.Pointer(&outStr[0])), C.int(outStrLen)),nil\n}\n")
         } else if is_res {
             let err_t = abi_result_err(f.result)
             if f.args.len() > 0 { call.push_str(", ") }
@@ -1774,6 +1864,18 @@ priv fn gen_node_addon_c(fns: Vec<BridgeFn>) -> str {
             out.push_str(");\n    int trap=blood_last_trap_code();\n    blood_thread_leave();\n")
             out.push_str("    if (trap) { napi_throw_error(env,NULL,\"Blood trap\"); return NULL; }\n")
             out.push_str("    if (!tag) { CHECK(napi_get_null(env,&result)==napi_ok); return result; }\n")
+        } else if f.result == "str" {
+            if n > 0 { call.push_str(", ") }
+            call.push_str("str_buf, 4096, &str_len, 1")
+            out.push_str("    uint8_t str_buf[4097]={0}; uint64_t str_len=0;\n")
+            out.push_str("    (void)ba_")
+            out.push_str(f.name)
+            out.push_byte('(')
+            out.push_str(bridge_bytes_str(move call))
+            out.push_str(");\n    int trap=blood_last_trap_code();\n    blood_thread_leave();\n")
+            out.push_str("    if (trap) { napi_throw_error(env,NULL,\"Blood trap\"); return NULL; }\n")
+            out.push_str("    if (str_len > 4096) str_len = 4096;\n")
+            out.push_str("    CHECK(napi_create_string_utf8(env,(const char*)str_buf,(size_t)str_len,&result)==napi_ok);\n    return result;\n}\n")
         } else if is_res {
             let err_t = abi_result_err(f.result)
             if n > 0 { call.push_str(", ") }

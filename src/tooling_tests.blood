@@ -2129,3 +2129,96 @@ test "e2e wave 12c single crate cross-file supertrait associated types" {
         assert rep.check_ok
     }
 }
+
+test "workspace evaluates boolean cfg all any not combinators" {
+    let disabled = Set.new<str>()
+    let _ = disabled.insert("serde")
+    let _ = disabled.insert("frame")
+    assert ws_eval_cfg_expr("all(feature = \"std\", not(target_arch = \"wasm32\"))", disabled)
+    assert !ws_eval_cfg_expr("all(feature = \"std\", feature = \"serde\")", disabled)
+    assert ws_eval_cfg_expr("any(feature = \"serde\", feature = \"std\")", disabled)
+    assert !ws_eval_cfg_expr("any(feature = \"serde\", feature = \"frame\")", disabled)
+    assert ws_eval_cfg_expr("not(feature = \"serde\")", disabled)
+    assert !ws_eval_cfg_expr("target_arch = \"aarch64\"", disabled)
+    assert !ws_eval_cfg_expr("target_os = \"windows\"", disabled)
+
+    let src = """
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub fn keep_linux_std() -> u32 { 1 }
+    #[cfg(all(feature = "serde", not(target_arch = "wasm32")))]
+    pub fn drop_serde() -> u32 { 2 }
+    #[cfg(any(target_arch = "wasm32", target_os = "windows"))]
+    pub fn drop_foreign() -> u32 { 3 }
+    #[cfg(any(feature = "frame", not(feature = "serde")))]
+    pub fn keep_not_serde() -> u32 { 4 }
+    """
+    let out = ws_strip_disabled_features(src, disabled)
+    assert out.contains("keep_linux_std")
+    assert out.contains("keep_not_serde")
+    assert !out.contains("drop_serde")
+    assert !out.contains("drop_foreign")
+}
+
+test "e2e wave 14c workspace member globs exclude and workspace dependencies" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave14c_ws_deps"
+        let in_dir = "${base}/in"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all("${in_dir}/crates/core/src") catch { _ => {} }
+        std.sys.Fs.make_dir_all("${in_dir}/crates/app/src") catch { _ => {} }
+        std.sys.Fs.make_dir_all("${in_dir}/crates/ignored/src") catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/ignored\"]\n[workspace.dependencies]\ncore = { path = \"crates/core\" }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crates/core/Cargo.toml", "[package]\nname = \"core_w14\"\nversion = \"0.1.0\"\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crates/core/src/lib.rs", "pub fn base_n() -> u32 { 40 }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crates/app/Cargo.toml", "[package]\nname = \"app_w14\"\nversion = \"0.1.0\"\n[dependencies]\ncore_w14 = { workspace = true }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crates/app/src/lib.rs", "pub fn answer() -> u32 { core_w14::base_n() + 2 }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crates/ignored/Cargo.toml", "[package]\nname = \"ignored_w14\"\nversion = \"0.1.0\"\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/crates/ignored/src/lib.rs", "pub fn nope() { missing_sym(); }\n") catch { _ => {} }
+
+        let rep = run_workspace("${in_dir}/Cargo.toml", out_dir, WorkspaceOptions {
+            namespace_name: "ws14",
+            check: true,
+        }) catch { _ => { assert false; return } }
+        assert rep.total_files == 2
+        let ws_blood = std.sys.Fs.read_text("${out_dir}/workspace.blood") catch { _ => "" }
+        assert ws_blood.contains("\"core_w14\"")
+        assert ws_blood.contains("\"app_w14\"")
+        assert !ws_blood.contains("ignored_w14")
+        assert rep.check_ok
+    }
+}
+
+test "e2e wave 14c bridge verify Option usize u64 bool Result u64 i64 str and String return" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave14c_bridge_verify"
+        let src_path = "${base}/ext_abi.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        pub fn opt_u64(x: u64) -> Option<u64> {
+            if x > 0 { Some(x + 1) } else { None }
+        }
+        pub fn opt_usize(s: &str) -> Option<usize> {
+            if s.is_empty() { None } else { Some(s.len()) }
+        }
+        pub fn opt_bool(x: i32) -> Option<bool> {
+            if x == 0 { None } else { Some(x > 0) }
+        }
+        pub fn res_u64_str(x: u64) -> Result<u64, &'static str> {
+            if x > 0 { Ok(x * 2) } else { Err("zero") }
+        }
+        pub fn res_i64_str(x: i64) -> Result<i64, &'static str> {
+            if x >= 0 { Ok(x + 5) } else { Err("neg") }
+        }
+        pub fn echo_str(s: &str) -> String {
+            String::from(s)
+        }
+        pub fn static_label(x: i32) -> &'static str {
+            if x >= 0 { "pos" } else { "neg" }
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir, "--verify", "--count", "6", "--namespace", "extabi"])
+        assert rc == 0
+    }
+}

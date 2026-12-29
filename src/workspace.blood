@@ -136,21 +136,130 @@ priv fn ws_extract_attr_path(line: str) -> str {
     pv.trim()
 }
 
-priv fn ws_extract_cfg_feature_name(line: str) -> str {
+priv fn ws_split_cfg_args(inner: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let depth: u64 = 0
+    let in_str = false
+    let start: u64 = 0
+    let n = inner.len()
+    let i: u64 = 0
+    while i < n {
+        let ch = inner.byte(i)
+        if in_str {
+            if ch == '\\' && i + 1 < n { i += 2; continue }
+            if ch == '"' { in_str = false }
+            i += 1
+            continue
+        }
+        if ch == '"' { in_str = true; i += 1; continue }
+        if ch == '(' { depth += 1 }
+        else if ch == ')' && depth > 0 { depth -= 1 }
+        else if ch == ',' && depth == 0 {
+            let pv: view str = inner[start..i]
+            let p = pv.trim()
+            if !p.is_empty() { parts.push(p) }
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < n {
+        let tail_v: view str = inner[start..n]
+        let tail = tail_v.trim()
+        if !tail.is_empty() { parts.push(tail) }
+    }
+    parts
+}
+
+priv fn ws_extract_quoted_rhs(expr: str, key: str) -> str {
+    if !expr.starts_with(key) {
+        return ""
+    }
+    let rhs_v: view str = expr[key.len()..expr.len()]
+    let rhs = rhs_v.trim()
+    if !rhs.starts_with("=") {
+        return ""
+    }
+    let val_v: view str = rhs[1..rhs.len()]
+    let val = val_v.trim()
+    if !val.starts_with("\"") || val.len() < 2 {
+        return ""
+    }
+    let inner_v: view str = val[1..val.len()]
+    let q2 = inner_v.find("\"") catch { NotFound { .. } => return "" }
+    let res_v: view str = inner_v[0..q2]
+    res_v.trim()
+}
+
+pub fn ws_eval_cfg_expr(raw_expr: str, disabled: Set<str>) -> bool {
+    let e = raw_expr.trim()
+    if e.is_empty() {
+        return true
+    }
+    if e.starts_with("not(") && e.ends_with(")") && e.len() > 5 {
+        let inner_v: view str = e[4..(e.len() - 1)]
+        return !ws_eval_cfg_expr(inner_v.to_owned(), disabled)
+    }
+    if e.starts_with("all(") && e.ends_with(")") && e.len() > 5 {
+        let inner_v: view str = e[4..(e.len() - 1)]
+        let args = ws_split_cfg_args(inner_v.to_owned())
+        for i in 0..args.len() {
+            if !ws_eval_cfg_expr(args[i], disabled) {
+                return false
+            }
+        }
+        return true
+    }
+    if e.starts_with("any(") && e.ends_with(")") && e.len() > 5 {
+        let inner_v: view str = e[4..(e.len() - 1)]
+        let args = ws_split_cfg_args(inner_v.to_owned())
+        if args.is_empty() {
+            return false
+        }
+        for i in 0..args.len() {
+            if ws_eval_cfg_expr(args[i], disabled) {
+                return true
+            }
+        }
+        return false
+    }
+    if e.starts_with("feature") {
+        let feat = ws_extract_quoted_rhs(e, "feature")
+        if !feat.is_empty() {
+            return !disabled.contains(feat)
+        }
+    }
+    if e.starts_with("target_arch") {
+        let arch = ws_extract_quoted_rhs(e, "target_arch")
+        if !arch.is_empty() {
+            return arch == "x86_64"
+        }
+    }
+    if e.starts_with("target_os") {
+        let os = ws_extract_quoted_rhs(e, "target_os")
+        if !os.is_empty() {
+            return os == "linux"
+        }
+    }
+    if e == "windows" {
+        return false
+    }
+    if e == "unix" {
+        return true
+    }
+    true
+}
+
+priv fn ws_extract_cfg_inner(line: str) -> str {
     let t = line.trim()
-    if !t.starts_with("#[cfg(") || !t.ends_with(")]") {
+    if !t.starts_with("#[cfg(") || !t.ends_with(")]") || t.len() < 8 {
         return ""
     }
-    let key = "feature = \""
-    let pos = t.find(key) catch { NotFound { .. } => return "" }
-    let rest_v: view str = t[(pos + key.len())..t.len()]
-    let q2 = rest_v.find("\"") catch { NotFound { .. } => return "" }
-    // Ensure this is a simple `#[cfg(feature = "...")]`, not `not(...)` or `any(...)`.
-    if t.contains("not(") || t.contains("any(") {
-        return ""
-    }
-    let fv: view str = rest_v[0..q2]
-    fv.trim()
+    let inner_v: view str = t[6..(t.len() - 2)]
+    inner_v.trim()
+}
+
+priv fn ws_cfg_refs_any_feature(expr: str) -> bool {
+    expr.contains("feature") || expr.contains("target_arch") || expr.contains("target_os") || expr.contains("windows")
 }
 
 pub fn ws_parse_dev_deps(cargo_toml: str) -> Set<str> {
@@ -355,15 +464,25 @@ pub fn ws_parse_unavailable_features(cargo_toml: str, avail_deps: Set<str>) -> S
 }
 
 pub fn ws_strip_disabled_features(src: str, disabled: Set<str>) -> str {
-    if disabled.is_empty() || !src.contains("cfg(feature = \"") {
+    if !src.contains("#[cfg(") {
         return src.clone()
     }
     let lines = src.lines()
     let out = std.bytes.Bytes.with_capacity(src.len())
     let i: u64 = 0
     while i < lines.len() {
-        let feat = ws_extract_cfg_feature_name(lines[i])
-        if !feat.is_empty() && disabled.contains(feat) {
+        let cfg_inner = ws_extract_cfg_inner(lines[i])
+        let drop_item = false
+        if !cfg_inner.is_empty() && ws_cfg_refs_any_feature(cfg_inner) {
+            if !disabled.is_empty() || cfg_inner.contains("target_arch") || cfg_inner.contains("target_os") || cfg_inner.contains("windows") {
+                if !ws_eval_cfg_expr(cfg_inner, disabled) {
+                    // Only drop `not(feature = ...)` when it actually references a disabled or `std`-conflict case,
+                    // and never drop `#[cfg(not(feature = "std"))] extern crate core as std;`.
+                    drop_item = true
+                }
+            }
+        }
+        if drop_item {
             let j = i + 1
             while j < lines.len() {
                 let tj = lines[j].trim()
@@ -1419,25 +1538,67 @@ priv fn ws_parse_cargo_pkg_name(cargo_txt: str) -> str {
     ""
 }
 
-priv fn ws_parse_workspace_members_toml(cargo_txt: str) -> Vec<str> {
+pub fn ws_parse_workspace_deps(cargo_toml: str) -> Map<str, str> {
+    let ws_deps = Map.new<str, str>()
+    let in_ws_deps = false
+    let lines = cargo_toml.lines()
+    for line in lines {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        if t.starts_with("[") && t.ends_with("]") {
+            in_ws_deps = t == "[workspace.dependencies]"
+            continue
+        }
+        if !in_ws_deps { continue }
+        let eq = t.find("=") catch { NotFound { .. } => continue }
+        let lhs_v: view str = t[0..eq]
+        let raw_name = lhs_v.trim().replace("-", "_")
+        if raw_name.is_empty() { continue }
+        let rhs_v: view str = t[(eq + 1)..t.len()]
+        let rhs = rhs_v.trim()
+        let path_val = ""
+        let pkey = "path"
+        let ppos = rhs.find(pkey) catch { NotFound { .. } => rhs.len() }
+        if ppos < rhs.len() {
+            let after_v: view str = rhs[(ppos + pkey.len())..rhs.len()]
+            let after = after_v.trim()
+            if after.starts_with("=") {
+                let av2: view str = after[1..after.len()]
+                let av = av2.trim()
+                if av.starts_with("\"") && av.len() >= 2 {
+                    let inn_v: view str = av[1..av.len()]
+                    let q2 = inn_v.find("\"") catch { NotFound { .. } => inn_v.len() }
+                    if q2 < inn_v.len() {
+                        let pv: view str = inn_v[0..q2]
+                        path_val = pv.trim()
+                    }
+                }
+            }
+        }
+        ws_deps.insert(raw_name, path_val)
+    }
+    ws_deps
+}
+
+priv fn ws_parse_workspace_list_key(cargo_txt: str, key_name: str) -> Vec<str> {
     let out: Vec<str> = []
     let in_ws = false
-    let in_members = false
+    let in_list = false
     let lines = cargo_txt.lines()
     for line in lines {
         let t = line.trim()
-        if t.starts_with("[") && !in_members {
+        if t.starts_with("[") && !in_list {
             in_ws = t == "[workspace]"
             continue
         }
         if !in_ws { continue }
         let scan = ""
-        if !in_members && t.starts_with("members") {
-            let lb = t.find("[") catch { NotFound => continue }
+        if !in_list && t.starts_with(key_name) {
+            let lb = t.find("[") catch { NotFound { .. } => continue }
             let sv: view str = t[(lb + 1)..t.len()]
             scan = sv.to_owned()
-            in_members = true
-        } else if in_members {
+            in_list = true
+        } else if in_list {
             scan = t.clone()
         } else {
             continue
@@ -1447,7 +1608,7 @@ priv fn ws_parse_workspace_members_toml(cargo_txt: str) -> Vec<str> {
         while i < n {
             let ch = scan.byte(i)
             if ch == ']' {
-                in_members = false
+                in_list = false
                 break
             }
             if ch == '"' {
@@ -1469,6 +1630,30 @@ priv fn ws_parse_workspace_members_toml(cargo_txt: str) -> Vec<str> {
     out
 }
 
+priv fn ws_matches_exclude_pattern(rel: str, pat: str) -> bool {
+    if rel == pat {
+        return true
+    }
+    if pat.ends_with("/*") && pat.len() > 2 {
+        let pfx_v: view str = pat[0..(pat.len() - 1)]
+        return rel.starts_with(pfx_v.to_owned())
+    }
+    false
+}
+
+priv fn ws_is_excluded(rel: str, excludes: Vec<str>) -> bool {
+    for i in 0..excludes.len() {
+        if ws_matches_exclude_pattern(rel, excludes[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ws_parse_workspace_members_toml(cargo_txt: str) -> Vec<str> {
+    ws_parse_workspace_list_key(cargo_txt, "members")
+}
+
 priv fn ws_last_path_seg(p: str) -> str {
     let sl: u64 = 0
     for i in 0..p.len() {
@@ -1485,6 +1670,7 @@ priv fn ws_discover_workspace_members(root_dir: str) -> Vec<str> needs { std.sys
     if std.sys.Fs.exists(root_cargo)? {
         let content = std.sys.Fs.read_text(root_cargo)?
         let patterns = ws_parse_workspace_members_toml(content)
+        let excludes = ws_parse_workspace_list_key(content, "exclude")
         for pi in 0..patterns.len() {
             let pat = patterns[pi].clone()
             if pat.ends_with("/*") && pat.len() > 2 {
@@ -1497,6 +1683,7 @@ priv fn ws_discover_workspace_members(root_dir: str) -> Vec<str> needs { std.sys
                         let name = entries[ei].name
                         if name.starts_with(".") || name == "target" { continue }
                         let rel = "${pfx}/${name}"
+                        if ws_is_excluded(rel, excludes) { continue }
                         let sub = std.path.join(root_dir, rel)
                         if std.sys.Fs.exists(std.path.join(sub, "Cargo.toml"))? && std.sys.Fs.exists(std.path.join(sub, "src"))? {
                             if !seen.contains(rel) {
@@ -1507,6 +1694,7 @@ priv fn ws_discover_workspace_members(root_dir: str) -> Vec<str> needs { std.sys
                     }
                 }
             } else {
+                if ws_is_excluded(pat, excludes) { continue }
                 let sub = std.path.join(root_dir, pat)
                 if std.sys.Fs.exists(std.path.join(sub, "Cargo.toml"))? && std.sys.Fs.exists(std.path.join(sub, "src"))? {
                     if !seen.contains(pat) {
@@ -3040,6 +3228,41 @@ pub fn run_workspace(
             member_set.insert(pkg.clone())
             member_pkgs.push(pkg)
             member_raw_deps.push(ws_parse_cargo_deps(cargo_txt))
+        }
+        // Resolve `[workspace.dependencies]` path crates referenced via `{ workspace = true }`
+        let root_cargo_ws = std.path.join(ws_root, "Cargo.toml")
+        if std.sys.Fs.exists(root_cargo_ws)? {
+            let root_txt_ws = std.sys.Fs.read_text(root_cargo_ws)?
+            let ws_dep_paths = ws_parse_workspace_deps(root_txt_ws)
+            if !ws_dep_paths.is_empty() {
+                for i in 0..member_raw_deps.len() {
+                    for di in 0..member_raw_deps[i].len() {
+                        let dname = ws_sanitize_unit_name(member_raw_deps[i][di])
+                        if !member_set.contains(dname) {
+                            if ws_dep_paths.get_view(dname) is .Some(rel_p) {
+                                let rel_p_s = rel_p.to_owned()
+                                if !rel_p_s.is_empty() {
+                                    let dabs = std.path.join(ws_root, rel_p_s)
+                                    let dcargo = std.path.join(dabs, "Cargo.toml")
+                                    let dsrc = std.path.join(dabs, "src")
+                                    if std.sys.Fs.exists(dcargo)? && std.sys.Fs.exists(dsrc)? {
+                                        let dtxt = std.sys.Fs.read_text(dcargo)?
+                                        let dnm = ws_parse_cargo_pkg_name(dtxt)
+                                        let pkg_nm = if !dnm.is_empty() { dnm } else { dname.clone() }
+                                        if !member_set.contains(pkg_nm) {
+                                            members.push(rel_p_s)
+                                            member_abs_paths.push(dabs)
+                                            member_set.insert(pkg_nm.clone())
+                                            member_pkgs.push(pkg_nm)
+                                            member_raw_deps.push(ws_parse_cargo_deps(dtxt))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         // Discover referenced crates from `--vendor <dir>` (up to depth 2 transitive deps).
         if !opts.vendor_dir.is_empty() && std.sys.Fs.exists(opts.vendor_dir)? {

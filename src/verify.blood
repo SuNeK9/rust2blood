@@ -175,22 +175,49 @@ pub fn sample_literal_for(ty: str, index: u64, edges: bool, mut rng: Rng) -> str
 }
 
 priv fn verify_result_suffixes(result_ty: str) -> (str, str) {
+    if result_ty == "str" {
+        return (".to_string()", "")
+    }
     if is_abi_option(result_ty) {
         let inner = abi_option_inner(result_ty)
         if inner.starts_with("f") {
             return (".map(|v| v.to_bits())", ".map(|v| v.to_bits())")
+        }
+        if inner == "u64" {
+            return (".map(|v| v as u64)", "")
+        }
+        if inner == "i64" {
+            return (".map(|v| v as i64)", "")
         }
         return ("", "")
     }
     if is_abi_result(result_ty) {
         let ok_t = abi_result_ok(result_ty)
         let err_t = abi_result_err(result_ty)
-        let ok_map = if ok_t.starts_with("f") { ".map(|v| v.to_bits())" } else { "" }
-        if err_t == "str" {
-            return ("${ok_map}.map_err(|e| e.to_string())", ok_map)
+        let ok_map = if ok_t.starts_with("f") {
+            ".map(|v| v.to_bits())"
+        } else if ok_t == "u64" {
+            ".map(|v| v as u64)"
+        } else if ok_t == "i64" {
+            ".map(|v| v as i64)"
+        } else {
+            ""
         }
-        let err_map = if err_t.starts_with("f") { ".map_err(|e| e.to_bits())" } else { "" }
-        return ("${ok_map}${err_map}", "${ok_map}${err_map}")
+        let bind_ok_map = if ok_t.starts_with("f") { ".map(|v| v.to_bits())" } else { "" }
+        if err_t == "str" {
+            return ("${ok_map}.map_err(|e| e.to_string())", bind_ok_map)
+        }
+        let err_map = if err_t.starts_with("f") {
+            ".map_err(|e| e.to_bits())"
+        } else if err_t == "u64" {
+            ".map_err(|e| e as u64)"
+        } else if err_t == "i64" {
+            ".map_err(|e| e as i64)"
+        } else {
+            ""
+        }
+        let bind_err_map = if err_t.starts_with("f") { ".map_err(|e| e.to_bits())" } else { "" }
+        return ("${ok_map}${err_map}", "${bind_ok_map}${bind_err_map}")
     }
     if result_ty.starts_with("f") {
         return (".to_bits()", ".to_bits()")
