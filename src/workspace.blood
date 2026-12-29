@@ -273,6 +273,9 @@ pub fn ws_eval_cfg_expr(raw_expr: str, disabled: Set<str>) -> bool {
             return fam == "unix"
         }
     }
+    if e == "test" {
+        return !disabled.contains("__r2b_no_tests__")
+    }
     if e == "windows" || e == "miri" || e == "doctest" {
         return false
     }
@@ -806,7 +809,7 @@ pub fn ws_strip_disabled_features(src: str, disabled: Set<str>) -> str {
         let cfg_inner = ws_extract_cfg_inner(cfg_line)
         let drop_item = false
         let has_env = ws_cfg_has_env_pred(cfg_inner)
-        if !cfg_inner.is_empty() && (has_env || (!disabled.is_empty() && ws_cfg_refs_any_feature(cfg_inner))) {
+        if !cfg_inner.is_empty() && (has_env || (disabled.contains("__r2b_no_tests__") && cfg_inner.contains("test")) || (!disabled.is_empty() && ws_cfg_refs_any_feature(cfg_inner))) {
             if !ws_eval_cfg_expr(cfg_inner, disabled) {
                 drop_item = true
             }
@@ -4940,6 +4943,7 @@ priv fn run_single_crate_into(
         let raw_src = std.sys.Fs.read_text(abs)?
         let file_disabled = Set.new<str>()
         for df in disabled_feats.items_view() { let _ = file_disabled.insert(df.clone()) }
+        if !opts.emit_tests { let _ = file_disabled.insert("__r2b_no_tests__") }
         ws_collect_toggled_off_features(raw_src, default_feats, mut file_disabled)
         let src = ws_strip_unavailable_dev_dep_blocks(ws_strip_no_std_cfg_std_io(ws_strip_disabled_features(ws_unwrap_cfg_if_fallback(raw_src), file_disabled), is_no_std_crate), missing_dev_deps)
         let kept_src = src.clone()
@@ -5470,6 +5474,7 @@ pub fn run_workspace(
                 let raw_fsrc = std.sys.Fs.read_text(std.path.join(msrc_root, rel))?
                 let mf_disabled = Set.new<str>()
                 for df in m_disabled_feats.items_view() { let _ = mf_disabled.insert(df.clone()) }
+                if !opts.emit_tests { let _ = mf_disabled.insert("__r2b_no_tests__") }
                 ws_collect_toggled_off_features(raw_fsrc, m_default_feats, mut mf_disabled)
                 let fsrc = ws_strip_unavailable_dev_dep_blocks(ws_strip_no_std_cfg_std_io(ws_strip_disabled_features(ws_unwrap_cfg_if_fallback(raw_fsrc), mf_disabled), m_no_std), m_missing_devs)
                 total_src_bytes += fsrc.len()

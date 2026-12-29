@@ -263,6 +263,33 @@ pub fn sample_literal_for(ty: str, index: u64, edges: bool, mut rng: Rng) -> str
     "${n}${ty}"
 }
 
+priv fn verify_set_arg_exprs(arg: BridgeArg, s: u64, mut rng: Rng) -> (str, str) {
+    let osz = arg.orig_size
+    let rest_v: view str = osz[4..osz.len()]
+    let rest = rest_v.to_owned()
+    let c1 = rest.find(":") catch { NotFound { .. } => 0 }
+    let kind_v: view str = rest[0..c1]
+    let eo_v: view str = rest[(c1 + 1)..rest.len()]
+    let eo = eo_v.to_owned()
+    let ea = normalize_abi_scalar_or_size(eo)
+    let rsty = if kind_v == "bset" { "std::collections::BTreeSet" } else { "std::collections::HashSet" }
+    let n = s % 5
+    let ob = std.bytes.Bytes.with_capacity(64)
+    let bb = std.bytes.Bytes.with_capacity(64)
+    ob.push_str("&${rsty}::from([")
+    bb.push_str("&${rsty}::from([")
+    for k in 0..n {
+        if k > 0 { ob.push_str(", "); bb.push_str(", ") }
+        let lit = sample_literal_for(ea, k + s, false, mut rng)
+        let ol = if eo == "usize" || eo == "isize" { "(${lit}) as ${eo}" } else { lit.clone() }
+        ob.push_str(ol)
+        bb.push_str(lit)
+    }
+    ob.push_str("])")
+    bb.push_str("])")
+    (verify_bytes_str(move ob), verify_bytes_str(move bb))
+}
+
 priv fn verify_map_meta(s: str, prefix_len: u64) -> (str, str, str, str, str) {
     if s.len() <= prefix_len { return ("", "", "", "", "") }
     let rest_v: view str = s[prefix_len..s.len()]
@@ -980,6 +1007,10 @@ priv fn emit_verify_main_body(
                             bind_args.push_str("&mut __bind_a${j}_f${fi}")
                         }
                         orig_args.push_str("&mut __orig_a${j}")
+                    } else if f.args[j].orig_size.starts_with("set:") {
+                        let (oe, be) = verify_set_arg_exprs(f.args[j], s, mut rng)
+                        orig_args.push_str(oe)
+                        bind_args.push_str(be)
                     } else if f.args[j].orig_size.starts_with("map:") {
                         let (oe, be) = verify_map_arg_exprs(f.args[j], s, opts.edges, mut rng)
                         orig_args.push_str(oe)
@@ -1224,6 +1255,16 @@ priv fn emit_verify_main_body(
                         "{ let __t = bindings::${f.name}(${bind_a_str}).unwrap(); ${bb_s} }",
                     )
                 }
+            } else if f.orig_ret.starts_with("set_ret:") {
+                let eo_off = if f.orig_ret.starts_with("set_ret:bset:") { 13 } else { 12 }
+                let eo_v: view str = f.orig_ret[eo_off..f.orig_ret.len()]
+                let eo = eo_v.to_owned()
+                let ea = normalize_abi_scalar_or_size(eo)
+                let om = if eo == "usize" || eo == "isize" { "|v| v as ${ea}" } else { "|v| v" }
+                (
+                    "{ let mut __sv: Vec<_> = (${orig_fn_path}(${orig_a_str})).into_iter().map(${om}).collect(); __sv.sort(); __sv }",
+                    "{ let mut __sv: Vec<_> = (bindings::${f.name}(${bind_a_str}).unwrap()).into_iter().collect(); __sv.sort(); __sv }",
+                )
             } else if f.orig_ret.starts_with("map_ret:") {
                 let (_, _, va, _, vo) = verify_map_meta(f.orig_ret, 8)
                 let v_map_o = if va.starts_with("f") { "v.to_bits()" } else if vo == "usize" || vo == "isize" { "v as ${va}" } else { "v" }
@@ -1515,6 +1556,12 @@ priv fn emit_verify_main_body(
                     let o1 = if sfs[1].orig_ty == "usize" || sfs[1].orig_ty == "isize" { "(${l1}) as ${sfs[1].orig_ty}" } else { l1.clone() }
                     orig_args.push_str("(${o0}, ${o1})")
                     bind_args.push_str("${l0}, ${l1}")
+                    continue
+                }
+                if osz.starts_with("set:") {
+                    let (oe, be) = verify_set_arg_exprs(f.args[j], s, mut rng)
+                    orig_args.push_str(oe)
+                    bind_args.push_str(be)
                     continue
                 }
                 if osz.starts_with("map:") {
@@ -1817,6 +1864,16 @@ priv fn emit_verify_main_body(
                         "{ let __t = bindings::${f.name}(${args_str}).unwrap(); ${bb_s} }",
                     )
                 }
+            } else if f.orig_ret.starts_with("set_ret:") {
+                let eo_off = if f.orig_ret.starts_with("set_ret:bset:") { 13 } else { 12 }
+                let eo_v: view str = f.orig_ret[eo_off..f.orig_ret.len()]
+                let eo = eo_v.to_owned()
+                let ea = normalize_abi_scalar_or_size(eo)
+                let om = if eo == "usize" || eo == "isize" { "|v| v as ${ea}" } else { "|v| v" }
+                (
+                    "{ let mut __sv: Vec<_> = (${orig_fn_path}(${orig_args_str})).into_iter().map(${om}).collect(); __sv.sort(); __sv }",
+                    "{ let mut __sv: Vec<_> = (bindings::${f.name}(${args_str}).unwrap()).into_iter().collect(); __sv.sort(); __sv }",
+                )
             } else if f.orig_ret.starts_with("map_ret:") {
                 let (_, _, va, _, vo) = verify_map_meta(f.orig_ret, 8)
                 let v_map_o = if va.starts_with("f") { "v.to_bits()" } else if vo == "usize" || vo == "isize" { "v as ${va}" } else { "v" }

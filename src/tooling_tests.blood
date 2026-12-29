@@ -4948,3 +4948,79 @@ test "e2e wave 81b bridge verify numeric HashMap and BTreeMap params and returns
         assert dts_src.contains("export function make_map(x0: bigint): Array<[bigint, bigint]>;")
     }
 }
+
+test "wave 82b workspace --no-tests strips cfg(all(test, ...)) modules" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave82b_cfg_all_test"
+        let in_dir = "${base}/pkg"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all("${in_dir}/src") catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[package]\nname = \"cfgalltest\"\nedition = \"2021\"\n[features]\ndefault = [\"alloc\"]\nalloc = []\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/lib.rs", "pub fn prod(x: u64) -> u64 { x.wrapping_add(1) }\n#[cfg(not(test))]\npub fn only_prod() -> u64 { 7 }\n#[cfg(all(test, feature = \"alloc\"))]\nmod test {\n    use quickcheck::Gen;\n    struct B32;\n    #[test]\n    fn bad() { let _ = B32; }\n}\n#[cfg(test)]\nmod unit_tests {\n    #[test]\n    fn also_gone() {}\n}\n") catch { _ => {} }
+        let rep = run_workspace(in_dir, out_dir.clone(), WorkspaceOptions {
+            namespace_name: "cfgalltest",
+            check: true,
+            emit_tests: false,
+        }) catch { _ => { assert false; return } }
+        assert rep.check_ok
+        let lib_blood = std.sys.Fs.read_text("${out_dir}/src/lib.blood") catch { _ => { assert false; return } }
+        assert lib_blood.contains("pub fn prod")
+        assert lib_blood.contains("pub fn only_prod")
+        assert !lib_blood.contains("B32")
+        assert !lib_blood.contains("quickcheck")
+        assert !lib_blood.contains("also_gone")
+    }
+}
+
+test "e2e wave 82b bridge verify numeric HashSet and BTreeSet params and returns" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave82b_sets"
+        let src_path = "${base}/sets.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        use std::collections::{HashSet, BTreeSet};
+        pub fn sum_set(s: &HashSet<u64>) -> u64 {
+            let mut acc = 0u64;
+            for v in s.iter() {
+                acc = acc.wrapping_add(*v);
+            }
+            acc
+        }
+        pub fn sum_bset(s: &BTreeSet<i32>) -> i32 {
+            let mut acc = 0i32;
+            for v in s.iter() {
+                acc = acc.wrapping_add(*v);
+            }
+            acc
+        }
+        pub fn make_set(n: u64) -> HashSet<u64> {
+            let mut s: HashSet<u64> = HashSet::new();
+            for i in 0..(n % 5) {
+                s.insert(i.wrapping_mul(3));
+            }
+            s
+        }
+        pub fn make_bset(n: u64) -> BTreeSet<i32> {
+            let mut s: BTreeSet<i32> = BTreeSet::new();
+            for i in 0..(n % 5) {
+                s.insert(i as i32);
+            }
+            s
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir.clone(), "--verify", "--count", "8", "--namespace", "setsmod"])
+        assert rc == 0
+
+        let rs_src = std.sys.Fs.read_text("${out_dir}/bindings.rs") catch { _ => { assert false; return } }
+        assert rs_src.contains("pub fn sum_set(x0: &std::collections::HashSet<u64>) -> Result<u64, i32>")
+        assert rs_src.contains("pub fn sum_bset(x0: &std::collections::BTreeSet<i32>) -> Result<i32, i32>")
+        assert rs_src.contains("pub fn make_set(x0: u64) -> Result<std::collections::HashSet<u64>, i32>")
+        assert rs_src.contains("pub fn make_bset(x0: u64) -> Result<std::collections::BTreeSet<i32>, i32>")
+
+        let h_src = std.sys.Fs.read_text("${out_dir}/bindings.h") catch { _ => { assert false; return } }
+        assert h_src.contains("const uint64_t *x0_ptr, size_t x0_len")
+        assert h_src.contains("uint64_t *out_vec_ptr, size_t out_vec_len, uint64_t *out_vec_len_ptr, size_t out_vec_len_len")
+    }
+}

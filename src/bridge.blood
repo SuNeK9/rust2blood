@@ -1670,6 +1670,56 @@ priv fn has_map_arg(f: BridgeFn) -> bool {
     false
 }
 
+priv fn parse_numeric_set_ty(raw: str) -> (str, str, str) {
+    let r = normalize_spaces(raw)
+    if r.starts_with("&") && !r.starts_with("&mut") {
+        let imm = bridge_strip_imm_ref(r)
+        if !imm.is_empty() { r = imm }
+    }
+    let kind = ""
+    let inner = ""
+    if r.starts_with("HashSet<") && r.ends_with(">") && r.len() > 9 {
+        kind = "set"
+        inner = r[8..(r.len() - 1)].trim()
+    } else if r.starts_with("BTreeSet<") && r.ends_with(">") && r.len() > 10 {
+        kind = "bset"
+        inner = r[9..(r.len() - 1)].trim()
+    } else if r.starts_with("Set<") && r.ends_with(">") && r.len() > 5 {
+        kind = "set"
+        inner = r[4..(r.len() - 1)].trim()
+    } else if r.starts_with("std.OrderedSet<") && r.ends_with(">") && r.len() > 16 {
+        kind = "bset"
+        inner = r[15..(r.len() - 1)].trim()
+    } else {
+        return ("", "", "")
+    }
+    let e_orig = normalize_spaces(inner)
+    let e_abi = normalize_abi_scalar_or_size(e_orig)
+    if e_abi.is_empty() || e_abi == "f32" || e_abi == "f64" {
+        return ("", "", "")
+    }
+    (kind, e_abi, e_orig)
+}
+
+priv fn parse_set_meta(s: str, prefix_len: u64) -> (str, str, str) {
+    if s.len() <= prefix_len { return ("", "", "") }
+    let rest_v: view str = s[prefix_len..s.len()]
+    let rest = rest_v.to_owned()
+    let c1 = rest.find(":") catch { NotFound { .. } => return ("", "", "") }
+    let kind_v: view str = rest[0..c1]
+    let eo_v: view str = rest[(c1 + 1)..rest.len()]
+    let eo = eo_v.to_owned()
+    (kind_v.to_owned(), normalize_abi_scalar_or_size(eo), eo)
+}
+
+priv fn is_set_arg(arg: BridgeArg) -> bool {
+    arg.orig_size.starts_with("set:")
+}
+
+priv fn is_set_ret(f: BridgeFn) -> bool {
+    f.orig_ret.starts_with("set_ret:")
+}
+
 priv fn is_opt_str_slice_arg(arg: BridgeArg) -> bool {
     arg.orig_size == "opt_slice_str" || arg.orig_size == "opt_slice_string" || arg.orig_size == "opt_vec_str" || arg.orig_size == "opt_vec_string"
 }
@@ -1694,7 +1744,7 @@ priv fn has_mut_vec_str_arg(f: BridgeFn) -> bool {
 
 priv fn has_str_slice_arg(f: BridgeFn) -> bool {
     for j in 0..f.args.len() {
-        if is_str_slice_arg(f.args[j]) || is_opt_str_slice_arg(f.args[j]) || is_mut_vec_str_arg(f.args[j]) || is_map_arg(f.args[j]) {
+        if is_str_slice_arg(f.args[j]) || is_opt_str_slice_arg(f.args[j]) || is_mut_vec_str_arg(f.args[j]) || is_map_arg(f.args[j]) || is_set_arg(f.args[j]) {
             return true
         }
     }
@@ -1703,7 +1753,10 @@ priv fn has_str_slice_arg(f: BridgeFn) -> bool {
 
 priv fn push_rs_str_slice_pack(mut wrappers: std.bytes.Bytes, f: BridgeFn) {
     for mj in 0..f.args.len() {
-        if is_map_arg(f.args[mj]) {
+        if is_set_arg(f.args[mj]) {
+            let (_, e_abi, _) = parse_set_meta(f.args[mj].orig_size, 4)
+            wrappers.push_str("        let x${mj}_sv: Vec<${e_abi}> = x${mj}.iter().copied().collect();\n")
+        } else if is_map_arg(f.args[mj]) {
             let (_, k_abi, v_abi, _, _) = parse_map_meta(f.args[mj].orig_size, 4)
             wrappers.push_str("        let mut x${mj}_keys: Vec<${k_abi}> = Vec::with_capacity(x${mj}.len());\n        let mut x${mj}_vals: Vec<${v_abi}> = Vec::with_capacity(x${mj}.len());\n        for (&_k, &_v) in x${mj}.iter() { x${mj}_keys.push(_k); x${mj}_vals.push(_v); }\n")
         } else if is_str_slice_arg(f.args[mj]) {
@@ -2023,6 +2076,10 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str, enums: Map<str
             for si in 0..sfs.len() { struct_fs.push(sfs[si].clone()) }
             orig_size = "opt_vec_struct:${sname}"
             ty = "Option<[struct:${sname}]>"
+        } else if parse_numeric_set_ty(rnorm).0.len() > 0 {
+            let (sk, ea, eo) = parse_numeric_set_ty(rnorm)
+            orig_size = "set:${sk}:${eo}"
+            ty = "[${ea}]"
         } else if parse_numeric_map_ty(rnorm).0.len() > 0 {
             let (mk, ka, va, ko, vo) = parse_numeric_map_ty(rnorm)
             orig_size = "map:${mk}:${ko}:${vo}"
@@ -2275,6 +2332,10 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str, enums: Map<str
             for si in 0..sfs.len() { struct_fs.push(sfs[si].clone()) }
             orig_size = "opt_vec_struct:${sname}"
             ty = "Option<[struct:${sname}]>"
+        } else if !is_mut && parse_numeric_set_ty(norm).0.len() > 0 {
+            let (sk, ea, eo) = parse_numeric_set_ty(norm)
+            orig_size = "set:${sk}:${eo}"
+            ty = "[${ea}]"
         } else if !is_mut && parse_numeric_map_ty(norm).0.len() > 0 {
             let (mk, ka, va, ko, vo) = parse_numeric_map_ty(norm)
             orig_size = "map:${mk}:${ko}:${vo}"
@@ -2568,6 +2629,10 @@ priv fn parse_pub_fn_line_impl(line: str, is_rust: bool, enums: Map<str, Vec<str
     if ret_norm == "()" {
         orig_ret = "unit"
         ret_ty = "u8"
+    } else if parse_numeric_set_ty(ret_norm).0.len() > 0 {
+        let (sk, ea, eo) = parse_numeric_set_ty(ret_norm)
+        orig_ret = "set_ret:${sk}:${eo}"
+        ret_ty = "Vec<${ea}>"
     } else if parse_numeric_map_ty(ret_norm).0.len() > 0 {
         let (mk, ka, va, ko, vo) = parse_numeric_map_ty(ret_norm)
         orig_ret = "map_ret:${mk}:${ko}:${vo}"
@@ -3233,6 +3298,8 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
                 call_buf.push_str("(if x${i}_has != 0 { Option.Some((x${i}_f0, x${i}_f1, x${i}_f2)) } else { Option.None })")
             } else if f.args[i].orig_size == "opt_tuple2" && f.args[i].struct_fields.len() == 2 {
                 call_buf.push_str("(if x${i}_has != 0 { Option.Some((x${i}_f0, x${i}_f1)) } else { Option.None })")
+            } else if is_set_arg(f.args[i]) {
+                call_buf.push_str("_st${i}")
             } else if is_map_arg(f.args[i]) {
                 call_buf.push_str("_mp${i}")
             } else if is_mut_vec_str_arg(f.args[i]) {
@@ -3326,7 +3393,10 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
         }
         if has_ms {
             for mi in 0..f.args.len() {
-                if is_map_arg(f.args[mi]) {
+                if is_set_arg(f.args[mi]) {
+                    let (_, ea, _) = parse_set_meta(f.args[mi].orig_size, 4)
+                    out.push_str("let _st${mi}: Set<${ea}> = Set.new()\n    for _si${mi} in 0..x${mi}.len() { let _ = _st${mi}.insert(x${mi}[_si${mi}]) }\n    ")
+                } else if is_map_arg(f.args[mi]) {
                     let (mk, ka, va, _, _) = parse_map_meta(f.args[mi].orig_size, 4)
                     let mty = if mk == "btree" { "std.OrderedMap" } else { "Map" }
                     out.push_str("let _mp${mi}: ${mty}<${ka}, ${va}> = ${mty}.new()\n    let _mn${mi} = if x${mi}_keys.len() < x${mi}_vals.len() { x${mi}_keys.len() } else { x${mi}_vals.len() }\n    for _mi${mi} in 0.._mn${mi} { _mp${mi}.insert(x${mi}_keys[_mi${mi}], x${mi}_vals[_mi${mi}]) }\n    ")
@@ -3503,6 +3573,8 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
                 }
                 out.push_str("    1")
             }
+        } else if is_set_ret(f) {
+            out.push_str("let _st = ${call_str}\n    let _n: u64 = 0\n    for _sv in _st.items() {\n        if _n >= out_vec.len() { break }\n        out_vec[_n] = _sv\n        _n += 1\n    }\n    if out_vec_len.len() > 0 { out_vec_len[0] = _n }\n    1")
         } else if is_map_ret(f) {
             out.push_str("let _mp = ${call_str}\n    let _n: u64 = 0\n    for _me in _mp.entries() {\n        let (_mk, _mv) = _me\n        if _n >= out_keys.len() || _n >= out_vals.len() { break }\n        out_keys[_n] = _mk\n        out_vals[_n] = _mv\n        _n += 1\n    }\n    if out_len.len() > 0 { out_len[0] = _n }\n    1")
         } else if is_vec_str_ret(f) {
@@ -4124,6 +4196,14 @@ priv fn gen_bindings_rs(fns: Vec<BridgeFn>, batch_fns: Vec<str>) -> str {
                 call_args.push_str("x${j}.as_ptr(), x${j}.len(), x${j}_out.as_mut_ptr(), x${j}_out.len(), x${j}_out_len.as_mut_ptr(), 1")
                 continue
             }
+            if is_set_arg(f.args[j]) {
+                let (sk, ea, _) = parse_set_meta(f.args[j].orig_size, 4)
+                let rsty = if sk == "bset" { "std::collections::BTreeSet" } else { "std::collections::HashSet" }
+                externs.push_str("x${j}: *const ${ea}, x${j}_len: usize")
+                wrappers.push_str("x${j}: &${rsty}<${ea}>")
+                call_args.push_str("x${j}_sv.as_ptr(), x${j}_sv.len()")
+                continue
+            }
             if is_map_arg(f.args[j]) {
                 let (mk, ka, va, _, _) = parse_map_meta(f.args[j].orig_size, 4)
                 let rmty = if mk == "btree" { "std::collections::BTreeMap" } else { "std::collections::HashMap" }
@@ -4467,6 +4547,17 @@ priv fn gen_bindings_rs(fns: Vec<BridgeFn>, batch_fns: Vec<str>) -> str {
             } else {
                 wrappers.push_str("        Ok(${ok_str})\n    }\n}\n")
             }
+        } else if is_set_ret(f) {
+            let (sk, ea, _) = parse_set_meta(f.orig_ret, 8)
+            let rsty = if sk == "bset" { "std::collections::BTreeSet" } else { "std::collections::HashSet" }
+            if f.args.len() > 0 { externs.push_str(", "); call_args.push_str(", ") }
+            externs.push_str("out_vec: *mut ${ea}, out_vec_len: usize, out_vec_n: *mut u64, out_vec_n_len: usize")
+            call_args.push_str("out_vec.as_mut_ptr(), out_vec.len(), out_vec_len.as_mut_ptr(), 1")
+            externs.push_str(") -> u8;\n")
+            let call_str = bridge_bytes_str(move call_args)
+            wrappers.push_str(") -> Result<${rsty}<${ea}>, i32> {\n    // SAFETY: out buffers live through the synchronous call.\n    unsafe {\n        let status = blood_thread_enter();\n        if status != 0 { return Err(status); }\n")
+            if has_str_slice_arg(f) { push_rs_str_slice_pack(mut wrappers, f) }
+            wrappers.push_str("        let mut out_vec = vec![<${ea} as Default>::default(); 1024];\n        let mut out_vec_len = [0u64; 1];\n        let _tag = ba_${f.name}(${call_str});\n        let trap = blood_last_trap_code();\n        blood_thread_leave();\n        if trap != 0 { return Err(trap); }\n        let _n = (out_vec_len[0] as usize).min(1024);\n        out_vec[.._n].sort();\n        Ok(out_vec[.._n].iter().copied().collect())\n    }\n}\n")
         } else if is_map_ret(f) {
             let (mk, ka, va, _, _) = parse_map_meta(f.orig_ret, 8)
             let rmty = if mk == "btree" { "std::collections::BTreeMap" } else { "std::collections::HashMap" }
