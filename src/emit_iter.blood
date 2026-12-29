@@ -108,6 +108,13 @@ pub fn try_emit_iter_chain_typed(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, e
     if !is_iter_terminal(term) {
         return false
     }
+    if term == "collect" && term_turbofish.len == 1 && term_turbofish.start.to_u64() < ast.id_pool.len() {
+        let tid = ast.id_pool[term_turbofish.start.to_u64()]
+        let mapped = map_rust_type(ast, sema, tid)
+        if !mapped.is_empty() && mapped != "_" && !mapped.starts_with("Vec<") && !mapped.starts_with("Set<") && !mapped.starts_with("Map<") && mapped != "str" && mapped != "Vec" && mapped != "Set" && mapped != "Map" {
+            return false
+        }
+    }
     let (found_source, source_expr, src_kind, stages) = collect_iter_chain(ast, receiver)
     if !found_source || source_expr == NO_ID {
         return false
@@ -378,6 +385,11 @@ priv fn range_elem_ty_annot(ast: Ast, ctx: EmitCtx, lo: u32, hi: u32, chain: Ite
         match ctx.current_fn_ret {
             "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" => return ": ${ctx.current_fn_ret}"
             _ => {}
+        }
+    }
+    if chain.terminal == "collect" {
+        if chain.target_ty.is_empty() || has_infer_placeholder(chain.target_ty) {
+            return if lo_neg { ": i64" } else { ": i32" }
         }
     }
     ""
@@ -3285,4 +3297,15 @@ test "iter wave8a stored chunks_exact let remainder and for loop" {
     assert(found_for)
     assert(out.contains("chunk_iter.len() % _cesize"))
     assert(out.contains("chunk_iter[_ceidx"))
+}
+
+test "iter wave9c custom FromIterator collect bails cleanly and untyped range collect defaults" {
+    let src = """
+    pub fn collect_custom(xs: &[i32]) -> i32 {
+        let _uf = (0..10).collect::<UnionFind<_>>();
+        xs.len() as i32
+    }
+    """
+    let out = transpile_source(src, iter_test_opts())
+    assert(out.code.contains(".collect("))
 }
