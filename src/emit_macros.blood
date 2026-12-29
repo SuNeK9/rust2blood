@@ -1810,7 +1810,7 @@ priv fn split_fmt_target_spec(inner: str) -> (str, str) {
     (inner.trim(), "")
 }
 
-priv fn format_named_captures_to_blood(sema: SemaResult, locals: Map<str, str>, fmt_raw: str) -> str {
+priv fn format_named_captures_to_blood(ast: Ast, sema: SemaResult, locals: Map<str, str>, fmt_raw: str) -> str {
     if !fmt_raw.contains("{") {
         return fmt_raw.clone()
     }
@@ -1859,7 +1859,7 @@ priv fn format_named_captures_to_blood(sema: SemaResult, locals: Map<str, str>, 
                 let (target, spec) = split_fmt_target_spec(inner_v.to_owned())
                 if is_fmt_ident(target) {
                     let t_ty = if locals.get_view(target) is .Some(tv) { tv.to_owned() } else { "" }
-                    let rendered = format_with_rust_spec(sema, target, t_ty, spec)
+                    let rendered = format_with_rust_spec(ast, sema, target, t_ty, spec)
                     out.push_str("$${")
                     out.push_str(rendered)
                     out.push_byte('}')
@@ -1877,14 +1877,14 @@ priv fn format_named_captures_to_blood(sema: SemaResult, locals: Map<str, str>, 
     out.to_str() catch { std.Malformed => fmt_raw.clone() }
 }
 
-priv fn format_debug_push(sema: SemaResult, builder: str, arg_expr: str, arg_ty: str, depth: u64) -> str {
+priv fn format_debug_push(ast: Ast, sema: SemaResult, builder: str, arg_expr: str, arg_ty: str, depth: u64) -> str {
     let t = arg_ty.trim()
     if depth <= 4 {
         if t.starts_with("Option<") && t.ends_with(">") {
             let iv: view str = t[7..(t.len() - 1)]
             let inner_s = iv.to_owned().trim()
             let dv = "_dv${depth}"
-            let body = format_debug_push(sema, builder, dv, inner_s, depth + 1)
+            let body = format_debug_push(ast, sema, builder, dv, inner_s, depth + 1)
             return "match ${arg_expr} { .Some(${dv}) => { ${builder}.push_str(\"Some(\"); ${body}; ${builder}.push_byte(')') }, .None => ${builder}.push_str(\"None\") }"
         }
         if t.starts_with("Result<") && t.ends_with(">") {
@@ -1906,8 +1906,8 @@ priv fn format_debug_push(sema: SemaResult, builder: str, arg_expr: str, arg_ty:
             if !ok_ty.is_empty() && !err_ty.is_empty() {
                 let dv = "_dv${depth}"
                 let de = "_de${depth}"
-                let ok_b = format_debug_push(sema, builder, dv, ok_ty, depth + 1)
-                let er_b = format_debug_push(sema, builder, de, err_ty, depth + 1)
+                let ok_b = format_debug_push(ast, sema, builder, dv, ok_ty, depth + 1)
+                let er_b = format_debug_push(ast, sema, builder, de, err_ty, depth + 1)
                 return "match ${arg_expr} { .Ok(${dv}) => { ${builder}.push_str(\"Ok(\"); ${ok_b}; ${builder}.push_byte(')') }, .Err(${de}) => { ${builder}.push_str(\"Err(\"); ${er_b}; ${builder}.push_byte(')') } }"
             }
         }
@@ -1921,7 +1921,7 @@ priv fn format_debug_push(sema: SemaResult, builder: str, arg_expr: str, arg_ty:
             }
             let ev = "_de${depth}"
             let ivar = "_di${depth}"
-            let body = format_debug_push(sema, builder, ev, inner_s, depth + 1)
+            let body = format_debug_push(ast, sema, builder, ev, inner_s, depth + 1)
             return "${builder}.push_byte('['); let ${ivar}: u64 = 0; for ${ev} in ${arg_expr} { if ${ivar} > 0 { ${builder}.push_str(\", \") }; ${body}; ${ivar} += 1 }; ${builder}.push_byte(']')"
         }
         if t.starts_with("(") && t.ends_with(")") && t != "()" {
@@ -1941,7 +1941,7 @@ priv fn format_debug_push(sema: SemaResult, builder: str, arg_expr: str, arg_ty:
                 for pi in 0..parts.len() {
                     if pi > 0 { out.push_str("; ${builder}.push_str(\", \")") }
                     out.push_str("; ")
-                    out.push_str(format_debug_push(sema, builder, bnames[pi], parts[pi].trim(), depth + 1))
+                    out.push_str(format_debug_push(ast, sema, builder, bnames[pi], parts[pi].trim(), depth + 1))
                 }
                 out.push_str("; ${builder}.push_byte(')')")
                 return out.to_str() catch { std.Malformed => "${builder}.push_str(\"$${${arg_expr}}\")" }
@@ -1965,7 +1965,7 @@ priv fn format_debug_push(sema: SemaResult, builder: str, arg_expr: str, arg_ty:
                     let fname = si.fields[fi]
                     let fty = if fi < si.field_types.len() { si.field_types[fi] } else { "" }
                     out.push_str("; ")
-                    out.push_str(format_debug_push(sema, builder, "${dv}.${fname}", fty, depth + 1))
+                    out.push_str(format_debug_push(ast, sema, builder, "${dv}.${fname}", fty, depth + 1))
                 }
                 out.push_str("; ${builder}.push_byte(')')")
             } else {
@@ -1975,17 +1975,85 @@ priv fn format_debug_push(sema: SemaResult, builder: str, arg_expr: str, arg_ty:
                     let fname = si.fields[fi]
                     let fty = if fi < si.field_types.len() { si.field_types[fi] } else { "" }
                     out.push_str("; ${builder}.push_str(\"${fname}: \"); ")
-                    out.push_str(format_debug_push(sema, builder, "${dv}.${fname}", fty, depth + 1))
+                    out.push_str(format_debug_push(ast, sema, builder, "${dv}.${fname}", fty, depth + 1))
                 }
                 out.push_str("; ${builder}.push_str(\" }\")")
             }
             return out.to_str() catch { std.Malformed => "${builder}.push_str(\"$${${arg_expr}}\")" }
         }
+        if sema.enums.contains_str(sbase) {
+            for ei in 0..ast.enums.len() {
+                let ed = ast.enums[ei]
+                if escape_blood_ident(span_str(ast.src, ed.name)) == sbase {
+                    let out = std.bytes.Bytes.with_capacity(128)
+                    out.push_str("match ${arg_expr} { ")
+                    for vi in 0..ed.variants.len {
+                        let vidx = (ed.variants.start + vi).to_u64()
+                        if vidx >= ast.id_pool.len() { continue }
+                        let vid = ast.id_pool[vidx]
+                        if vid == NO_ID || vid.to_u64() >= ast.variants.len() { continue }
+                        let vd = ast.variants[vid.to_u64()]
+                        let vname = escape_blood_ident(span_str(ast.src, vd.name))
+                        if vi > 0 { out.push_str(", ") }
+                        match vd.shape {
+                            .Unit => {
+                                out.push_str(".${vname} => ${builder}.push_str(\"${vname}\")")
+                            }
+                            .Tuple { tys } => {
+                                out.push_str(".${vname}(")
+                                for ti in 0..tys.len {
+                                    if ti > 0 { out.push_str(", ") }
+                                    out.push_str("_ev${depth}_${ti}")
+                                }
+                                out.push_str(") => { ${builder}.push_str(\"${vname}(\")")
+                                for ti in 0..tys.len {
+                                    if ti > 0 { out.push_str("; ${builder}.push_str(\", \")") }
+                                    let tidx = (tys.start + ti).to_u64()
+                                    let fty = if tidx < ast.id_pool.len() { map_rust_type(ast, sema, ast.id_pool[tidx]) } else { "" }
+                                    out.push_str("; ")
+                                    out.push_str(format_debug_push(ast, sema, builder, "_ev${depth}_${ti}", fty, depth + 1))
+                                }
+                                out.push_str("; ${builder}.push_byte(')') }")
+                            }
+                            .Struct { fields } => {
+                                out.push_str(".${vname} { ")
+                                for fi in 0..fields.len {
+                                    let fidx = (fields.start + fi).to_u64()
+                                    if fidx >= ast.id_pool.len() { continue }
+                                    let fid = ast.id_pool[fidx]
+                                    if fid == NO_ID || fid.to_u64() >= ast.fields.len() { continue }
+                                    let fd = ast.fields[fid.to_u64()]
+                                    let fname = escape_blood_ident(span_str(ast.src, fd.name))
+                                    if fi > 0 { out.push_str(", ") }
+                                    out.push_str("${fname}: _ef${depth}_${fi}")
+                                }
+                                out.push_str(" } => { ${builder}.push_str(\"${vname} { \")")
+                                for fi in 0..fields.len {
+                                    let fidx = (fields.start + fi).to_u64()
+                                    if fidx >= ast.id_pool.len() { continue }
+                                    let fid = ast.id_pool[fidx]
+                                    if fid == NO_ID || fid.to_u64() >= ast.fields.len() { continue }
+                                    let fd = ast.fields[fid.to_u64()]
+                                    let fname = escape_blood_ident(span_str(ast.src, fd.name))
+                                    let fty = map_rust_type(ast, sema, fd.ty)
+                                    if fi > 0 { out.push_str("; ${builder}.push_str(\", \")") }
+                                    out.push_str("; ${builder}.push_str(\"${fname}: \"); ")
+                                    out.push_str(format_debug_push(ast, sema, builder, "_ef${depth}_${fi}", fty, depth + 1))
+                                }
+                                out.push_str("; ${builder}.push_str(\" }\") }")
+                            }
+                        }
+                    }
+                    out.push_str(" }")
+                    return out.to_str() catch { std.Malformed => "${builder}.push_str(\"$${${arg_expr}}\")" }
+                }
+            }
+        }
     }
     "${builder}.push_str(\"$${${arg_expr}}\")"
 }
 
-priv fn format_debug_expr(sema: SemaResult, arg_str: str, arg_ty: str) -> str {
+priv fn format_debug_expr(ast: Ast, sema: SemaResult, arg_str: str, arg_ty: str) -> str {
     let t = arg_ty.trim()
     let sbase = strip_generic_args(t)
     if (t.starts_with("Option<") && t.ends_with(">"))
@@ -1993,21 +2061,22 @@ priv fn format_debug_expr(sema: SemaResult, arg_str: str, arg_ty: str) -> str {
         || (t.starts_with("Vec<") && t.ends_with(">"))
         || (t.starts_with("[") && t.ends_with("]"))
         || (t.starts_with("(") && t.ends_with(")") && t != "()")
-        || sema.structs.contains_str(sbase) {
-        let body = format_debug_push(sema, "_db", arg_str, t, 0)
+        || sema.structs.contains_str(sbase)
+        || sema.enums.contains_str(sbase) {
+        let body = format_debug_push(ast, sema, "_db", arg_str, t, 0)
         return "{ let _db = std.text.Builder.new(); ${body}; _db.finish() }"
     }
     arg_str.clone()
 }
 
-priv fn format_with_rust_spec(sema: SemaResult, arg_str: str, arg_ty: str, spec: str) -> str {
+priv fn format_with_rust_spec(ast: Ast, sema: SemaResult, arg_str: str, arg_ty: str, spec: str) -> str {
     let lead_space = spec.starts_with(" ")
     let s = spec.trim()
     if s.is_empty() && !lead_space {
         return arg_str.clone()
     }
     if s == "?" || s == "#?" {
-        return format_debug_expr(sema, arg_str, arg_ty)
+        return format_debug_expr(ast, sema, arg_str, arg_ty)
     }
     if s.ends_with("x?") || s.ends_with("X?") {
         let inner_v: view str = s[0..(s.len() - 1)]
@@ -2041,7 +2110,7 @@ priv fn format_with_rust_spec(sema: SemaResult, arg_str: str, arg_ty: str, spec:
             let inner_w = if alt { if width >= 2 { width - 2 } else { 0 } } else { width }
             return "{ let _hb = std.text.Builder.new(); _hb.push_byte('['); let _hi: u64 = 0; for _he in ${arg_str} { if _hi > 0 { _hb.push_str(\", \") }; ${pfx_code}_hb.push_hex((_he).to_u64(), ${inner_w}, ${case_tok}); _hi += 1 }; _hb.push_byte(']'); _hb.finish() }"
         }
-        return format_with_rust_spec(sema, arg_str, arg_ty, inner_s)
+        return format_with_rust_spec(ast, sema, arg_str, arg_ty, inner_s)
     }
     if lead_space {
         let zero_pad = false
@@ -2300,7 +2369,7 @@ priv fn format_with_dyn_rust_spec(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
     let s = spec.trim()
     let dollar = s.find("$") catch { NotFound => s.len() }
     if dollar >= s.len() {
-        return format_with_rust_spec(sema, arg_str, arg_ty, spec)
+        return format_with_rust_spec(ast, sema, arg_str, arg_ty, spec)
     }
     // Try substituting all `<ident>$` / `<digits>$` tokens with literal digits when static.
     let rebuilt = std.bytes.Bytes.with_capacity(s.len() + 8)
@@ -2344,7 +2413,7 @@ priv fn format_with_dyn_rust_spec(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
     }
     if all_static {
         let resolved = rebuilt.to_str() catch { std.Malformed => spec.clone() }
-        return format_with_rust_spec(sema, arg_str, arg_ty, resolved)
+        return format_with_rust_spec(ast, sema, arg_str, arg_ty, resolved)
     }
     if dyn_is_prec && !dyn_p_expr.is_empty() {
         let is_str_arg = arg_ty == "str" || arg_ty == "&str" || arg_ty == "String" || arg_ty == "view str" || arg_str.starts_with("\"") || arg_str.starts_with("r\"")
@@ -2393,7 +2462,7 @@ priv fn format_with_dyn_rust_spec(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
         }
         return "{ let _fs = \"$${${arg_str}}\"; let _w: u64 = ${w_u64}; let _fb = std.text.Builder.new(); while _fb.len() + _fs.len() < _w { _fb.push_byte(${fill_ch}) }; _fb.push_str(_fs); _fb.finish() }"
     }
-    format_with_rust_spec(sema, arg_str, arg_ty, spec)
+    format_with_rust_spec(ast, sema, arg_str, arg_ty, spec)
 }
 
 priv fn emit_format_ids(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ids: Vec<u32>) {
@@ -2406,7 +2475,7 @@ priv fn emit_format_ids(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ids: Vec<u
         if fmt_id.to_u64() < ast.exprs.len() && ast.exprs[fmt_id.to_u64()].kind is .StrLit { span, is_raw } {
             if !is_raw {
                 let raw = strip_str_continuations(span_str(ast.src, span))
-                ctx.out.push_str(format_named_captures_to_blood(sema, ctx.locals, raw))
+                ctx.out.push_str(format_named_captures_to_blood(ast, sema, ctx.locals, raw))
                 return
             }
         }

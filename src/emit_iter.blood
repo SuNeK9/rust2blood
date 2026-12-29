@@ -45,6 +45,7 @@ priv enum IterSrcKind {
     MapEntries
     SetItems
     OptionItem
+    ResultItem
     Once { val: u32 }
     Empty
     Repeat { val: u32 }
@@ -1308,6 +1309,55 @@ priv fn is_option_iter_call(ast: Ast, sema: SemaResult, locals: Map<str, str>, e
     (false, NO_ID)
 }
 
+priv fn expr_is_result(ast: Ast, sema: SemaResult, locals: Map<str, str>, expr_id: u32) -> bool {
+    let ty = infer_expr_type(ast, sema, locals, expr_id)
+    if ty.starts_with("Result<") {
+        return true
+    }
+    let e = unwrap_parens_id(ast, expr_id)
+    if e != NO_ID && e.to_u64() < ast.exprs.len() {
+        if ast.exprs[e.to_u64()].kind is .Path { path, turbofish: _ } {
+            let name = span_str(ast.src, path)
+            if locals.get_view(name) is .Some(lty) {
+                return lty.to_owned().starts_with("Result<")
+            }
+        }
+    }
+    false
+}
+
+priv fn is_result_iter_call(ast: Ast, sema: SemaResult, locals: Map<str, str>, expr_id: u32) -> (bool, u32) {
+    let e = unwrap_parens_id(ast, expr_id)
+    if e != NO_ID && e.to_u64() < ast.exprs.len() {
+        if ast.exprs[e.to_u64()].kind is .MethodCall { receiver, method, turbofish: _, args } {
+            let m = span_str(ast.src, method)
+            if (m == "iter" || m == "into_iter" || m == "iter_mut") && args.len == 0 && expr_is_result(ast, sema, locals, receiver) {
+                return (true, receiver)
+            }
+        }
+    }
+    if expr_is_result(ast, sema, locals, e) {
+        return (true, e)
+    }
+    (false, NO_ID)
+}
+
+priv fn flat_map_is_result(ast: Ast, sema: SemaResult, locals: Map<str, str>, closure: u32, body_id: u32) -> bool {
+    if body_id != NO_ID {
+        return infer_expr_type(ast, sema, locals, body_id).starts_with("Result<")
+    }
+    let c = unwrap_parens_id(ast, closure)
+    if c != NO_ID && c.to_u64() < ast.exprs.len() {
+        if ast.exprs[c.to_u64()].kind is .Path { path, turbofish: _ } {
+            let last = last_path_segment(span_str(ast.src, path))
+            if sema.fn_sigs.get_view(last) is .Some(fsig) {
+                return fsig.ret_type.starts_with("Result<")
+            }
+        }
+    }
+    false
+}
+
 priv fn flat_map_is_option(ast: Ast, sema: SemaResult, locals: Map<str, str>, closure: u32, body_id: u32) -> bool {
     if body_id != NO_ID {
         let bt = infer_expr_type(ast, sema, locals, body_id)
@@ -1793,6 +1843,15 @@ priv fn emit_for_chain_push(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chv: s
             ctx.push_line("if ${fov} is .Some(${fx}) { ${chv}.push(${fx}) }")
             return
         }
+        .ResultItem => {
+            let frv = ctx.fresh_tmp("fres")
+            ctx.write_indent()
+            ctx.out.push_str("let ${frv} = ")
+            emit_expr(mut ctx, ast, sema, ex)
+            ctx.out.push_str("\n")
+            ctx.push_line("if ${frv} is .Ok(${fx}) { ${chv}.push(${fx}) }")
+            return
+        }
         _ => {}
     }
     let e = unwrap_parens_id(ast, ex)
@@ -1838,6 +1897,10 @@ priv fn emit_for_chain_push(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chv: s
                     }
                     if expr_is_option(ast, sema, ctx.locals, receiver) {
                         emit_for_chain_push(mut ctx, ast, sema, chv, receiver, .OptionItem)
+                        return
+                    }
+                    if expr_is_result(ast, sema, ctx.locals, receiver) {
+                        emit_for_chain_push(mut ctx, ast, sema, chv, receiver, .ResultItem)
                         return
                     }
                     let (inner_src, is_bytes) = unwrap_as_bytes_receiver(ast, receiver)
@@ -2251,6 +2314,12 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                     matched_any = true
                     break
                 }
+                if expr_is_result(ast, sema, ctx.locals, receiver) {
+                    src_kind = .ResultItem
+                    src_expr = receiver
+                    matched_any = true
+                    break
+                }
                 let (inner_src, is_bytes) = unwrap_as_bytes_receiver(ast, receiver)
                 src_kind = if is_bytes { .Bytes } else { .Normal }
                 src_expr = inner_src
@@ -2285,6 +2354,10 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                 matched_any = true
             } else if expr_is_option(ast, sema, ctx.locals, cur) {
                 src_kind = .OptionItem
+                src_expr = cur
+                matched_any = true
+            } else if expr_is_result(ast, sema, ctx.locals, cur) {
+                src_kind = .ResultItem
                 src_expr = cur
                 matched_any = true
             }
@@ -3586,6 +3659,19 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
             ctx.push_line("${fod} = true")
             ctx.push_line("let ${elem} = match ${fov} { .Some(_fov) => _fov, .None => break }")
         }
+        .ResultItem => {
+            let frv = ctx.fresh_tmp("fres")
+            let frd = ctx.fresh_tmp("fresd")
+            if wrap_block { ctx.write_indent() }
+            ctx.out.push_str("let ${frv} = ")
+            emit_expr(mut ctx, ast, sema, src_expr)
+            ctx.out.push_byte('\n')
+            ctx.push_line("let ${frd} = false")
+            ctx.push_line("while !${frd} {")
+            ctx.indent += 1
+            ctx.push_line("${frd} = true")
+            ctx.push_line("let ${elem} = match ${frv} { .Ok(_frv) => _frv, .Err(_) => break }")
+        }
         .Once { val } => {
             let ov = ctx.fresh_tmp("fonce")
             let od = ctx.fresh_tmp("fonced")
@@ -3917,6 +4003,18 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                         ctx.indent += 1
                         ctx.push_line("${fod} = true")
                         ctx.push_line("let ${flat_var} = match ${fov} { .Some(_fmv) => _fmv, .None => break }")
+                    } else if flat_map_is_result(ast, sema, ctx.locals, closure, body_id) {
+                        let frv = ctx.fresh_tmp("ffmres")
+                        let frd = ctx.fresh_tmp("ffmresd")
+                        ctx.write_indent()
+                        ctx.out.push_str("let ${frv} = ")
+                        emit_expr(mut ctx, ast, sema, body_id)
+                        ctx.out.push_byte('\n')
+                        ctx.push_line("let ${frd} = false")
+                        ctx.push_line("while !${frd} {")
+                        ctx.indent += 1
+                        ctx.push_line("${frd} = true")
+                        ctx.push_line("let ${flat_var} = match ${frv} { .Ok(_fmv) => _fmv, .Err(_) => break }")
                     } else {
                         ctx.write_indent()
                         ctx.out.push_str("for ${flat_var} in ")
@@ -4354,6 +4452,10 @@ priv fn infer_successors_opt_annot(ast: Ast, sema: SemaResult, locals: Map<str, 
 }
 
 priv fn infer_chain_elem_ty(ast: Ast, sema: SemaResult, locals: Map<str, str>, chain: IterChain) -> str {
+    infer_chain_elem_ty_upto(ast, sema, locals, chain, chain.stages.len())
+}
+
+priv fn infer_chain_elem_ty_upto(ast: Ast, sema: SemaResult, locals: Map<str, str>, chain: IterChain, limit: u64) -> str {
     let base = match chain.src_kind {
         .Chars => "u32"
         .Bytes => "u8"
@@ -4375,7 +4477,7 @@ priv fn infer_chain_elem_ty(ast: Ast, sema: SemaResult, locals: Map<str, str>, c
             let sty = infer_expr_type(ast, sema, locals, chain.source)
             seq_elem_ty(sty)
         }
-        .OptionItem => {
+        .OptionItem | .ResultItem => {
             unwrap_result_or_option_inner(infer_expr_type(ast, sema, locals, chain.source))
         }
         .MapKeys { ordered: _ } | .MapValues { ordered: _ } | .MapEntries => {
@@ -4428,13 +4530,19 @@ priv fn infer_chain_elem_ty(ast: Ast, sema: SemaResult, locals: Map<str, str>, c
     if base.is_empty() || has_infer_placeholder(base) {
         return ""
     }
-    for st in chain.stages {
+    for st_i in 0..limit {
+        if st_i >= chain.stages.len() { break }
+        let st = chain.stages[st_i]
         match st {
             .Filter { closure: _ } | .Inspect { closure: _ } | .Take { count: _ } | .TakeWhile { closure: _ }
             | .Skip { count: _ } | .SkipWhile { closure: _ } | .Rev | .StepBy { step: _ } | .Cycle | .Intersperse { sep: _ } => continue
             .Enumerate => base = "(u64, ${base})"
             .Flatten => {
-                let nt = seq_elem_ty(base)
+                let nt = if base.starts_with("Option<") || base.starts_with("Result<") {
+                    unwrap_result_or_option_inner(base)
+                } else {
+                    seq_elem_ty(base)
+                }
                 if nt.is_empty() || has_infer_placeholder(nt) {
                     return ""
                 }
@@ -4443,6 +4551,14 @@ priv fn infer_chain_elem_ty(ast: Ast, sema: SemaResult, locals: Map<str, str>, c
             .Map { closure } => {
                 let (pn, body_id) = unpack_closure1(ast, closure)
                 if body_id == NO_ID || pn.is_empty() {
+                    let c = unwrap_parens_id(ast, closure)
+                    if c != NO_ID && c.to_u64() < ast.exprs.len() && ast.exprs[c.to_u64()].kind is .Path { path, turbofish: _ } {
+                        let last = last_path_segment(span_str(ast.src, path))
+                        if sema.fn_sigs.get_view(last) is .Some(fsig) && !fsig.ret_type.is_empty() && !has_infer_placeholder(fsig.ret_type) {
+                            base = fsig.ret_type.clone()
+                            continue
+                        }
+                    }
                     return ""
                 }
                 let tl = locals.clone()
@@ -5651,6 +5767,13 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             emit_expr(mut ctx, ast, sema, chain.source)
             ctx.out.push_byte('\n')
             ctx.push_line("if ${cxo} is .Some(_cx) { ${cv}.push(_cx) }")
+        } else if chain.src_kind is .ResultItem {
+            let cxr = ctx.fresh_tmp("cxres")
+            ctx.write_indent()
+            ctx.out.push_str("let ${cxr} = ")
+            emit_expr(mut ctx, ast, sema, chain.source)
+            ctx.out.push_byte('\n')
+            ctx.push_line("if ${cxr} is .Ok(_cx) { ${cv}.push(_cx) }")
         } else {
             ctx.write_indent()
             ctx.out.push_str("for _cx in ")
@@ -5676,6 +5799,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             ctx.out.push_str(" { ${cv}.push(_cx) }\n")
         }
         let (other_is_opt, other_opt_src) = is_option_iter_call(ast, sema, ctx.locals, chain_other_id)
+        let (other_is_res, other_res_src) = is_result_iter_call(ast, sema, ctx.locals, chain_other_id)
         if other_is_opt {
             let cyo = ctx.fresh_tmp("cyopt")
             ctx.write_indent()
@@ -5683,6 +5807,13 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             emit_expr(mut ctx, ast, sema, other_opt_src)
             ctx.out.push_byte('\n')
             ctx.push_line("if ${cyo} is .Some(_cy) { ${cv}.push(_cy) }")
+        } else if other_is_res {
+            let cyr = ctx.fresh_tmp("cyres")
+            ctx.write_indent()
+            ctx.out.push_str("let ${cyr} = ")
+            emit_expr(mut ctx, ast, sema, other_res_src)
+            ctx.out.push_byte('\n')
+            ctx.push_line("if ${cyr} is .Ok(_cy) { ${cv}.push(_cy) }")
         } else {
             ctx.write_indent()
             ctx.out.push_str("for _cy in ")
@@ -6188,6 +6319,18 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         ctx.indent += 1
         ctx.push_line("${fod} = true")
         ctx.push_line("let ${elem} = match ${fov} { .Some(_ov) => _ov, .None => break }")
+    } else if (chain.src_kind is .ResultItem) || ((chain.src_kind is .Normal) && expr_is_result(ast, sema, ctx.locals, chain.source)) {
+        let frv = ctx.fresh_tmp("res")
+        let frd = ctx.fresh_tmp("resd")
+        ctx.write_indent()
+        ctx.out.push_str("let ${frv} = ")
+        emit_expr(mut ctx, ast, sema, chain.source)
+        ctx.out.push_byte('\n')
+        ctx.push_line("let ${frd} = false")
+        ctx.push_line("while !${frd} {")
+        ctx.indent += 1
+        ctx.push_line("${frd} = true")
+        ctx.push_line("let ${elem} = match ${frv} { .Ok(_rv) => _rv, .Err(_) => break }")
     } else if (chain.src_kind is .SetItems) || ((chain.src_kind is .Normal) && expr_is_set(ast, sema, ctx.locals, chain.source)) {
         if has_rev {
             let rsv = ctx.fresh_tmp("rs")
@@ -6498,6 +6641,18 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                         ctx.indent += 1
                         ctx.push_line("${fod} = true")
                         ctx.push_line("let ${flat_var} = match ${fov} { .Some(_fmv) => _fmv, .None => break }")
+                    } else if flat_map_is_result(ast, sema, ctx.locals, closure, body_id) {
+                        let frv = ctx.fresh_tmp("fmres")
+                        let frd = ctx.fresh_tmp("fmresd")
+                        ctx.write_indent()
+                        ctx.out.push_str("let ${frv} = ")
+                        emit_expr(mut ctx, ast, sema, body_id)
+                        ctx.out.push_byte('\n')
+                        ctx.push_line("let ${frd} = false")
+                        ctx.push_line("while !${frd} {")
+                        ctx.indent += 1
+                        ctx.push_line("${frd} = true")
+                        ctx.push_line("let ${flat_var} = match ${frv} { .Ok(_fmv) => _fmv, .Err(_) => break }")
                     } else {
                         ctx.write_indent()
                         ctx.out.push_str("for ${flat_var} in ")
@@ -6518,6 +6673,18 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                         ctx.indent += 1
                         ctx.push_line("${fod} = true")
                         ctx.push_line("let ${flat_var} = match ${fov} { .Some(_fmv) => _fmv, .None => break }")
+                    } else if flat_map_is_result(ast, sema, ctx.locals, closure, NO_ID) {
+                        let frv = ctx.fresh_tmp("fmres")
+                        let frd = ctx.fresh_tmp("fmresd")
+                        ctx.write_indent()
+                        ctx.out.push_str("let ${frv} = ")
+                        emit_unary_fn_call(mut ctx, ast, sema, closure, cur_elem)
+                        ctx.out.push_byte('\n')
+                        ctx.push_line("let ${frd} = false")
+                        ctx.push_line("while !${frd} {")
+                        ctx.indent += 1
+                        ctx.push_line("${frd} = true")
+                        ctx.push_line("let ${flat_var} = match ${frv} { .Ok(_fmv) => _fmv, .Err(_) => break }")
                     } else {
                         ctx.write_indent()
                         ctx.out.push_str("for ${flat_var} in ")
@@ -6531,8 +6698,25 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             }
             .Flatten => {
                 let flat_var = ctx.fresh_tmp("flat")
-                ctx.push_line("for ${flat_var} in ${cur_elem} {")
-                ctx.indent += 1
+                let prev_ty = infer_chain_elem_ty_upto(ast, sema, ctx.locals, chain, si)
+                if prev_ty.starts_with("Option<") {
+                    let ftd = ctx.fresh_tmp("flatd")
+                    ctx.push_line("let ${ftd} = false")
+                    ctx.push_line("while !${ftd} {")
+                    ctx.indent += 1
+                    ctx.push_line("${ftd} = true")
+                    ctx.push_line("let ${flat_var} = match ${cur_elem} { .Some(_flv) => _flv, .None => break }")
+                } else if prev_ty.starts_with("Result<") {
+                    let ftd = ctx.fresh_tmp("flatd")
+                    ctx.push_line("let ${ftd} = false")
+                    ctx.push_line("while !${ftd} {")
+                    ctx.indent += 1
+                    ctx.push_line("${ftd} = true")
+                    ctx.push_line("let ${flat_var} = match ${cur_elem} { .Ok(_flv) => _flv, .Err(_) => break }")
+                } else {
+                    ctx.push_line("for ${flat_var} in ${cur_elem} {")
+                    ctx.indent += 1
+                }
                 open_is_loop.push(true)
                 cur_elem = flat_var
             }
@@ -11213,5 +11397,68 @@ test "iter wave66d option iter rchunks rev char range matches struct debug e2e" 
     assert(!out.code.contains(".rchunks_exact("))
     provide { std.sys.Host } {
         check_iter_e2e("wave66d_opt_rchunks_char_sdbg", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave67d result iter flatten opt res enum debug e2e" {
+    let src = """
+    pub enum Cmd {
+        Quit,
+        Ping(i64),
+        Move { x: i64, y: i64 },
+    }
+
+    pub fn try_pos(x: i64) -> Result<i64, &'static str> {
+        if x > 0 { Ok(x * 10) } else { Err("neg") }
+    }
+
+    pub fn maybe_even(x: i64) -> Option<i64> {
+        if x % 2 == 0 { Some(x + 100) } else { None }
+    }
+
+    pub fn result_iters_and_flatten(r1: Result<i64, &'static str>, r2: Result<i64, &'static str>, xs: &[i64]) -> (i64, i64, Vec<i64>, Vec<i64>, Vec<i64>) {
+        let mut s1: i64 = 0;
+        for x in r1 {
+            s1 += x;
+        }
+        let mut s2: i64 = 0;
+        for x in r2.iter() {
+            s2 += *x;
+        }
+        let fm: Vec<i64> = xs.iter().copied().flat_map(|x| try_pos(x)).collect();
+        let fo: Vec<i64> = xs.iter().copied().map(maybe_even).flatten().collect();
+        let fr: Vec<i64> = xs.iter().copied().map(try_pos).flatten().collect();
+        (s1, s2, fm, fo, fr)
+    }
+
+    pub fn enum_debug(c1: &Cmd, c2: &Cmd, c3: &Cmd) -> (String, String, String, String) {
+        let s1 = format!("{:?}", c1);
+        let s2 = format!("{:?}", c2);
+        let s3 = format!("{:?}", c3);
+        let oc: Option<Cmd> = Some(Cmd::Ping(7));
+        let s4 = format!("{:?}", oc);
+        (s1, s2, s3, s4)
+    }
+
+    #[test]
+    fn test_wave67d_runtime() {
+        let xs = [1i64, -2, 3, 4];
+        let (s1, s2, fm, fo, fr) = result_iters_and_flatten(Ok(5), Err("x"), &xs);
+        assert_eq!(s1, 5);
+        assert_eq!(s2, 0);
+        assert_eq!(fm, vec![10, 30, 40]);
+        assert_eq!(fo, vec![98, 104]);
+        assert_eq!(fr, vec![10, 30, 40]);
+        let (d1, d2, d3, d4) = enum_debug(&Cmd::Quit, &Cmd::Ping(42), &Cmd::Move { x: 1, y: 2 });
+        assert_eq!(d1, "Quit");
+        assert_eq!(d2, "Ping(42)");
+        assert_eq!(d3, "Move { x: 1, y: 2 }");
+        assert_eq!(d4, "Some(Ping(7))");
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(!out.code.contains(".flatten("))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave67d_res_iter_flat_edbg", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }
