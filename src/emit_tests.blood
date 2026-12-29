@@ -7030,11 +7030,102 @@ test "emit and e2e blood check wave 60a byte is_ascii to_digit char from get_unc
     assert out.parse_errors.is_empty()
     assert out.code.contains("(b < 128)")
     assert out.code.contains(").to_u32()")
-    assert out.code.contains("Option.Some(")
+    assert out.code.contains("let _tdo: Option<u32> = .Some(")
     assert out.code.contains("s.clone()")
     assert out.code.contains("buf[0] = src[0]")
     assert out.code.contains("buf[0] = v")
     provide { std.sys.Host } {
         check_emitted_pkg("wave60a_pe_itoa_helpers", src)?
+    }
+}
+
+test "emit and e2e blood check wave 61a percent_encoding iter writeback ascii_set split_first extend cow" {
+    let src = """
+    pub struct Mask4 {
+        mask: [u32; 4],
+    }
+
+    impl Mask4 {
+        pub fn test_bit(&self, bit: u8) -> bool {
+            let chunk = self.mask[(bit as usize) / 32];
+            let m = 1u64 << ((bit as usize) % 32);
+            (chunk & m) != 0
+        }
+        pub fn merge(&self, other: Mask4) -> Mask4 {
+            let mask = [
+                self.mask[0] | other.mask[0],
+                self.mask[1] | other.mask[1],
+                self.mask[2] | other.mask[2],
+                self.mask[3] | other.mask[3],
+            ];
+            Mask4 { mask }
+        }
+    }
+
+    pub struct ByteChunks<'a> {
+        bytes: &'a [u8],
+    }
+
+    impl<'a> ByteChunks<'a> {
+        pub fn next_chunk(&mut self) -> Option<usize> {
+            if let Some((_first, rest)) = self.bytes.split_first() {
+                self.bytes = rest;
+                if self.bytes.is_empty() {
+                    self.bytes = &[][..];
+                }
+                Some(self.bytes.len())
+            } else {
+                None
+            }
+        }
+    }
+
+    pub fn join_chunks(mut iter: ByteChunks<'_>) -> Option<usize> {
+        iter.next_chunk()
+    }
+
+    pub struct Scanner<'a> {
+        bytes: std::slice::Iter<'a, u8>,
+    }
+
+    fn take_two(it: &mut std::slice::Iter<'_, u8>) -> Option<u8> {
+        let mut c = it.clone();
+        let h = c.next()?;
+        let l = c.next()?;
+        *it = c;
+        Some(h + l)
+    }
+
+    impl<'a> Scanner<'a> {
+        pub fn next_val(&mut self) -> Option<u8> {
+            let b = self.bytes.next()?;
+            if b == b'%' {
+                Some(take_two(&mut self.bytes).unwrap_or(b))
+            } else {
+                Some(b)
+            }
+        }
+        pub fn rest_len(&self) -> usize {
+            self.bytes.as_slice().len()
+        }
+    }
+
+    pub fn unwrap_cow(s: String) -> String {
+        match Cow::Owned(s) {
+            Cow::Borrowed(x) => x,
+            Cow::Owned(y) => y,
+        }
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("(chunk & (m).to_u32())")
+    assert out.code.contains("Mask4 { mask: mask.to_vec() }")
+    assert out.code.contains("val.bytes = []")
+    assert out.code.contains("pub struct Iter<T:")
+    assert out.code.contains("val.bytes = _ma_")
+    assert out.code.contains("val.bytes.as_slice()")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave61a_percent_encoding_fixes", src)?
     }
 }
