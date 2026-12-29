@@ -2338,6 +2338,85 @@ priv fn emit_closure_pred_if(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, body_
     }
 }
 
+priv fn split_top_level_tuple_tys(ty: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let t = ty.trim()
+    if !t.starts_with("(") || !t.ends_with(")") || t.len() < 4 {
+        return out
+    }
+    let inner_v: view str = t[1..(t.len() - 1)]
+    let s = inner_v.to_owned()
+    let depth: u64 = 0
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '<' || b == '(' || b == '[' { depth += 1 }
+        else if (b == '>' || b == ')' || b == ']') && depth > 0 { depth -= 1 }
+        else if b == ',' && depth == 0 {
+            let pv: view str = s[start..i]
+            let ps = pv.to_owned().trim()
+            if !ps.is_empty() {
+                out.push(ps)
+            }
+            start = i + 1
+        }
+    }
+    let tv: view str = s[start..s.len()]
+    let ts = tv.to_owned().trim()
+    if !ts.is_empty() {
+        out.push(ts)
+    }
+    out
+}
+
+priv fn bind_pat_ty_recursive(mut ctx: EmitCtx, ast: Ast, pat_id: u32, ty: str) {
+    if pat_id == NO_ID || pat_id.to_u64() >= ast.pats.len() || ty.is_empty() || has_infer_placeholder(ty) {
+        return
+    }
+    match ast.pats[pat_id.to_u64()].kind {
+        .Ident { name, is_mut: _, is_ref: _, subpat: _ } => {
+            let nm = escape_blood_ident(span_str(ast.src, name))
+            if !nm.is_empty() && nm != "_" {
+                ctx.locals.insert(nm, ty.clone())
+            }
+        }
+        .Tuple { elems } => {
+            let parts = split_top_level_tuple_tys(ty)
+            if parts.len() == elems.len.to_u64() {
+                for i in 0..elems.len {
+                    let idx = (elems.start + i).to_u64()
+                    if idx < ast.id_pool.len() {
+                        bind_pat_ty_recursive(mut ctx, ast, ast.id_pool[idx], parts[i.to_u64()])
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn bind_closure_param0_ty(mut ctx: EmitCtx, ast: Ast, cb: u32, ty: str) {
+    if cb == NO_ID || cb.to_u64() >= ast.exprs.len() || ty.is_empty() {
+        return
+    }
+    if ast.exprs[cb.to_u64()].kind is .Closure { is_move: _, params, ret_ty: _, body: _ } {
+        if params.len >= 1 && params.start.to_u64() < ast.id_pool.len() {
+            let pid = ast.id_pool[params.start.to_u64()].to_u64()
+            if pid < ast.params.len() {
+                let p = ast.params[pid]
+                if p.pat != NO_ID && p.pat.to_u64() < ast.pats.len() {
+                    bind_pat_ty_recursive(mut ctx, ast, p.pat, ty)
+                } else {
+                    let nm = closure_param_binding(ast, pid.to_u32())
+                    if !nm.is_empty() && nm != "_" && !has_infer_placeholder(ty) {
+                        ctx.locals.insert(nm, ty.clone())
+                    }
+                }
+            }
+        }
+    }
+}
+
 priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chain: IterChain) {
     let acc = ctx.fresh_tmp("acc")
     let elem = ctx.fresh_tmp("el")
@@ -2456,6 +2535,18 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
     ctx.indent += 1
 
     let acc_ty = ""
+    let fold_ty = ""
+    if (chain.terminal == "fold" || chain.terminal == "rfold") && chain.term_args.len >= 2 && (chain.term_args.start + 1).to_u64() < ast.id_pool.len() {
+        let cb = ast.id_pool[(chain.term_args.start + 1).to_u64()]
+        if cb != NO_ID && cb.to_u64() < ast.exprs.len() {
+            if ast.exprs[cb.to_u64()].kind is .Closure { is_move: _, params: _, ret_ty, body: _ } && ret_ty != NO_ID {
+                let mapped = map_rust_type(ast, sema, ret_ty)
+                if !mapped.is_empty() && !has_infer_placeholder(mapped) {
+                    fold_ty = mapped
+                }
+            }
+        }
+    }
     if (chain.terminal == "sum" || chain.terminal == "product") && chain.term_turbofish.len == 1 && chain.term_turbofish.start.to_u64() < ast.id_pool.len() {
         let tid = ast.id_pool[chain.term_turbofish.start.to_u64()]
         let mapped = map_rust_type(ast, sema, tid)
@@ -2610,18 +2701,6 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         }
         "position" | "rposition" => ctx.push_line("let ${acc}: Option<u64> = .None")
         "fold" | "rfold" => {
-            let fold_ty = ""
-            if chain.term_args.len >= 2 && (chain.term_args.start + 1).to_u64() < ast.id_pool.len() {
-                let cb = ast.id_pool[(chain.term_args.start + 1).to_u64()]
-                if cb != NO_ID && cb.to_u64() < ast.exprs.len() {
-                    if ast.exprs[cb.to_u64()].kind is .Closure { is_move: _, params: _, ret_ty, body: _ } && ret_ty != NO_ID {
-                        let mapped = map_rust_type(ast, sema, ret_ty)
-                        if !mapped.is_empty() && !has_infer_placeholder(mapped) {
-                            fold_ty = mapped
-                        }
-                    }
-                }
-            }
             ctx.write_indent()
             ctx.out.push_str("let ")
             ctx.out.push_str(acc)
@@ -3518,11 +3597,18 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                 if b != NO_ID {
                     emit_closure_param_pat(mut ctx, ast, sema, cb, 0, acc)
                     emit_closure_param_pat(mut ctx, ast, sema, cb, 1, cur_elem)
+                    let saved_fold_locals = if !fold_ty.is_empty() { clone_locals_map(ctx.locals) } else { Map.new<str, str>() }
+                    if !fold_ty.is_empty() {
+                        bind_closure_param0_ty(mut ctx, ast, cb, fold_ty)
+                    }
                     ctx.write_indent()
                     ctx.out.push_str(acc)
                     ctx.out.push_str(" = ")
                     emit_closure_body_expr(mut ctx, ast, sema, b, false)
                     ctx.out.push_byte('\n')
+                    if !fold_ty.is_empty() {
+                        ctx.locals = saved_fold_locals
+                    }
                 } else {
                     ctx.write_indent()
                     ctx.out.push_str(acc)
@@ -5016,5 +5102,25 @@ test "iter wave25b direct vec slice rfold fold e2e" {
     assert(!out.code.contains(".fold("))
     provide { std.sys.Host } {
         check_iter_e2e("wave25b_direct_vec_rfold_fold", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave26c rfold tuple closure binder typing e2e" {
+    let src = """
+    pub fn rfold_checked_isize(s: &str, init: u16) -> isize {
+        s.chars().rfold((0, init), |(sum, prev), c| -> (isize, u16) {
+            let next = match sum.checked_add(isize::from(c as i8)) {
+                Some(v) => v,
+                None => 0,
+            };
+            (next, prev)
+        }).0
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(out.code.contains("std.i64.checked_add("))
+    assert(!out.code.contains("std.u64.checked_add("))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave26c_rfold_tuple_binder_ty", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }
