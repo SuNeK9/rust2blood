@@ -136,6 +136,69 @@ priv fn ws_extract_attr_path(line: str) -> str {
     pv.trim()
 }
 
+priv fn ws_is_no_std_crate(root_src: str) -> bool {
+    root_src.contains("#![no_std]") || root_src.contains("cfg_attr(not(feature = \"std\"), no_std)")
+}
+
+priv fn ws_strip_no_std_cfg_std_io(src: str, is_no_std: bool) -> str {
+    if !is_no_std || !src.contains("cfg(feature = \"std\")") {
+        return src.clone()
+    }
+    let lines = src.lines()
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let i: u64 = 0
+    while i < lines.len() {
+        let trim = lines[i].trim()
+        if trim == "#[cfg(feature = \"std\")]" {
+            // Look ahead past any additional attributes/doc comments to check if this is a
+            // `use std::io::...` or an item whose signature depends on `BufRead` / `io::Read` / `io::Write`.
+            let j = i + 1
+            while j < lines.len() {
+                let tj = lines[j].trim()
+                if tj.is_empty() || tj.starts_with("#[") || tj.starts_with("///") || tj.starts_with("//") {
+                    j += 1
+                    continue
+                }
+                break
+            }
+            if j < lines.len() {
+                let head = lines[j].trim()
+                let is_io_use = head.starts_with("use std::io") || head.starts_with("use core::io") || head.starts_with("pub use std::io")
+                let is_io_fn = (head.contains("fn ") || head.contains("impl"))
+                    && (head.contains("BufRead") || head.contains("BufReader") || head.contains("io::Read") || head.contains("io::Write") || head.contains("std::io::"))
+                if is_io_use {
+                    i = j + 1
+                    while i - 1 < lines.len() && !lines[i - 1].contains(";") {
+                        if i >= lines.len() { break }
+                        i += 1
+                    }
+                    continue
+                }
+                if is_io_fn {
+                    // Skip the entire braced item block (or semicolon-terminated item).
+                    let depth: i64 = 0
+                    let saw_brace = false
+                    let k = j
+                    while k < lines.len() {
+                        let d = ws_brace_delta(lines[k])
+                        if lines[k].contains("{") { saw_brace = true }
+                        depth += d
+                        k += 1
+                        if saw_brace && depth <= 0 { break }
+                        if !saw_brace && lines[k - 1].contains(";") { break }
+                    }
+                    i = k
+                    continue
+                }
+            }
+        }
+        out.push_str(lines[i])
+        out.push_byte('\n')
+        i += 1
+    }
+    ws_bytes_str(move out)
+}
+
 pub fn ws_unwrap_cfg_if_fallback(src: str) -> str {
     if !src.contains("cfg_if!") {
         return src.clone()
@@ -2234,6 +2297,14 @@ priv fn run_single_crate_into(
     let seen_fns = Set.new<str>()
     let seen_types = Set.new<str>()
     let seen_consts = Set.new<str>()
+    let is_no_std_crate = false
+    for ri0 in 0..rel_files.len() {
+        if rel_files[ri0] == "lib.rs" || rel_files[ri0] == "main.rs" {
+            let root_txt = std.sys.Fs.read_text(std.path.join(src_root, rel_files[ri0]))?
+            is_no_std_crate = ws_is_no_std_crate(root_txt)
+            break
+        }
+    }
     // Pre-parse sibling files so single-crate runs index enum variants, prelude imports,
     // module names, macros, and local defs across all files (including `#[cfg(test)]`).
     let parsed_asts: Vec<Ast> = []
@@ -2274,7 +2345,7 @@ priv fn run_single_crate_into(
         let raw_unit = ws_strip_rs_ext(rel.replace("/", "_"))
         let unit = ws_sanitize_unit_name(raw_unit)
         let raw_src = std.sys.Fs.read_text(abs)?
-        let src = ws_unwrap_cfg_if_fallback(raw_src)
+        let src = ws_strip_no_std_cfg_std_io(ws_unwrap_cfg_if_fallback(raw_src), is_no_std_crate)
         let ast = parse_rust(move src)
         let sema = analyze_ast(ast)
         let sl: u64 = 0
@@ -2533,6 +2604,14 @@ pub fn run_workspace(
         for i in 0..members.len() {
             let mabs = member_abs_paths[i]
             let (msrc_root, mrels) = ws_discover_rs_files(mabs)?
+            let m_no_std = false
+            for ri0 in 0..mrels.len() {
+                if mrels[ri0] == "lib.rs" || mrels[ri0] == "main.rs" {
+                    let root_txt = std.sys.Fs.read_text(std.path.join(msrc_root, mrels[ri0]))?
+                    m_no_std = ws_is_no_std_crate(root_txt)
+                    break
+                }
+            }
             let fcount: u64 = 0
             for fi in 0..mrels.len() {
                 let rel = mrels[fi]
@@ -2540,7 +2619,7 @@ pub fn run_workspace(
                     continue
                 }
                 let raw_fsrc = std.sys.Fs.read_text(std.path.join(msrc_root, rel))?
-                let fsrc = ws_unwrap_cfg_if_fallback(raw_fsrc)
+                let fsrc = ws_strip_no_std_cfg_std_io(ws_unwrap_cfg_if_fallback(raw_fsrc), m_no_std)
                 total_src_bytes += fsrc.len()
                 let raw_unit = ws_strip_rs_ext(rel.replace("/", "_"))
                 let unit = ws_sanitize_unit_name(raw_unit)

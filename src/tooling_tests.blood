@@ -1956,3 +1956,25 @@ test "workspace unwraps cfg_if! macro to portable else fallback" {
     let mods = ws_extract_mod_decls(src)
     assert mods.is_empty()
 }
+
+test "workspace strips #[cfg(feature = \"std\")] io adapters on no_std crates" {
+    let src = """
+    #![cfg_attr(not(feature = "std"), no_std)]
+    #[cfg(feature = "std")]
+    use std::io::{self, BufRead};
+    pub fn core_fn(x: u32) -> u32 { x + 1 }
+    #[cfg(feature = "std")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+    pub fn read_all<R: BufRead>(mut reader: R) -> io::Result<u32> {
+        let _ = reader;
+        Ok(0)
+    }
+    """
+    assert ws_is_no_std_crate(src)
+    let stripped = ws_strip_no_std_cfg_std_io(src, true)
+    assert stripped.contains("pub fn core_fn(")
+    assert !stripped.contains("use std::io")
+    assert !stripped.contains("pub fn read_all")
+    let kept = ws_strip_no_std_cfg_std_io(src, false)
+    assert kept.contains("pub fn read_all")
+}
