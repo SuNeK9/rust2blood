@@ -1828,9 +1828,87 @@ pub fn emit_struct_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, s_id: u32)
     ctx.emitted_types.insert(bname.clone())
     let derive_copy = should_derive_copy(st.derives)
     let derive_eq = should_derive_eq(st.derives)
+    let derive_hash = st.derives.hash
+    let derive_ord = st.derives.ord || st.derives.partial_ord
+    let derive_default = st.derives.default_impl
+    let derive_show = false
     if sema.structs.get_view(raw_name) is .Some(info) {
         derive_copy = derive_copy || info.is_copy
         derive_eq = derive_eq || info.is_eq
+    }
+    for ii_d in 0..ast.impls.len() {
+        let imp_d = ast.impls[ii_d]
+        if imp_d.trait_path.start < imp_d.trait_path.end && imp_d.target_ty != NO_ID {
+            let tnm_d = last_path_segment(span_str(ast.src, imp_d.trait_path))
+            let rty_d = strip_generic_args(last_path_segment(span_str(ast.src, ast.tys[imp_d.target_ty.to_u64()].span)))
+            if rty_d == raw_name {
+                match tnm_d {
+                    "Eq" | "PartialEq" => { derive_eq = true }
+                    "Hash" => { derive_hash = true }
+                    "Ord" | "PartialOrd" => { derive_ord = true }
+                    "Display" | "Debug" => { derive_show = true }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if !derive_default && st.fields.len == 1 && st.fields.start.to_u64() < ast.id_pool.len() {
+        let fid0 = ast.id_pool[st.fields.start.to_u64()]
+        if fid0.to_u64() < ast.fields.len() {
+            let fnm0 = escape_blood_ident(span_str(ast.src, ast.fields[fid0.to_u64()].name))
+            let fty0 = map_rust_type(ast, sema, ast.fields[fid0.to_u64()].ty)
+            if fty0.starts_with("Vec<") || fty0 == "Slice" || fty0 == "str" || ctx.owned_slice_fields.contains("${bname}.${fnm0}") {
+                derive_default = true
+            }
+        }
+    }
+    if !derive_show {
+        // If another struct with impl Display/Debug holds this struct as a field, derive Show if safe.
+        for ii_d2 in 0..ast.impls.len() {
+            let imp_d2 = ast.impls[ii_d2]
+            if imp_d2.trait_path.start < imp_d2.trait_path.end && imp_d2.target_ty != NO_ID {
+                let tnm_d2 = last_path_segment(span_str(ast.src, imp_d2.trait_path))
+                if tnm_d2 == "Display" || tnm_d2 == "Debug" {
+                    let owner_d2 = strip_generic_args(last_path_segment(span_str(ast.src, ast.tys[imp_d2.target_ty.to_u64()].span)))
+                    if sema.structs.get_view(owner_d2) is .Some(osi) {
+                        for oft in osi.field_types {
+                            if strip_generic_args(oft.clone()) == raw_name {
+                                derive_show = true
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            if derive_show { break }
+        }
+    }
+    if derive_show {
+        for fi_s in 0..st.fields.len {
+            let fidx_s = (st.fields.start + fi_s).to_u64()
+            if fidx_s < ast.id_pool.len() {
+                let fid_s = ast.id_pool[fidx_s]
+                if fid_s.to_u64() < ast.fields.len() {
+                    let fty_s = strip_generic_args(map_rust_type(ast, sema, ast.fields[fid_s.to_u64()].ty))
+                    if !fty_s.is_empty() && fty_s != "str" && fty_s != "bool" && !is_int_blood_type(fty_s) && !is_float_blood_type(fty_s) && fty_s != "Vec" {
+                        let sub_ok = false
+                        if sema.structs.get_view(fty_s) is .Some(ssi) {
+                            sub_ok = true
+                            for sft in ssi.field_types {
+                                let sft_b = strip_generic_args(sft.clone())
+                                if !sft_b.is_empty() && sft_b != "str" && sft_b != "bool" && !is_int_blood_type(sft_b) && !is_float_blood_type(sft_b) && sft_b != "Vec" {
+                                    sub_ok = false
+                                    break
+                                }
+                            }
+                        }
+                        if !sub_ok {
+                            derive_show = false
+                        }
+                    }
+                }
+            }
+        }
     }
     if derive_copy {
         for fi in 0..st.fields.len {
@@ -1849,7 +1927,7 @@ pub fn emit_struct_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, s_id: u32)
             }
         }
     }
-    emit_derive_attr(mut ctx, derive_copy, derive_eq, st.derives.hash, st.derives.default_impl, st.derives.ord || st.derives.partial_ord, false)
+    emit_derive_attr(mut ctx, derive_copy, derive_eq, derive_hash, derive_default, derive_ord, derive_show)
     ctx.write_indent()
     emit_vis(mut ctx, st.vis)
     ctx.out.push_str("struct ")
@@ -2920,7 +2998,8 @@ priv fn emit_param_list(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, params: Id
                 } else {
                     false
                 }
-                if !is_param_mut(ast, p) && !is_ref && !is_copy_type(sema, final_ty) && (final_ty == ctx.current_fn_ret || (!raw.is_empty() && ctx.current_fn_body != NO_ID && (expr_moves_param_into_insert(ast, ctx.current_fn_body, raw) || (final_ty.starts_with("Vec<") && expr_moves_for_elem_into_insert(ast, ctx.current_fn_body, raw)) || expr_moves_param_in_cursor_walk(ast, ctx.current_fn_body, raw)))) {
+                let needs_move = !is_param_mut(ast, p) && !is_ref && !is_copy_type(sema, final_ty) && (final_ty == ctx.current_fn_ret || (!raw.is_empty() && ctx.current_fn_body != NO_ID && (expr_moves_param_into_insert(ast, ctx.current_fn_body, raw) || (final_ty.starts_with("Vec<") && expr_moves_for_elem_into_insert(ast, ctx.current_fn_body, raw)) || expr_moves_param_in_cursor_walk(ast, ctx.current_fn_body, raw) || (ctx.current_fn_ret.starts_with("Result<") && expr_returns_param_in_err(ast, ctx.current_fn_body, raw)))))
+                if needs_move {
                     ctx.out.push_str("move ")
                 }
                 ctx.out.push_str(pname)
@@ -3288,17 +3367,32 @@ priv fn extract_fn_bound_sig(bounds: str) -> str {
                 let pbuf = std.bytes.Bytes.with_capacity(params_raw.len() + 8)
                 let pparts = params_raw.to_owned().split(",")
                 let pcount: u64 = 0
+                let has_mut_p = false
                 for pp in pparts {
-                    let pt_raw = strip_ref_in_sig(pp)
+                    let pp_t = pp.trim()
+                    let is_mp = pp_t.starts_with("&mut ") || pp_t.contains(" mut ")
+                    let pt_raw = strip_ref_in_sig(pp).replace("&mut ", "").replace("&", "")
                     let pt = match pt_raw {
                         "usize" => "u64"
                         "isize" => "i64"
                         "String" => "str"
-                        _ => pt_raw
+                        _ => {
+                            if pt_raw.starts_with("[") && pt_raw.contains(";") && pt_raw.ends_with("]") {
+                                let sc = pt_raw.find(";") catch { NotFound => pt_raw.len() }
+                                let ev: view str = pt_raw[1..sc]
+                                "Vec<${ev.trim()}>"
+                            } else {
+                                pt_raw
+                            }
+                        }
                     }
                     if !pt.is_empty() {
                         if pcount > 0 {
                             pbuf.push_str(", ")
+                        }
+                        if is_mp {
+                            pbuf.push_str("mut ")
+                            has_mut_p = true
                         }
                         pbuf.push_str(pt)
                         pcount += 1
@@ -3312,7 +3406,7 @@ priv fn extract_fn_bound_sig(bounds: str) -> str {
                 } else {
                     "()"
                 }
-                return "(${pstr}) -> ${ret}"
+                return if has_mut_p { "|${pstr}| -> ${ret}" } else { "(${pstr}) -> ${ret}" }
             }
         }
     }
@@ -3343,6 +3437,9 @@ priv fn extract_str_conv_bound(bounds: str) -> str {
             || t == "AsRef<str>" || t == "AsRef<Path>" || t == "AsRef<OsStr>"
         {
             return "str"
+        }
+        if t == "AsRef<[u8]>" || t == "Borrow<[u8]>" {
+            return "[u8]"
         }
     }
     ""
@@ -3501,15 +3598,8 @@ priv fn extract_where_bounds(src: str, span: Span, body_id: u32, ast: Ast) -> Ma
         return out
     }
     let header = span_str(src, Span { start: span.start, end: end_off })
-    let wpos = header.find("where") catch { NotFound => header.len() }
+    let wpos = find_where_keyword(header)
     if wpos >= header.len() {
-        return out
-    }
-    // Verify word boundary around `where`
-    if wpos > 0 && is_ident_byte(header.byte(wpos - 1)) {
-        return out
-    }
-    if wpos + 5 < header.len() && is_ident_byte(header.byte(wpos + 5)) {
         return out
     }
     let tail_v: view str = header[(wpos + 5)..header.len()]
@@ -3544,6 +3634,128 @@ priv fn extract_where_bounds(src: str, span: Span, body_id: u32, ast: Ast) -> Ma
         let cleaned = clean_blood_where_bounds(rhs_v.trim())
         if !cleaned.is_empty() {
             out.insert(escape_blood_ident(lhs), cleaned)
+        }
+    }
+    out
+}
+
+priv fn find_where_keyword(header: str) -> u64 {
+    let n = header.len()
+    let i: u64 = 0
+    while i + 5 <= n {
+        if header.byte(i) == '/' && i + 1 < n && header.byte(i + 1) == '/' {
+            while i < n && header.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if header.byte(i) == 'w' && header.byte(i + 1) == 'h' && header.byte(i + 2) == 'e' && header.byte(i + 3) == 'r' && header.byte(i + 4) == 'e' {
+            let prev_ok = i == 0 || !is_ident_byte(header.byte(i - 1))
+            let next_ok = i + 5 >= n || !is_ident_byte(header.byte(i + 5))
+            if prev_ok && next_ok {
+                return i
+            }
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn expr_returns_param_in_err(ast: Ast, expr_id: u32, pname: str) -> bool {
+    expr_returns_param_in_err_d(ast, expr_id, pname, 0)
+}
+
+priv fn expr_returns_param_in_err_d(ast: Ast, expr_id: u32, pname: str, depth: u32) -> bool {
+    if expr_id == NO_ID || depth > 16 || expr_id.to_u64() >= ast.exprs.len() { return false }
+    match ast.exprs[expr_id.to_u64()].kind {
+        .Block { stmts, tail, .. } => {
+            for i in 0..stmts.len {
+                let idx = (stmts.start + i).to_u64()
+                if idx < ast.id_pool.len() {
+                    let sid = ast.id_pool[idx]
+                    if sid.to_u64() < ast.stmts.len() {
+                        match ast.stmts[sid.to_u64()].kind {
+                            .Expr { expr, .. } => { if expr_returns_param_in_err_d(ast, expr, pname, depth + 1) { return true } }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            expr_returns_param_in_err_d(ast, tail, pname, depth + 1)
+        }
+        .If { then_br, else_br, .. } => expr_returns_param_in_err_d(ast, then_br, pname, depth + 1) || expr_returns_param_in_err_d(ast, else_br, pname, depth + 1)
+        .Match { arms, .. } => {
+            for ai in 0..arms.len {
+                let aidx = (arms.start + ai).to_u64()
+                if aidx < ast.id_pool.len() {
+                    let aid = ast.id_pool[aidx]
+                    if aid.to_u64() < ast.arms.len() && expr_returns_param_in_err_d(ast, ast.arms[aid.to_u64()].body, pname, depth + 1) { return true }
+                }
+            }
+            false
+        }
+        .Return { val } => expr_returns_param_in_err_d(ast, val, pname, depth + 1)
+        .Call { callee, args, .. } => {
+            if callee != NO_ID && callee.to_u64() < ast.exprs.len() && ast.exprs[callee.to_u64()].kind is .Path { path: cp, .. } {
+                let cpr = span_str(ast.src, cp)
+                if (cpr == "Err" || cpr == "Result::Err") && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                    let a0 = unwrap_parens_id(ast, ast.id_pool[args.start.to_u64()])
+                    if a0 != NO_ID && a0.to_u64() < ast.exprs.len() && ast.exprs[a0.to_u64()].kind is .Path { path: ap, .. } && span_str(ast.src, ap) == pname {
+                        return true
+                    }
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn extract_raw_where_bounds(src: str, span: Span, body_id: u32, ast: Ast) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    let end_off = if body_id != NO_ID && body_id.to_u64() < ast.exprs.len() {
+        ast.exprs[body_id.to_u64()].span.start
+    } else {
+        span.end
+    }
+    if end_off <= span.start {
+        return out
+    }
+    let header = span_str(src, Span { start: span.start, end: end_off })
+    let wpos = find_where_keyword(header)
+    if wpos >= header.len() {
+        return out
+    }
+    let tail_v: view str = header[(wpos + 5)..header.len()]
+    let clauses = split_top_level_commas(tail_v.trim())
+    for ci in 0..clauses.len() {
+        let cl = clauses[ci].trim()
+        if cl.is_empty() || cl.starts_with("'") {
+            continue
+        }
+        let colon = cl.len()
+        let ci_pos: u64 = 0
+        while ci_pos < cl.len() {
+            if cl.byte(ci_pos) == ':' {
+                if ci_pos + 1 < cl.len() && cl.byte(ci_pos + 1) == ':' {
+                    ci_pos += 2
+                    continue
+                }
+                colon = ci_pos
+                break
+            }
+            ci_pos += 1
+        }
+        if colon == 0 || colon + 1 >= cl.len() {
+            continue
+        }
+        let lhs_v: view str = cl[0..colon]
+        let lhs = lhs_v.trim()
+        if lhs.is_empty() || lhs.contains("<") || lhs.contains("::") || lhs.contains(" ") {
+            continue
+        }
+        let rhs_v: view str = cl[(colon + 1)..cl.len()]
+        let rhs_t = rhs_v.trim()
+        if !rhs_t.is_empty() {
+            out.insert(escape_blood_ident(lhs), rhs_t)
         }
     }
     out
@@ -3926,7 +4138,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     }
     let (line, _) = line_col(ast.src, fn_d.span.start)
     let raw_name = span_str(ast.src, fn_d.name)
-    let is_pub = fn_d.vis is .Pub || fn_d.vis is .PubCrate || !trait_name.is_empty()
+    let is_pub = fn_d.vis is .Pub || fn_d.vis is .PubCrate || fn_d.vis is .PubSuper || !trait_name.is_empty()
     let owner_base = if owner_ty.is_empty() { "" } else { strip_generic_args(owner_ty) }
     let method_name = if owner_ty.is_empty() { escape_blood_ident(raw_name) } else { escape_reserved_method(raw_name) }
     let blood_name = if owner_ty.is_empty() {
@@ -4084,28 +4296,38 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
         }
         ctx.fn_param_assoc_substs = param_assocs
     }
+    let pre_where_fb = extract_raw_where_bounds(ast.src, fn_d.span, fn_d.body, ast)
     for gi in 0..fn_d.generics.len {
         let gidx = (fn_d.generics.start + gi).to_u64()
         if gidx < ast.id_pool.len() {
             let gid = ast.id_pool[gidx]
             if gid.to_u64() < ast.generic_params.len() {
                 let gp = ast.generic_params[gid.to_u64()]
-                if !gp.is_const && gp.bounds.start < gp.bounds.end {
-                    let braw = span_str(ast.src, gp.bounds)
-                    let fsig = extract_fn_bound_sig(braw)
-                    if !fsig.is_empty() {
-                        let qsig = strip_self_crate_prefix(ctx, expand_qualified_non_generic_aliases(ctx, expand_generic_type_aliases(ctx, qualify_dep_ident(ctx, replace_self_ty(fsig, owner_ty)))))
-                        ctx.fn_bound_substs.insert(span_str(ast.src, gp.name), qsig)
+                if !gp.is_const {
+                    let gnm_fb = span_str(ast.src, gp.name)
+                    let braw = if gp.bounds.start < gp.bounds.end {
+                        span_str(ast.src, gp.bounds)
+                    } else if pre_where_fb.get_view(escape_blood_ident(gnm_fb)) is .Some(wb_fb) {
+                        wb_fb.to_owned()
                     } else {
-                        let sconv = extract_str_conv_bound(braw)
-                        if !sconv.is_empty() {
-                            let qsconv = strip_self_crate_prefix(ctx, expand_qualified_non_generic_aliases(ctx, expand_generic_type_aliases(ctx, qualify_dep_ident(ctx, replace_self_ty(sconv, owner_ty)))))
-                            ctx.fn_bound_substs.insert(span_str(ast.src, gp.name), qsconv)
+                        ""
+                    }
+                    if !braw.is_empty() {
+                        let fsig = extract_fn_bound_sig(braw)
+                        if !fsig.is_empty() {
+                            let qsig = strip_self_crate_prefix(ctx, expand_qualified_non_generic_aliases(ctx, expand_generic_type_aliases(ctx, qualify_dep_ident(ctx, replace_self_ty(fsig, owner_ty)))))
+                            ctx.fn_bound_substs.insert(gnm_fb, qsig)
                         } else {
-                            let ity = extract_iter_bound_ty(braw)
-                            if !ity.is_empty() {
-                                let qity = strip_self_crate_prefix(ctx, expand_qualified_non_generic_aliases(ctx, expand_generic_type_aliases(ctx, qualify_dep_ident(ctx, replace_self_ty(ity, owner_ty)))))
-                                ctx.fn_bound_substs.insert(span_str(ast.src, gp.name), qity)
+                            let sconv = extract_str_conv_bound(braw)
+                            if !sconv.is_empty() {
+                                let qsconv = strip_self_crate_prefix(ctx, expand_qualified_non_generic_aliases(ctx, expand_generic_type_aliases(ctx, qualify_dep_ident(ctx, replace_self_ty(sconv, owner_ty)))))
+                                ctx.fn_bound_substs.insert(gnm_fb, qsconv)
+                            } else {
+                                let ity = extract_iter_bound_ty(braw)
+                                if !ity.is_empty() {
+                                    let qity = strip_self_crate_prefix(ctx, expand_qualified_non_generic_aliases(ctx, expand_generic_type_aliases(ctx, qualify_dep_ident(ctx, replace_self_ty(ity, owner_ty)))))
+                                    ctx.fn_bound_substs.insert(gnm_fb, qity)
+                                }
                             }
                         }
                     }

@@ -2905,7 +2905,7 @@ test "emit and e2e blood check wave 35b where fnmut and fnptr alias" {
     """
     let out = transpile_source(src.clone(), TranspileOptions {})
     assert out.parse_errors.is_empty()
-    assert out.code.contains("pub fn run_cb<T, F>")
+    assert out.code.contains("pub fn run_cb<T>(move x: T, _f: |mut State, T| -> ()) -> T")
     assert !out.code.contains("FnMut")
     assert !out.code.contains("-> ()<State>")
     provide { std.sys.Host } {
@@ -6558,5 +6558,72 @@ test "emit and e2e blood test wave 52a trie cursor walk and dijkstra ordered map
     assert out.code.contains("let trie: Trie<i32, i32> = Trie.new()")
     provide { std.sys.Host } {
         check_emitted_pkg("wave52a_trie_dijkstra", src)?
+    }
+}
+
+test "emit and e2e blood check wave 53a where fn bounds doc comment where asref bytes manual hash ord" {
+    let src = """
+    use std::cmp;
+    use std::hash::{Hash, Hasher};
+
+    pub struct Blk {
+        len: u32,
+        data: [u8; 4],
+    }
+
+    impl PartialEq for Blk {
+        fn eq(&self, other: &Blk) -> bool {
+            (self.len, &self.data[..]).eq(&(other.len, &other.data[..]))
+        }
+    }
+    impl Eq for Blk {}
+    impl Ord for Blk {
+        fn cmp(&self, other: &Blk) -> cmp::Ordering {
+            (self.len, &self.data[..]).cmp(&(other.len, &other.data[..]))
+        }
+    }
+    impl PartialOrd for Blk {
+        fn partial_cmp(&self, other: &Blk) -> Option<cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Hash for Blk {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.len.hash(state);
+            self.data.hash(state);
+        }
+    }
+
+    #[derive(Eq, PartialEq, Ord, PartialOrd, Hash)]
+    pub struct Outer {
+        pub blk: Blk,
+    }
+
+    pub fn from_bytes<D: AsRef<[u8]>>(d: D) -> usize {
+        d.as_ref().len()
+    }
+
+    pub struct Cur {
+        pub i: usize,
+    }
+
+    /// Runs `read` where bytes are consumed.
+    pub fn run_cb<F, R, E>(cur: &mut Cur, err: E, read: F) -> Result<R, E>
+    where
+        F: FnOnce(&mut Cur) -> Result<R, E>,
+    {
+        let r = read(cur)?;
+        if cur.i > 0 { Ok(r) } else { Err(err) }
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("pub fn from_bytes(d: [u8])")
+    assert out.code.contains("read: |mut Cur| -> Result<R, E>")
+    assert out.code.contains("move err: E")
+    assert out.code.contains("std.Hash.hash(")
+    assert out.code.contains("Ordering.Less")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave53a_where_fn_manual_ord_hash", src)?
     }
 }
