@@ -1073,19 +1073,33 @@ priv fn is_tenum_tag(s: str) -> bool {
 }
 
 priv fn is_any_tenum_tag(s: str) -> bool {
-    s.starts_with("tenum:") || s.starts_with("ref_tenum:") || s.starts_with("mut_tenum:") || s.starts_with("opt_tenum:") || s.starts_with("res_tenum:")
+    s.starts_with("tenum:") || s.starts_with("ref_tenum:") || s.starts_with("mut_tenum:") || s.starts_with("opt_tenum:") || s.starts_with("res_tenum:") || s.starts_with("slice_tenum:") || s.starts_with("vec_tenum:") || s.starts_with("mut_slice_tenum:")
 }
 
 priv fn tenum_raw_spec(s: str) -> str {
     let base = bridge_strip_err_meta(s)
     if base.starts_with("tenum:") {
         base
-    } else if is_any_tenum_tag(base) {
+    } else if base.starts_with("ref_tenum:") || base.starts_with("mut_tenum:") || base.starts_with("opt_tenum:") || base.starts_with("res_tenum:") || base.starts_with("vec_tenum:") {
         let rest_v: view str = base[10..base.len()]
+        "tenum:${rest_v.to_owned()}"
+    } else if base.starts_with("slice_tenum:") {
+        let rest_v: view str = base[12..base.len()]
+        "tenum:${rest_v.to_owned()}"
+    } else if base.starts_with("mut_slice_tenum:") {
+        let rest_v: view str = base[16..base.len()]
         "tenum:${rest_v.to_owned()}"
     } else {
         ""
     }
+}
+
+priv fn tenum_type_name(s: str) -> str {
+    let raw = tenum_raw_spec(s)
+    let bar = raw.find("|") catch { NotFound { .. } => return "" }
+    if bar <= 6 { return "" }
+    let nv: view str = raw[6..bar]
+    nv.to_owned()
 }
 
 priv fn tenum_zero_blood(ty: str) -> str {
@@ -1291,7 +1305,7 @@ priv fn build_tenum_struct_fields(spec: str) -> Vec<BridgeStructField> {
     out
 }
 
-priv fn push_blood_tenum_from_slots_mode(mut out: std.bytes.Bytes, spec: str, sfs: Vec<BridgeStructField>, arg_i: u64, is_mut: bool) {
+priv fn push_blood_tenum_from_slots_idx(mut out: std.bytes.Bytes, spec: str, sfs: Vec<BridgeStructField>, arg_i: u64, idx_var: str, is_mut: bool) {
     let bar = spec.find("|") catch { NotFound { .. } => return }
     let ename_v: view str = spec[6..bar]
     let ename = ename_v.to_owned()
@@ -1299,7 +1313,9 @@ priv fn push_blood_tenum_from_slots_mode(mut out: std.bytes.Bytes, spec: str, sf
     let body = body_v.to_owned()
     let vars = body.split(";")
     out.push_str("(match ")
-    if is_mut {
+    if !idx_var.is_empty() {
+        out.push_str("x${arg_i}_f0[${idx_var}]")
+    } else if is_mut {
         out.push_str("(if x${arg_i}_f0.len() > 0 { x${arg_i}_f0[0] } else { 0 })")
     } else {
         out.push_str("x${arg_i}_f0")
@@ -1335,7 +1351,9 @@ priv fn push_blood_tenum_from_slots_mode(mut out: std.bytes.Bytes, spec: str, sf
                     let fn_v: view str = ftok[0..eqp]
                     out.push_str("${fn_v.trim()}: ")
                 }
-                if is_mut {
+                if !idx_var.is_empty() {
+                    out.push_str("x${arg_i}_f${slot}[${idx_var}]")
+                } else if is_mut {
                     let z = if slot < sfs.len() { tenum_zero_blood(sfs[slot].ty) } else { "0" }
                     out.push_str("(if x${arg_i}_f${slot}.len() > 0 { x${arg_i}_f${slot}[0] } else { ${z} })")
                 } else {
@@ -1350,7 +1368,11 @@ priv fn push_blood_tenum_from_slots_mode(mut out: std.bytes.Bytes, spec: str, sf
     out.push_str(" })")
 }
 
-priv fn push_blood_tenum_write_expr(mut out: std.bytes.Bytes, spec: str, sfs: Vec<BridgeStructField>, val_expr: str, out_prefix: str, indent: str, ret_val: str) {
+priv fn push_blood_tenum_from_slots_mode(mut out: std.bytes.Bytes, spec: str, sfs: Vec<BridgeStructField>, arg_i: u64, is_mut: bool) {
+    push_blood_tenum_from_slots_idx(mut out, spec, sfs, arg_i, "", is_mut)
+}
+
+priv fn push_blood_tenum_write_idx(mut out: std.bytes.Bytes, spec: str, sfs: Vec<BridgeStructField>, val_expr: str, out_prefix: str, idx_expr: str, indent: str, ret_val: str) {
     let bar = spec.find("|") catch { NotFound { .. } => return }
     let body_v: view str = spec[(bar + 1)..spec.len()]
     let body = body_v.to_owned()
@@ -1388,15 +1410,28 @@ priv fn push_blood_tenum_write_expr(mut out: std.bytes.Bytes, spec: str, sfs: Ve
             out.push_str(if is_struct_v { " }" } else { ")" })
         }
         out.push_str(" => {\n")
-        out.push_str("${indent}        if ${out_prefix}0.len() > 0 { ${out_prefix}0[0] = ${vi} }\n")
-        for si in 1..sfs.len() {
-            out.push_str("${indent}        if ${out_prefix}${si}.len() > 0 { ${out_prefix}${si}[0] = ")
-            if si >= v_start && si < v_start + v_cnt {
-                out.push_str("_p${si - v_start}")
-            } else {
-                out.push_str(tenum_zero_blood(sfs[si].ty))
+        if !idx_expr.is_empty() {
+            out.push_str("${indent}        ${out_prefix}0[${idx_expr}] = ${vi}\n")
+            for si in 1..sfs.len() {
+                out.push_str("${indent}        ${out_prefix}${si}[${idx_expr}] = ")
+                if si >= v_start && si < v_start + v_cnt {
+                    out.push_str("_p${si - v_start}")
+                } else {
+                    out.push_str(tenum_zero_blood(sfs[si].ty))
+                }
+                out.push_str("\n")
             }
-            out.push_str(" }\n")
+        } else {
+            out.push_str("${indent}        if ${out_prefix}0.len() > 0 { ${out_prefix}0[0] = ${vi} }\n")
+            for si in 1..sfs.len() {
+                out.push_str("${indent}        if ${out_prefix}${si}.len() > 0 { ${out_prefix}${si}[0] = ")
+                if si >= v_start && si < v_start + v_cnt {
+                    out.push_str("_p${si - v_start}")
+                } else {
+                    out.push_str(tenum_zero_blood(sfs[si].ty))
+                }
+                out.push_str(" }\n")
+            }
         }
         if !ret_val.is_empty() {
             out.push_str("${indent}        ${ret_val}\n")
@@ -1404,6 +1439,10 @@ priv fn push_blood_tenum_write_expr(mut out: std.bytes.Bytes, spec: str, sfs: Ve
         out.push_str("${indent}    }\n")
     }
     out.push_str("${indent}}")
+}
+
+priv fn push_blood_tenum_write_expr(mut out: std.bytes.Bytes, spec: str, sfs: Vec<BridgeStructField>, val_expr: str, out_prefix: str, indent: str, ret_val: str) {
+    push_blood_tenum_write_idx(mut out, spec, sfs, val_expr, out_prefix, "", indent, ret_val)
 }
 
 priv fn push_struct_field_to_blood(mut out: std.bytes.Bytes, sf: BridgeStructField, expr: str) {
@@ -2237,7 +2276,7 @@ priv fn has_opt_struct_slice_arg(f: BridgeFn) -> bool {
 }
 
 priv fn is_mut_struct_slice_arg(arg: BridgeArg) -> bool {
-    (arg.orig_size.starts_with("mut_slice_struct:") || arg.orig_size.starts_with("mut_arr_struct:")) && arg.struct_fields.len() > 0
+    (arg.orig_size.starts_with("mut_slice_struct:") || arg.orig_size.starts_with("mut_slice_tenum:") || arg.orig_size.starts_with("mut_arr_struct:")) && arg.struct_fields.len() > 0
 }
 
 priv fn has_mut_struct_slice_arg(f: BridgeFn) -> bool {
@@ -2250,11 +2289,11 @@ priv fn has_mut_struct_slice_arg(f: BridgeFn) -> bool {
 }
 
 priv fn is_struct_slice_arg(arg: BridgeArg) -> bool {
-    (arg.orig_size.starts_with("slice_struct:") || arg.orig_size.starts_with("vec_struct:") || arg.orig_size.starts_with("mut_slice_struct:") || arg.orig_size.starts_with("mut_vec_struct:") || arg.orig_size.starts_with("arr_struct:") || arg.orig_size.starts_with("ref_arr_struct:") || arg.orig_size.starts_with("mut_arr_struct:")) && arg.struct_fields.len() > 0
+    (arg.orig_size.starts_with("slice_struct:") || arg.orig_size.starts_with("vec_struct:") || arg.orig_size.starts_with("mut_slice_struct:") || arg.orig_size.starts_with("mut_vec_struct:") || arg.orig_size.starts_with("arr_struct:") || arg.orig_size.starts_with("ref_arr_struct:") || arg.orig_size.starts_with("mut_arr_struct:") || arg.orig_size.starts_with("slice_tenum:") || arg.orig_size.starts_with("vec_tenum:") || arg.orig_size.starts_with("mut_slice_tenum:")) && arg.struct_fields.len() > 0
 }
 
 priv fn is_vec_struct_ret(f: BridgeFn) -> bool {
-    (f.orig_ret.starts_with("vec_struct:") || f.orig_ret.starts_with("opt_vec_struct:") || f.orig_ret.starts_with("res_vec_struct:") || f.orig_ret.starts_with("arr_struct:")) && f.ret_struct_fields.len() > 0
+    (f.orig_ret.starts_with("vec_struct:") || f.orig_ret.starts_with("vec_tenum:") || f.orig_ret.starts_with("opt_vec_struct:") || f.orig_ret.starts_with("res_vec_struct:") || f.orig_ret.starts_with("arr_struct:")) && f.ret_struct_fields.len() > 0
 }
 
 priv fn is_vec_str_ret(f: BridgeFn) -> bool {
@@ -2292,6 +2331,9 @@ priv fn has_struct_slice_arg(f: BridgeFn) -> bool {
 }
 
 priv fn struct_slice_type_name(osz: str) -> str {
+    if is_any_tenum_tag(osz) {
+        return tenum_type_name(osz)
+    }
     let arr_off: u64 = if osz.starts_with("mut_arr_struct:") { 15 }
         else if osz.starts_with("ref_arr_struct:") { 15 }
         else if osz.starts_with("arr_struct:") { 11 }
@@ -2683,6 +2725,15 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str, enums: Map<str
                     is_mut = true
                     orig_size = "mut_slice_enum:${elem}"
                     ty = "mut [u32]"
+                } else if rnorm.starts_with("&mut [") && rnorm.ends_with("]") && rnorm.len() > 7 && tenums.get_view(normalize_spaces(rnorm[6..(rnorm.len() - 1)])) is .Some(tspec) {
+                    let elem = normalize_spaces(rnorm[6..(rnorm.len() - 1)])
+                    let tfs = build_tenum_struct_fields(tspec)
+                    if tfs.len() >= 2 {
+                        struct_fs = move tfs
+                        is_mut = true
+                        orig_size = "mut_slice_${tspec.to_owned()}"
+                        ty = "mut [struct:${elem}]"
+                    }
                 } else if rnorm.starts_with("&mut [") && rnorm.ends_with("]") && rnorm.len() > 7 && structs.get_view(normalize_spaces(rnorm[6..(rnorm.len() - 1)])) is .Some(sfs) && sfs.len() <= 4 {
                     let elem = normalize_spaces(rnorm[6..(rnorm.len() - 1)])
                     for si in 0..sfs.len() { struct_fs.push(sfs[si].clone()) }
@@ -2694,6 +2745,14 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str, enums: Map<str
                     for ei in 0..evs.len() { enum_vs.push(evs[ei].clone()) }
                     orig_size = "slice_enum:${elem}"
                     ty = "[u32]"
+                } else if rnorm.starts_with("&[") && rnorm.ends_with("]") && rnorm.len() > 3 && tenums.get_view(normalize_spaces(rnorm[2..(rnorm.len() - 1)])) is .Some(tspec) {
+                    let elem = normalize_spaces(rnorm[2..(rnorm.len() - 1)])
+                    let tfs = build_tenum_struct_fields(tspec)
+                    if tfs.len() >= 2 {
+                        struct_fs = move tfs
+                        orig_size = "slice_${tspec.to_owned()}"
+                        ty = "[struct:${elem}]"
+                    }
                 } else if rnorm.starts_with("&[") && rnorm.ends_with("]") && rnorm.len() > 3 && structs.get_view(normalize_spaces(rnorm[2..(rnorm.len() - 1)])) is .Some(sfs) && sfs.len() <= 4 {
                     let elem = normalize_spaces(rnorm[2..(rnorm.len() - 1)])
                     for si in 0..sfs.len() { struct_fs.push(sfs[si].clone()) }
@@ -2713,6 +2772,13 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str, enums: Map<str
                         for ei in 0..evs.len() { enum_vs.push(evs[ei].clone()) }
                         orig_size = "vec_enum:${elem}"
                         ty = "[u32]"
+                    } else if tenums.get_view(elem) is .Some(tspec) {
+                        let tfs = build_tenum_struct_fields(tspec)
+                        if tfs.len() >= 2 {
+                            struct_fs = move tfs
+                            orig_size = "vec_${tspec.to_owned()}"
+                            ty = "[struct:${elem}]"
+                        }
                     } else if structs.get_view(elem) is .Some(sfs) && sfs.len() <= 4 {
                         for si in 0..sfs.len() { struct_fs.push(sfs[si].clone()) }
                         orig_size = "vec_struct:${elem}"
@@ -2721,7 +2787,7 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str, enums: Map<str
                     else if elem == "isize" { orig_size = "vec_isize" }
                     else { orig_size = "vec" }
                 }
-                if !orig_size.starts_with("mut_vec") && orig_size != "mut_str" && !orig_size.starts_with("opt_arr") && !orig_size.starts_with("slice_enum:") && !orig_size.starts_with("vec_enum:") && !orig_size.starts_with("mut_slice_enum:") && !orig_size.starts_with("arr_enum:") && !orig_size.starts_with("slice_struct:") && !orig_size.starts_with("vec_struct:") && !orig_size.starts_with("mut_slice_struct:") {
+                if !orig_size.starts_with("mut_vec") && orig_size != "mut_str" && !orig_size.starts_with("opt_arr") && !orig_size.starts_with("slice_enum:") && !orig_size.starts_with("vec_enum:") && !orig_size.starts_with("mut_slice_enum:") && !orig_size.starts_with("arr_enum:") && !orig_size.starts_with("slice_struct:") && !orig_size.starts_with("vec_struct:") && !orig_size.starts_with("mut_slice_struct:") && !is_any_tenum_tag(orig_size) {
                     ty = rust_to_abi_type(rhs_raw)
                 }
                 if is_abi_mut_slice(ty) {
@@ -2865,6 +2931,14 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str, enums: Map<str
             for ei in 0..evs.len() { enum_vs.push(evs[ei].clone()) }
             orig_size = if is_mut { "mut_slice_enum:${elem}" } else { "slice_enum:${elem}" }
             ty = if is_mut { "mut [u32]" } else { "[u32]" }
+        } else if norm.starts_with("[") && norm.ends_with("]") && norm.len() > 2 && tenums.get_view(normalize_spaces(norm[1..(norm.len() - 1)])) is .Some(tspec) {
+            let elem = normalize_spaces(norm[1..(norm.len() - 1)])
+            let tfs = build_tenum_struct_fields(tspec)
+            if tfs.len() >= 2 {
+                struct_fs = move tfs
+                orig_size = if is_mut { "mut_slice_${tspec.to_owned()}" } else { "slice_${tspec.to_owned()}" }
+                ty = if is_mut { "mut [struct:${elem}]" } else { "[struct:${elem}]" }
+            }
         } else if norm.starts_with("[") && norm.ends_with("]") && norm.len() > 2 && structs.get_view(normalize_spaces(norm[1..(norm.len() - 1)])) is .Some(sfs) && sfs.len() <= 4 {
             let elem = normalize_spaces(norm[1..(norm.len() - 1)])
             for si in 0..sfs.len() { struct_fs.push(sfs[si].clone()) }
@@ -2877,6 +2951,13 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str, enums: Map<str
                 for ei in 0..evs.len() { enum_vs.push(evs[ei].clone()) }
                 orig_size = if is_mut { "mut_vec_enum:${elem_raw}" } else { "vec_enum:${elem_raw}" }
                 ty = if is_mut { "mut [u32]" } else { "[u32]" }
+            } else if tenums.get_view(elem_raw) is .Some(tspec) && !is_mut {
+                let tfs = build_tenum_struct_fields(tspec)
+                if tfs.len() >= 2 {
+                    struct_fs = move tfs
+                    orig_size = "vec_${tspec.to_owned()}"
+                    ty = "[struct:${elem_raw}]"
+                }
             } else if structs.get_view(elem_raw) is .Some(sfs) && sfs.len() <= 4 {
                 for si in 0..sfs.len() { struct_fs.push(sfs[si].clone()) }
                 orig_size = if is_mut { "mut_vec_struct:${elem_raw}" } else { "vec_struct:${elem_raw}" }
@@ -3188,6 +3269,14 @@ priv fn parse_pub_fn_line_impl(line: str, is_rust: bool, enums: Map<str, Vec<str
             ret_err_struct_fs = move esfs
             orig_ret = "res_vec_str${es_sfx}"
             ret_ty = "Result<Vec<str>, ${es_ty}>"
+        }
+    } else if is_abi_vec_return(ret_norm) && tenums.get_view(abi_vec_inner(ret_norm)) is .Some(tspec) {
+        let tname = abi_vec_inner(ret_norm)
+        let tfs = build_tenum_struct_fields(tspec)
+        if tfs.len() >= 2 {
+            ret_struct_fs = move tfs
+            orig_ret = "vec_${tspec.to_owned()}"
+            ret_ty = "Vec<struct:${tname}>"
         }
     } else if is_abi_vec_return(ret_norm) && structs.get_view(abi_vec_inner(ret_norm)) is .Some(sfs) && sfs.len() <= 4 {
         let sname = abi_vec_inner(ret_norm)
@@ -3866,7 +3955,7 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
             } else if is_struct_slice_arg(f.args[i]) {
                 if is_mut_struct_slice_arg(f.args[i]) || is_mut_vec_struct_arg(f.args[i]) {
                     call_buf.push_str("mut _sv${i}")
-                } else if f.args[i].orig_size.starts_with("vec_struct:") || f.args[i].orig_size.starts_with("arr_struct:") || f.args[i].orig_size.starts_with("ref_arr_struct:") {
+                } else if f.args[i].orig_size.starts_with("vec_struct:") || f.args[i].orig_size.starts_with("vec_tenum:") || f.args[i].orig_size.starts_with("arr_struct:") || f.args[i].orig_size.starts_with("ref_arr_struct:") {
                     call_buf.push_str("_sv${i}")
                 } else {
                     call_buf.push_str("_sv${i}.view_of()")
@@ -4016,7 +4105,11 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
                         out.push_str("if x${mi}_f${fi}${isfx}.len() < _sln${mi} { _sln${mi} = x${mi}_f${fi}${isfx}.len() }\n    ")
                     }
                     out.push_str("let _sv${mi}: Vec<${sname}> = Vec.with_capacity(_sln${mi})\n    for _si${mi} in 0.._sln${mi} { _sv${mi}.push(")
-                    push_blood_soa_struct_ctor_sfx(mut out, sname, sfs, mi, "_si${mi}", isfx)
+                    if is_any_tenum_tag(f.args[mi].orig_size) {
+                        push_blood_tenum_from_slots_idx(mut out, tenum_raw_spec(f.args[mi].orig_size), sfs, mi, "_si${mi}", false)
+                    } else {
+                        push_blood_soa_struct_ctor_sfx(mut out, sname, sfs, mi, "_si${mi}", isfx)
+                    }
                     out.push_str(") }\n    ")
                 } else if is_mut_struct_arg(f.args[mi]) {
                     if f.args[mi].orig_size.starts_with("mut_tenum:") {
@@ -4052,10 +4145,16 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
                 } else if is_mut_struct_slice_arg(f.args[mi]) {
                     let sfs = f.args[mi].struct_fields
                     out.push_str("    let _smn${mi} = if _sv${mi}.len() < _sln${mi} { _sv${mi}.len() } else { _sln${mi} }\n    for _sw${mi} in 0.._smn${mi} {\n")
-                    for fi in 0..sfs.len() {
-                        out.push_str("        x${mi}_f${fi}[_sw${mi}] = ")
-                        push_struct_field_from_blood(mut out, sfs[fi], "_sv${mi}[_sw${mi}].${bridge_sf_access(sfs[fi])}")
+                    if f.args[mi].orig_size.starts_with("mut_slice_tenum:") {
+                        out.push_str("        ")
+                        push_blood_tenum_write_idx(mut out, tenum_raw_spec(f.args[mi].orig_size), sfs, "_sv${mi}[_sw${mi}]", "x${mi}_f", "_sw${mi}", "        ", "")
                         out.push_str("\n")
+                    } else {
+                        for fi in 0..sfs.len() {
+                            out.push_str("        x${mi}_f${fi}[_sw${mi}] = ")
+                            push_struct_field_from_blood(mut out, sfs[fi], "_sv${mi}[_sw${mi}].${bridge_sf_access(sfs[fi])}")
+                            out.push_str("\n")
+                        }
                     }
                     out.push_str("    }\n")
                 } else if is_mut_enum_vec_arg(f.args[mi]) {
@@ -4137,10 +4236,16 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
                         out.push_str("    if out_${fi}.len() < _sn { _sn = out_${fi}.len() }\n")
                     }
                     out.push_str("    for _si in 0.._sn {\n")
-                    for fi in 0..f.ret_struct_fields.len() {
-                        out.push_str("        out_${fi}[_si] = ")
-                        push_struct_field_from_blood(mut out, f.ret_struct_fields[fi], "_sv[_si].${bridge_sf_access(f.ret_struct_fields[fi])}")
+                    if f.orig_ret.starts_with("vec_tenum:") {
+                        out.push_str("        ")
+                        push_blood_tenum_write_idx(mut out, tenum_raw_spec(f.orig_ret), f.ret_struct_fields, "_sv[_si]", "out_", "_si", "        ", "")
                         out.push_str("\n")
+                    } else {
+                        for fi in 0..f.ret_struct_fields.len() {
+                            out.push_str("        out_${fi}[_si] = ")
+                            push_struct_field_from_blood(mut out, f.ret_struct_fields[fi], "_sv[_si].${bridge_sf_access(f.ret_struct_fields[fi])}")
+                            out.push_str("\n")
+                        }
                     }
                     out.push_str("    }\n    if out_len.len() > 0 { out_len[0] = _sn }\n    1")
                 }
@@ -4416,10 +4521,16 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
                 } else if is_mut_struct_slice_arg(f.args[mi]) {
                     let sfs = f.args[mi].struct_fields
                     out.push_str("    let _smn${mi} = if _sv${mi}.len() < _sln${mi} { _sv${mi}.len() } else { _sln${mi} }\n    for _sw${mi} in 0.._smn${mi} {\n")
-                    for fi in 0..sfs.len() {
-                        out.push_str("        x${mi}_f${fi}[_sw${mi}] = ")
-                        push_struct_field_from_blood(mut out, sfs[fi], "_sv${mi}[_sw${mi}].${bridge_sf_access(sfs[fi])}")
+                    if f.args[mi].orig_size.starts_with("mut_slice_tenum:") {
+                        out.push_str("        ")
+                        push_blood_tenum_write_idx(mut out, tenum_raw_spec(f.args[mi].orig_size), sfs, "_sv${mi}[_sw${mi}]", "x${mi}_f", "_sw${mi}", "        ", "")
                         out.push_str("\n")
+                    } else {
+                        for fi in 0..sfs.len() {
+                            out.push_str("        x${mi}_f${fi}[_sw${mi}] = ")
+                            push_struct_field_from_blood(mut out, sfs[fi], "_sv${mi}[_sw${mi}].${bridge_sf_access(sfs[fi])}")
+                            out.push_str("\n")
+                        }
                     }
                     out.push_str("    }\n")
                 } else if is_mut_enum_vec_arg(f.args[mi]) {

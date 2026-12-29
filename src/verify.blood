@@ -271,12 +271,91 @@ priv fn verify_tenum_raw_spec(s: str) -> str {
     let base = bridge_strip_err_meta(s)
     if base.starts_with("tenum:") {
         base
-    } else if base.starts_with("ref_tenum:") || base.starts_with("mut_tenum:") || base.starts_with("opt_tenum:") || base.starts_with("res_tenum:") {
+    } else if base.starts_with("ref_tenum:") || base.starts_with("mut_tenum:") || base.starts_with("opt_tenum:") || base.starts_with("res_tenum:") || base.starts_with("vec_tenum:") {
         let rest_v: view str = base[10..base.len()]
+        "tenum:${rest_v.to_owned()}"
+    } else if base.starts_with("slice_tenum:") {
+        let rest_v: view str = base[12..base.len()]
+        "tenum:${rest_v.to_owned()}"
+    } else if base.starts_with("mut_slice_tenum:") {
+        let rest_v: view str = base[16..base.len()]
         "tenum:${rest_v.to_owned()}"
     } else {
         ""
     }
+}
+
+priv fn split_verify_commas(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == ',' {
+            let pv: view str = s[start..i]
+            out.push(pv.trim())
+            start = i + 1
+        }
+    }
+    if start < s.len() {
+        let pv: view str = s[start..s.len()]
+        out.push(pv.trim())
+    }
+    out
+}
+
+priv fn verify_tenum_slice_build(arg: BridgeArg, s: u64, edges: bool, mut rng: Rng, is_mut: bool) -> (str, Vec<str>) {
+    let osz = arg.orig_size
+    let aty = arg.ty
+    let is_vs = osz.starts_with("vec_tenum:")
+    let n = s % 5
+    let sfs = arg.struct_fields
+    let raw = verify_tenum_raw_spec(osz)
+    let ob = std.bytes.Bytes.with_capacity(128)
+    ob.push_str(if is_vs || is_mut { "vec![" } else { "&[" })
+    let fbufs: Vec<std.bytes.Bytes> = []
+    for fi in 0..sfs.len() {
+        let b = std.bytes.Bytes.with_capacity(32)
+        b.push_str(if is_mut { "vec![" } else { "&[" })
+        fbufs.push(move b)
+    }
+    for k in 0..n {
+        if k > 0 {
+            ob.push_str(", ")
+            for fi in 0..sfs.len() { fbufs[fi].push_str(", ") }
+        }
+        let elem_arg = BridgeArg { name: "", ty: aty.clone(), is_mut: false, orig_size: raw.clone(), enum_variants: [], struct_fields: sfs.clone() }
+        let (oe, be) = verify_tenum_arg_exprs(elem_arg, s + k, edges, mut rng)
+        ob.push_str(oe)
+        let bparts = split_verify_commas(be)
+        for fi in 0..sfs.len() {
+            if fi < bparts.len() { fbufs[fi].push_str(bparts[fi]) }
+        }
+    }
+    ob.push_byte(']')
+    let fouts: Vec<str> = []
+    for fi in 0..sfs.len() {
+        let fb = std.mem.take(mut fbufs[fi])
+        fb.push_byte(']')
+        fouts.push(verify_bytes_str(move fb))
+    }
+    (verify_bytes_str(move ob), move fouts)
+}
+
+priv fn verify_tenum_vec_ret_exprs(f: BridgeFn, orig_call: str, bind_call: str) -> (str, str) {
+    let raw = verify_tenum_raw_spec(f.orig_ret)
+    let sfs = f.ret_struct_fields
+    let mb = verify_tenum_match_rust(raw, sfs, "__tv")
+    let bt = std.bytes.Bytes.with_capacity(64)
+    bt.push_str("(__t.0[__k]")
+    for si in 1..sfs.len() {
+        if sfs[si].ty.starts_with("f") { bt.push_str(", __t.${si}[__k].to_bits()") }
+        else { bt.push_str(", __t.${si}[__k]") }
+    }
+    bt.push_byte(')')
+    let bt_s = verify_bytes_str(move bt)
+    (
+        "(${orig_call}).into_iter().map(|__tv| ${mb}).collect::<Vec<_>>()",
+        "{ let __t = ${bind_call}; (0..__t.0.len()).map(|__k| ${bt_s}).collect::<Vec<_>>() }",
+    )
 }
 
 priv fn verify_tenum_arg_exprs(arg: BridgeArg, s: u64, edges: bool, mut rng: Rng) -> (str, str) {
@@ -1188,7 +1267,7 @@ priv fn emit_verify_main_body(
         let vectors: Vec<str> = []
         let has_mut_slice = false
         for j in 0..f.args.len() {
-            if is_abi_mut_slice(f.args[j].ty) || f.args[j].orig_size == "mut_vec_string" || ((f.args[j].orig_size.starts_with("mut_struct:") || f.args[j].orig_size.starts_with("mut_tenum:") || f.args[j].orig_size.starts_with("mut_slice_struct:") || f.args[j].orig_size.starts_with("mut_vec_struct:") || f.args[j].orig_size.starts_with("mut_arr_struct:")) && f.args[j].struct_fields.len() > 0) {
+            if is_abi_mut_slice(f.args[j].ty) || f.args[j].orig_size == "mut_vec_string" || ((f.args[j].orig_size.starts_with("mut_struct:") || f.args[j].orig_size.starts_with("mut_tenum:") || f.args[j].orig_size.starts_with("mut_slice_tenum:") || f.args[j].orig_size.starts_with("mut_slice_struct:") || f.args[j].orig_size.starts_with("mut_vec_struct:") || f.args[j].orig_size.starts_with("mut_arr_struct:")) && f.args[j].struct_fields.len() > 0) {
                 has_mut_slice = true
                 break
             }
@@ -1262,6 +1341,24 @@ priv fn emit_verify_main_body(
                         let o1 = if sfs[1].orig_ty == "usize" || sfs[1].orig_ty == "isize" { "(${l1}) as ${sfs[1].orig_ty}" } else { l1.clone() }
                         orig_args.push_str("(${o0}, ${o1})")
                         bind_args.push_str("${l0}, ${l1}")
+                    } else if f.args[j].orig_size.starts_with("mut_slice_tenum:") && f.args[j].struct_fields.len() > 0 {
+                        let sfs = f.args[j].struct_fields
+                        let (oe, fouts) = verify_tenum_slice_build(f.args[j], s, opts.edges, mut rng, true)
+                        out.push_str("        let mut __orig_a${j} = ${oe};\n")
+                        for fi in 0..sfs.len() {
+                            if fi > 0 { bind_args.push_str(", ") }
+                            out.push_str("        let mut __bind_a${j}_f${fi} = ${fouts[fi]};\n")
+                            bind_args.push_str("&mut __bind_a${j}_f${fi}")
+                        }
+                        orig_args.push_str("&mut __orig_a${j}")
+                    } else if (f.args[j].orig_size.starts_with("slice_tenum:") || f.args[j].orig_size.starts_with("vec_tenum:")) && f.args[j].struct_fields.len() > 0 {
+                        let sfs = f.args[j].struct_fields
+                        let (oe, fouts) = verify_tenum_slice_build(f.args[j], s, opts.edges, mut rng, false)
+                        orig_args.push_str(oe)
+                        for fi in 0..sfs.len() {
+                            if fi > 0 { bind_args.push_str(", ") }
+                            bind_args.push_str(fouts[fi])
+                        }
                     } else if (f.args[j].orig_size.starts_with("mut_slice_struct:") || f.args[j].orig_size.starts_with("mut_vec_struct:") || f.args[j].orig_size.starts_with("mut_arr_struct:")) && f.args[j].struct_fields.len() > 0 {
                         let sfs = f.args[j].struct_fields
                         let osz = f.args[j].orig_size
@@ -1534,7 +1631,9 @@ priv fn emit_verify_main_body(
                 let bind_a_str = verify_bytes_str(move bind_args)
                 let orig_call = "${orig_fn_path}(${orig_a_str})${orig_suffix}"
                 let bind_call = "bindings::${f.name}(${bind_a_str}).unwrap()${bind_suffix}"
-                let (orig_expr, bind_expr) = if f.ret_struct_fields.len() > 0 && (f.orig_ret.starts_with("vec_struct:") || f.orig_ret.starts_with("opt_vec_struct:") || f.orig_ret.starts_with("res_vec_struct:") || f.orig_ret.starts_with("arr_struct:")) {
+                let (orig_expr, bind_expr) = if f.ret_struct_fields.len() > 0 && f.orig_ret.starts_with("vec_tenum:") {
+                    verify_tenum_vec_ret_exprs(f, "${orig_fn_path}(${orig_a_str})", "bindings::${f.name}(${bind_a_str}).unwrap()")
+                } else if f.ret_struct_fields.len() > 0 && (f.orig_ret.starts_with("vec_struct:") || f.orig_ret.starts_with("opt_vec_struct:") || f.orig_ret.starts_with("res_vec_struct:") || f.orig_ret.starts_with("arr_struct:")) {
                 let sfs = f.ret_struct_fields
                 let ob = std.bytes.Bytes.with_capacity(64)
                 let bb = std.bytes.Bytes.with_capacity(64)
@@ -1741,6 +1840,21 @@ priv fn emit_verify_main_body(
                         out.push_str(" }).collect::<Vec<u32>>(), __bind_a${j}, \"${f.name} mut enum slice arg ${j} sample ${s}\");\n")
                     } else if f.args[j].orig_size == "mut_vec_string" {
                         out.push_str("                assert_eq!(__orig_a${j}, __bind_a${j}, \"${f.name} mut vec string arg ${j} sample ${s}\");\n")
+                    } else if f.args[j].orig_size.starts_with("mut_slice_tenum:") && f.args[j].struct_fields.len() > 0 {
+                        let sfs = f.args[j].struct_fields
+                        let raw = verify_tenum_raw_spec(f.args[j].orig_size)
+                        let mb = verify_tenum_match_rust(raw, sfs, "__tv")
+                        let rhs_b = std.bytes.Bytes.with_capacity(64)
+                        rhs_b.push_str("(__bind_a${j}_f0[__k]")
+                        for fi in 1..sfs.len() {
+                            if sfs[fi].ty.starts_with("f") {
+                                rhs_b.push_str(", __bind_a${j}_f${fi}[__k].to_bits()")
+                            } else {
+                                rhs_b.push_str(", __bind_a${j}_f${fi}[__k]")
+                            }
+                        }
+                        rhs_b.push_byte(')')
+                        out.push_str("                assert_eq!(__orig_a${j}.iter().map(|__tv| ${mb}).collect::<Vec<_>>(), (0..__bind_a${j}_f0.len()).map(|__k| ${verify_bytes_str(move rhs_b)}).collect::<Vec<_>>(), \"${f.name} mut tenum slice arg ${j} sample ${s}\");\n")
                     } else if (f.args[j].orig_size.starts_with("mut_slice_struct:") || f.args[j].orig_size.starts_with("mut_vec_struct:") || f.args[j].orig_size.starts_with("mut_arr_struct:")) && f.args[j].struct_fields.len() > 0 {
                         let sfs = f.args[j].struct_fields
                         for fi in 0..sfs.len() {
@@ -2023,6 +2137,16 @@ priv fn emit_verify_main_body(
                     }
                     continue
                 }
+                if (osz.starts_with("slice_tenum:") || osz.starts_with("vec_tenum:")) && f.args[j].struct_fields.len() > 0 {
+                    let sfs = f.args[j].struct_fields
+                    let (oe, fouts) = verify_tenum_slice_build(f.args[j], s, opts.edges, mut rng, false)
+                    orig_args.push_str(oe)
+                    for fi in 0..sfs.len() {
+                        if fi > 0 { bind_args.push_str(", ") }
+                        bind_args.push_str(fouts[fi])
+                    }
+                    continue
+                }
                 if (osz.starts_with("slice_struct:") || osz.starts_with("vec_struct:") || osz.starts_with("arr_struct:") || osz.starts_with("ref_arr_struct:")) && f.args[j].struct_fields.len() > 0 {
                     let (oe, be) = verify_struct_slice_exprs(f.args[j], s, opts.edges, mut rng)
                     orig_args.push_str(oe)
@@ -2191,7 +2315,9 @@ priv fn emit_verify_main_body(
             if is_batch {
                 vectors.push(args_str.clone())
             }
-            let (orig_expr, bind_expr) = if f.ret_struct_fields.len() > 0 && (f.orig_ret.starts_with("vec_struct:") || f.orig_ret.starts_with("opt_vec_struct:") || f.orig_ret.starts_with("res_vec_struct:") || f.orig_ret.starts_with("arr_struct:")) {
+            let (orig_expr, bind_expr) = if f.ret_struct_fields.len() > 0 && f.orig_ret.starts_with("vec_tenum:") {
+                verify_tenum_vec_ret_exprs(f, "${orig_fn_path}(${orig_args_str})", "bindings::${f.name}(${args_str}).unwrap()")
+            } else if f.ret_struct_fields.len() > 0 && (f.orig_ret.starts_with("vec_struct:") || f.orig_ret.starts_with("opt_vec_struct:") || f.orig_ret.starts_with("res_vec_struct:") || f.orig_ret.starts_with("arr_struct:")) {
                 let sfs = f.ret_struct_fields
                 let ob = std.bytes.Bytes.with_capacity(64)
                 let bb = std.bytes.Bytes.with_capacity(64)
