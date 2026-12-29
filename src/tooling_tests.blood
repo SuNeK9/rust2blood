@@ -2821,7 +2821,12 @@ test "e2e wave 40b bridge verify option params char return and dev-dep test stri
         }
         """
         std.sys.write_text(src_path, rs) catch { _ => {} }
-        let rc = run_cli(["translate", src_path, out_dir, "--verify", "--count", "6", "--namespace", "optchar"])
+        let rc = run_cli(["translate", src_path, out_dir.clone(), "--verify", "--count", "6", "--namespace", "optchar"])
         assert rc == 0
+        let go_src = std.sys.Fs.read_text("${out_dir}/bindings.go") catch { _ => { assert false; return } }
+        assert go_src.contains("x0 *int32")
+        let napi_src = std.sys.Fs.read_text("${out_dir}/node/addon.c") catch { _ => { assert false; return } }
+        assert napi_src.contains("x0_has")
+        assert napi_src.contains("x0_val")
     }
 }
