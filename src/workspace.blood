@@ -5896,6 +5896,7 @@ pub fn run_workspace(
             let assoc_consts = Map.new<str, str>()
             let typed_assoc_consts = Map.new<str, str>()
             let tuple_structs = Map.new<str, u64>()
+            let u8_table_consts = Set.new<str>()
             let pending_paths: Vec<str> = []
             let pending_codes: Vec<str> = []
             for fi in 0..fslots.len() {
@@ -5904,6 +5905,7 @@ pub fn run_workspace(
                     let deduped = dedup_workspace_code(rf.code, rf.unit, mut seen_fns, mut seen_types, mut seen_consts)
                     ws_collect_emitted_assoc_consts(deduped, mut assoc_consts, mut typed_assoc_consts)
                     ws_collect_tuple_structs(deduped, mut tuple_structs)
+                    ws_collect_u8_table_consts(deduped, mut u8_table_consts)
                     pending_paths.push(rf.blood_abs)
                     pending_codes.push(deduped)
                     total_files += 1
@@ -5913,7 +5915,7 @@ pub fn run_workspace(
                 }
             }
             for pi in 0..pending_paths.len() {
-                let resolved_code = ws_rewrite_tuple_struct_ctors(ws_rewrite_assoc_consts(pending_codes[pi], assoc_consts, typed_assoc_consts), tuple_structs)
+                let resolved_code = ws_rewrite_u8_table_shifts(ws_rewrite_tuple_struct_ctors(ws_rewrite_assoc_consts(pending_codes[pi], assoc_consts, typed_assoc_consts), tuple_structs), u8_table_consts)
                 ws_write_text_fast(pending_paths[pi], move resolved_code)?
             }
         }
