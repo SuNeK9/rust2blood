@@ -658,6 +658,7 @@ priv fn emit_verify_main_body(
     out.push_str("fn main() {\n")
     for i in 0..fns.len() {
         let f = fns[i]
+        let orig_fn_path = if f.impl_struct.len() > 0 { "original::${prefix}${f.impl_struct}::${f.impl_method}" } else { "original::${prefix}${f.name}" }
         let orig_meta_base = bridge_strip_err_meta(f.orig_ret)
         let (orig_suffix_base, bind_suffix) = verify_result_suffixes_for(f.result, orig_meta_base)
         let ee_map_f = verify_err_enum_map(f)
@@ -866,7 +867,7 @@ priv fn emit_verify_main_body(
                 }
                 let orig_a_str = verify_bytes_str(move orig_args)
                 let bind_a_str = verify_bytes_str(move bind_args)
-                let orig_call = "original::${prefix}${f.name}(${orig_a_str})${orig_suffix}"
+                let orig_call = "${orig_fn_path}(${orig_a_str})${orig_suffix}"
                 let bind_call = "bindings::${f.name}(${bind_a_str}).unwrap()${bind_suffix}"
                 let (orig_expr, bind_expr) = if f.ret_struct_fields.len() > 0 {
                 let sfs = f.ret_struct_fields
@@ -894,15 +895,15 @@ priv fn emit_verify_main_body(
                 }
                 if sfs.len() > 1 { ob.push_byte(')'); bb.push_byte(')') }
                 (
-                    "{ let __s = original::${prefix}${f.name}(${orig_a_str}); ${verify_bytes_str(move ob)} }",
+                    "{ let __s = ${orig_fn_path}(${orig_a_str}); ${verify_bytes_str(move ob)} }",
                     "{ let __t = bindings::${f.name}(${bind_a_str}).unwrap(); ${verify_bytes_str(move bb)} }",
                 )
             } else if (f.orig_ret.starts_with("enum:") || f.orig_ret.starts_with("opt_enum:") || f.orig_ret.starts_with("res_enum:")) && f.ret_enum_variants.len() > 0 {
-                verify_enum_ret_exprs(f, "original::${prefix}${f.name}(${orig_a_str})", "bindings::${f.name}(${bind_a_str}).unwrap()")
+                verify_enum_ret_exprs(f, "${orig_fn_path}(${orig_a_str})", "bindings::${f.name}(${bind_a_str}).unwrap()")
             } else if is_abi_tuple2(f.result) {
-                    verify_tuple2_exprs(f.result, "original::${prefix}${f.name}(${orig_a_str})", "bindings::${f.name}(${bind_a_str}).unwrap()")
+                    verify_tuple2_exprs(f.result, "${orig_fn_path}(${orig_a_str})", "bindings::${f.name}(${bind_a_str}).unwrap()")
                 } else if is_abi_tuple3(f.result) {
-                    verify_tuple3_exprs(f.result, "original::${prefix}${f.name}(${orig_a_str})", "bindings::${f.name}(${bind_a_str}).unwrap()")
+                    verify_tuple3_exprs(f.result, "${orig_fn_path}(${orig_a_str})", "bindings::${f.name}(${bind_a_str}).unwrap()")
                 } else {
                     (orig_call, bind_call)
                 }
@@ -988,6 +989,23 @@ priv fn emit_verify_main_body(
                 let aty = f.args[j].ty
                 let osz = f.args[j].orig_size
                 let lit = sample_literal_for(aty, s, opts.edges, mut rng)
+                if osz == "opt_tuple3" && f.args[j].struct_fields.len() == 3 {
+                    let sfs = f.args[j].struct_fields
+                    if s % 3 == 0 {
+                        orig_args.push_str("None")
+                        bind_args.push_str("None")
+                    } else {
+                        let l0 = sample_literal_for(sfs[0].ty, s, opts.edges, mut rng)
+                        let l1 = sample_literal_for(sfs[1].ty, s + 1, opts.edges, mut rng)
+                        let l2 = sample_literal_for(sfs[2].ty, s + 2, opts.edges, mut rng)
+                        let o0 = if sfs[0].orig_ty == "usize" || sfs[0].orig_ty == "isize" { "(${l0}) as ${sfs[0].orig_ty}" } else { l0.clone() }
+                        let o1 = if sfs[1].orig_ty == "usize" || sfs[1].orig_ty == "isize" { "(${l1}) as ${sfs[1].orig_ty}" } else { l1.clone() }
+                        let o2 = if sfs[2].orig_ty == "usize" || sfs[2].orig_ty == "isize" { "(${l2}) as ${sfs[2].orig_ty}" } else { l2.clone() }
+                        orig_args.push_str("Some((${o0}, ${o1}, ${o2}))")
+                        bind_args.push_str("Some((${l0}, ${l1}, ${l2}))")
+                    }
+                    continue
+                }
                 if osz == "opt_tuple2" && f.args[j].struct_fields.len() == 2 {
                     let sfs = f.args[j].struct_fields
                     if s % 3 == 0 {
@@ -1122,6 +1140,17 @@ priv fn emit_verify_main_body(
                     if s % 3 == 0 {
                         orig_args.push_str("None")
                         bind_args.push_str("None")
+                    } else if osz.starts_with("opt_arr") {
+                        let elem = abi_slice_elem(inner)
+                        let alen = verify_parse_arr_len(osz)
+                        let orig_e = verify_arr_orig_elem(osz)
+                        let lit_a = sample_fixed_array_literal(elem, alen, s, mut rng)
+                        if !orig_e.is_empty() {
+                            orig_args.push_str("Some(std::array::from_fn::<${orig_e}, ${alen}, _>(|k| (${lit_a})[k] as ${orig_e}))")
+                        } else {
+                            orig_args.push_str("Some(${lit_a})")
+                        }
+                        bind_args.push_str("Some(&${lit_a})")
                     } else if is_abi_imm_slice(inner) {
                         let elem = abi_slice_elem(inner)
                         let vlit = sample_int_vec_literal(elem, s, mut rng)
@@ -1244,7 +1273,7 @@ priv fn emit_verify_main_body(
                 let bb_s = verify_bytes_str(move bb)
                 if is_abi_option(f.result) {
                     (
-                        "original::${prefix}${f.name}(${orig_args_str}).map(|__s| ${ob_s})",
+                        "${orig_fn_path}(${orig_args_str}).map(|__s| ${ob_s})",
                         "bindings::${f.name}(${args_str}).unwrap().map(|__t| ${bb_s})",
                     )
                 } else if is_abi_result(f.result) {
@@ -1253,23 +1282,23 @@ priv fn emit_verify_main_body(
                     let em = if !ee_map.is_empty() { ee_map } else if err_t == "str" { ".map_err(|e| e.to_string())" } else if err_t.starts_with("f") { ".map_err(|e| e.to_bits())" } else if err_t == "u64" { ".map_err(|e| e as u64)" } else if err_t == "i64" { ".map_err(|e| e as i64)" } else { "" }
                     let bem = if err_t.starts_with("f") { ".map_err(|e| e.to_bits())" } else { "" }
                     (
-                        "original::${prefix}${f.name}(${orig_args_str}).map(|__s| ${ob_s})${em}",
+                        "${orig_fn_path}(${orig_args_str}).map(|__s| ${ob_s})${em}",
                         "bindings::${f.name}(${args_str}).unwrap().map(|__t| ${bb_s})${bem}",
                     )
                 } else {
                     (
-                        "{ let __s = original::${prefix}${f.name}(${orig_args_str}); ${ob_s} }",
+                        "{ let __s = ${orig_fn_path}(${orig_args_str}); ${ob_s} }",
                         "{ let __t = bindings::${f.name}(${args_str}).unwrap(); ${bb_s} }",
                     )
                 }
             } else if (f.orig_ret.starts_with("enum:") || f.orig_ret.starts_with("opt_enum:") || f.orig_ret.starts_with("res_enum:")) && f.ret_enum_variants.len() > 0 {
-                verify_enum_ret_exprs(f, "original::${prefix}${f.name}(${orig_args_str})", "bindings::${f.name}(${args_str}).unwrap()")
+                verify_enum_ret_exprs(f, "${orig_fn_path}(${orig_args_str})", "bindings::${f.name}(${args_str}).unwrap()")
             } else if is_abi_tuple2(f.result) {
-                verify_tuple2_exprs(f.result, "original::${prefix}${f.name}(${orig_args_str})", "bindings::${f.name}(${args_str}).unwrap()")
+                verify_tuple2_exprs(f.result, "${orig_fn_path}(${orig_args_str})", "bindings::${f.name}(${args_str}).unwrap()")
             } else if is_abi_tuple3(f.result) {
-                verify_tuple3_exprs(f.result, "original::${prefix}${f.name}(${orig_args_str})", "bindings::${f.name}(${args_str}).unwrap()")
+                verify_tuple3_exprs(f.result, "${orig_fn_path}(${orig_args_str})", "bindings::${f.name}(${args_str}).unwrap()")
             } else {
-                ("original::${prefix}${f.name}(${orig_args_str})${orig_suffix}", "bindings::${f.name}(${args_str}).unwrap()${bind_suffix}")
+                ("${orig_fn_path}(${orig_args_str})${orig_suffix}", "bindings::${f.name}(${args_str}).unwrap()${bind_suffix}")
             }
             out.push_str("    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ")
             out.push_str(orig_expr)

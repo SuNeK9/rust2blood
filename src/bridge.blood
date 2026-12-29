@@ -76,6 +76,9 @@ pub struct BridgeFn {
     pub ret_err_enum_variants: Vec<str> = []
     pub ret_err_struct_fields: Vec<BridgeStructField> = []
     pub ret_struct_fields: Vec<BridgeStructField> = []
+    pub call_name: str = ""
+    pub impl_struct: str = ""
+    pub impl_method: str = ""
 }
 
 pub struct BridgeConfig {
@@ -1421,8 +1424,63 @@ priv fn has_mut_arr_arg(f: BridgeFn) -> bool {
     false
 }
 
+priv fn bridge_is_type_ident_char(ch: u8) -> bool {
+    (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'
+}
+
+priv fn bridge_replace_self_ty(s: str, sname: str) -> str {
+    if !s.contains("Self") || sname.is_empty() {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len() + sname.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if i + 4 <= s.len() {
+            let w: view str = s[i..(i + 4)]
+            let prev_ok = i == 0 || !bridge_is_type_ident_char(s.byte(i - 1))
+            let next_ok = i + 4 == s.len() || !bridge_is_type_ident_char(s.byte(i + 4))
+            if w == "Self" && prev_ok && next_ok {
+                out.push_str(sname)
+                i += 4
+                continue
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    bridge_bytes_str(move out)
+}
+
+priv fn bridge_parse_impl_struct(trimmed: str) -> str {
+    if !trimmed.starts_with("impl ") || trimmed.contains(" for ") {
+        return ""
+    }
+    let rest_v: view str = trimmed[5..trimmed.len()]
+    let rest = rest_v.trim()
+    if rest.is_empty() || rest.starts_with("<") {
+        return ""
+    }
+    let end: u64 = 0
+    while end < rest.len() && bridge_is_type_ident_char(rest.byte(end)) {
+        end += 1
+    }
+    if end == 0 {
+        return ""
+    }
+    let name_v: view str = rest[0..end]
+    let tail_v: view str = rest[end..rest.len()]
+    let tail = tail_v.trim()
+    if tail.starts_with("<") {
+        return ""
+    }
+    if !tail.is_empty() && !tail.starts_with("{") {
+        return ""
+    }
+    name_v.to_owned()
+}
+
 priv fn is_opt_struct_arg(arg: BridgeArg) -> bool {
-    (arg.orig_size.starts_with("opt_struct:") || arg.orig_size == "opt_tuple2") && arg.struct_fields.len() > 0
+    (arg.orig_size.starts_with("opt_struct:") || arg.orig_size == "opt_tuple2" || arg.orig_size == "opt_tuple3") && arg.struct_fields.len() > 0
 }
 
 priv fn is_mut_struct_arg(arg: BridgeArg) -> bool {
@@ -1513,6 +1571,24 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str, enums: Map<str
                 orig_size = "tuple2"
                 ty = "(${a_abi}, ${b_abi})"
             }
+        } else if is_abi_option(rnorm) && is_abi_tuple3(abi_option_inner(rnorm)) {
+            let inn_t = abi_option_inner(rnorm)
+            let a_raw = normalize_spaces(abi_tuple3_elem(inn_t, 0))
+            let b_raw = normalize_spaces(abi_tuple3_elem(inn_t, 1))
+            let c_raw = normalize_spaces(abi_tuple3_elem(inn_t, 2))
+            let a_abi = normalize_abi_scalar_or_size(a_raw)
+            let b_abi = normalize_abi_scalar_or_size(b_raw)
+            let c_abi = normalize_abi_scalar_or_size(c_raw)
+            if !a_abi.is_empty() && !b_abi.is_empty() && !c_abi.is_empty() {
+                let oa = if a_raw == "usize" || a_raw == "isize" { a_raw } else { "" }
+                let ob = if b_raw == "usize" || b_raw == "isize" { b_raw } else { "" }
+                let oc = if c_raw == "usize" || c_raw == "isize" { c_raw } else { "" }
+                struct_fs.push(BridgeStructField { name: "f0", ty: a_abi.clone(), orig_ty: oa, is_tuple: true })
+                struct_fs.push(BridgeStructField { name: "f1", ty: b_abi.clone(), orig_ty: ob, is_tuple: true })
+                struct_fs.push(BridgeStructField { name: "f2", ty: c_abi.clone(), orig_ty: oc, is_tuple: true })
+                orig_size = "opt_tuple3"
+                ty = "Option<(${a_abi}, ${b_abi}, ${c_abi})>"
+            }
         } else if is_abi_option(rnorm) && is_abi_tuple2(abi_option_inner(rnorm)) {
             let inn_t = abi_option_inner(rnorm)
             let a_raw = normalize_spaces(abi_tuple2_first(inn_t))
@@ -1564,7 +1640,12 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str, enums: Map<str
                 } else if rnorm.starts_with("Option<") && rnorm.ends_with(">") && rnorm.len() > 8 {
                     let ev: view str = rnorm[7..(rnorm.len() - 1)]
                     let elem = normalize_spaces(ev.to_owned())
-                    if elem == "usize" { orig_size = "opt_usize" }
+                    let (oae, oam, oaorig, oalen) = parse_fixed_array_ty(elem)
+                    if oam == "val" && oae.len() > 0 {
+                        let osfx = if oaorig == "usize" { "_usize" } else if oaorig == "isize" { "_isize" } else { "" }
+                        orig_size = "opt_arr${osfx}:${oalen}"
+                        ty = "Option<[${oae}]>"
+                    } else if elem == "usize" { orig_size = "opt_usize" }
                     else if elem == "isize" { orig_size = "opt_isize" }
                     else if elem == "String" { orig_size = "opt_string" }
                     else if elem == "&[usize]" { orig_size = "opt_slice_usize" }
@@ -1594,7 +1675,7 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str, enums: Map<str
                     else if elem == "isize" { orig_size = "vec_isize" }
                     else { orig_size = "vec" }
                 }
-                if !orig_size.starts_with("mut_vec") && orig_size != "mut_str" {
+                if !orig_size.starts_with("mut_vec") && orig_size != "mut_str" && !orig_size.starts_with("opt_arr") {
                     ty = rust_to_abi_type(rhs_raw)
                 }
                 if is_abi_mut_slice(ty) {
@@ -1640,6 +1721,21 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str, enums: Map<str
         } else if is_mut && norm == "str" {
             orig_size = "mut_str"
             ty = "mut [u8]"
+        } else if is_abi_option(norm) && is_abi_tuple3(abi_option_inner(norm)) {
+            let inn_t = abi_option_inner(norm)
+            let a_raw = normalize_spaces(abi_tuple3_elem(inn_t, 0))
+            let b_raw = normalize_spaces(abi_tuple3_elem(inn_t, 1))
+            let c_raw = normalize_spaces(abi_tuple3_elem(inn_t, 2))
+            let a_abi = normalize_abi_scalar_or_size(a_raw)
+            let b_abi = normalize_abi_scalar_or_size(b_raw)
+            let c_abi = normalize_abi_scalar_or_size(c_raw)
+            if !a_abi.is_empty() && !b_abi.is_empty() && !c_abi.is_empty() {
+                struct_fs.push(BridgeStructField { name: "f0", ty: a_abi.clone(), is_tuple: true })
+                struct_fs.push(BridgeStructField { name: "f1", ty: b_abi.clone(), is_tuple: true })
+                struct_fs.push(BridgeStructField { name: "f2", ty: c_abi.clone(), is_tuple: true })
+                orig_size = "opt_tuple3"
+                ty = "Option<(${a_abi}, ${b_abi}, ${c_abi})>"
+            }
         } else if is_abi_option(norm) && is_abi_tuple2(abi_option_inner(norm)) {
             let inn_t = abi_option_inner(norm)
             let a_raw = normalize_spaces(abi_tuple2_first(inn_t))
@@ -1796,7 +1892,7 @@ priv fn parse_res_err_ty(err_raw_in: str, enums: Map<str, Vec<str>>) -> (str, st
     ("", "", [])
 }
 
-priv fn parse_pub_fn_line(line: str, is_rust: bool, enums: Map<str, Vec<str>>, structs: Map<str, Vec<BridgeStructField>>) -> Option<BridgeFn> fails { BridgeError } {
+priv fn parse_pub_fn_line_impl(line: str, is_rust: bool, enums: Map<str, Vec<str>>, structs: Map<str, Vec<BridgeStructField>>, impl_struct_in: str) -> Option<BridgeFn> fails { BridgeError } {
     let trimmed = line.trim()
     let after_kw_s: str = ""
     if trimmed.starts_with("pub fn ") {
@@ -1812,13 +1908,39 @@ priv fn parse_pub_fn_line(line: str, is_rust: bool, enums: Map<str, Vec<str>>, s
         NotFound { .. } => return .None
     }
     let name_view: view str = after_kw_s[0..open_p]
-    let fn_name = name_view.trim()
-    // Skip generic functions (`pub fn foo<T>(...)`) and method definitions (`pub fn Foo.bar(...)`).
-    if fn_name.contains("<") || fn_name.contains(".") {
+    let raw_fn_name = name_view.trim()
+    // Skip generic functions (`pub fn foo<T>(...)`).
+    if raw_fn_name.contains("<") {
         return .None
     }
-    if !bridge_is_valid_id(fn_name) {
-        return .None
+    let impl_struct = impl_struct_in.clone()
+    let impl_method = ""
+    let fn_name = raw_fn_name.clone()
+    let call_name = ""
+    if !is_rust && raw_fn_name.contains(".") {
+        let dot_pos = raw_fn_name.find(".") catch { NotFound { .. } => return .None }
+        let sn_v: view str = raw_fn_name[0..dot_pos]
+        let mn_v: view str = raw_fn_name[(dot_pos + 1)..raw_fn_name.len()]
+        let sn = sn_v.trim()
+        let mn = mn_v.trim()
+        if mn.contains(".") || !bridge_is_valid_id(mn) || structs.get_view(sn) is .None {
+            return .None
+        }
+        impl_struct = sn.clone()
+        impl_method = mn.clone()
+        fn_name = "${sn}__${mn}"
+        call_name = "${sn}.${mn}"
+    } else if is_rust && !impl_struct.is_empty() {
+        if raw_fn_name.contains(".") || !bridge_is_valid_id(raw_fn_name) {
+            return .None
+        }
+        impl_method = raw_fn_name.clone()
+        fn_name = "${impl_struct}__${impl_method}"
+        call_name = "${impl_struct}.${impl_method}"
+    } else {
+        if raw_fn_name.contains(".") || !bridge_is_valid_id(raw_fn_name) {
+            return .None
+        }
     }
     if fn_name.starts_with("ba_") {
         fail BridgeError { message: "${fn_name}: reserved ba_ prefix" }
@@ -1842,33 +1964,54 @@ priv fn parse_pub_fn_line(line: str, is_rust: bool, enums: Map<str, Vec<str>>, s
     }
     let params_view: view str = rest_after_open[0..close_p]
     let after_close: view str = rest_after_open[close_p + 1..rest_after_open.len()]
-    let arrow_pos: u64 = after_close.find("->") catch {
+    let brace_pos_all: u64 = after_close.find("{") catch {
         NotFound { .. } => return .None
     }
-    let after_arrow: view str = after_close[arrow_pos + 2..after_close.len()]
-    let brace_pos: u64 = after_arrow.find("{") catch {
-        NotFound { .. } => return .None
-    }
-    let ret_tail: view str = after_arrow[0..brace_pos]
     let has_needs: bool = false
-    let ret_raw: str = ret_tail.trim()
-    if ret_tail.contains("needs") {
-        has_needs = true
-        let needs_pos: u64 = ret_tail.find("needs") catch { NotFound { .. } => ret_tail.len() }
-        let only_ret: view str = ret_tail[0..needs_pos]
-        ret_raw = only_ret.trim()
+    let ret_raw: str = ""
+    let arrow_pos: u64 = after_close.find("->") catch {
+        NotFound { .. } => brace_pos_all + 1
+    }
+    if arrow_pos < brace_pos_all {
+        let after_arrow: view str = after_close[arrow_pos + 2..brace_pos_all]
+        ret_raw = after_arrow.trim()
+        if after_arrow.contains("needs") {
+            has_needs = true
+            let needs_pos: u64 = after_arrow.find("needs") catch { NotFound { .. } => after_arrow.len() }
+            let only_ret: view str = after_arrow[0..needs_pos]
+            ret_raw = only_ret.trim()
+        }
+    } else if !impl_struct.is_empty() {
+        let tail_v: view str = after_close[0..brace_pos_all]
+        let tail_t = tail_v.trim()
+        if tail_t.contains("needs") {
+            has_needs = true
+            let needs_pos: u64 = tail_t.find("needs") catch { NotFound { .. } => tail_t.len() }
+            let only_ret: view str = tail_t[0..needs_pos]
+            tail_t = only_ret.trim()
+        }
+        if tail_t.is_empty() {
+            ret_raw = "()"
+        } else {
+            return .None
+        }
+    } else {
+        return .None
     }
     if ret_raw.contains("fails") {
         return .None
     }
-    let ret_norm = normalize_spaces(ret_raw)
+    let ret_norm = normalize_spaces(if is_rust && !impl_struct.is_empty() { bridge_replace_self_ty(ret_raw, impl_struct) } else { ret_raw })
     let ret_enum_vs: Vec<str> = []
     let ret_err_enum_vs: Vec<str> = []
     let ret_err_struct_fs: Vec<BridgeStructField> = []
     let ret_struct_fs: Vec<BridgeStructField> = []
     let orig_ret = ""
     let ret_ty = ""
-    if enums.get_view(ret_norm) is .Some(evs) {
+    if ret_norm == "()" {
+        orig_ret = "unit"
+        ret_ty = "u8"
+    } else if enums.get_view(ret_norm) is .Some(evs) {
         for ei in 0..evs.len() { ret_enum_vs.push(evs[ei].clone()) }
         orig_ret = "enum:${ret_norm}"
         ret_ty = "u32"
@@ -1996,6 +2139,18 @@ priv fn parse_pub_fn_line(line: str, is_rust: bool, enums: Map<str, Vec<str>>, s
                 if p.len() == 0 {
                     continue
                 }
+                if is_rust && !impl_struct.is_empty() {
+                    let pn = normalize_spaces(p)
+                    if i == 0 && (pn == "&self" || (pn.starts_with("&'") && pn.ends_with(" self"))) {
+                        p = "self_val: &${impl_struct}"
+                    } else if i == 0 && (pn == "&mut self" || (pn.starts_with("&'") && pn.ends_with(" mut self"))) {
+                        p = "self_val: &mut ${impl_struct}"
+                    } else if i == 0 && (pn == "self" || pn == "mut self") {
+                        p = "self_val: ${impl_struct}"
+                    } else {
+                        p = bridge_replace_self_ty(p, impl_struct)
+                    }
+                }
                 let parsed = parse_single_param(p, is_rust, fn_name, enums, structs) catch {
                     BridgeError { .. } => return .None
                 }
@@ -2008,7 +2163,7 @@ priv fn parse_pub_fn_line(line: str, is_rust: bool, enums: Map<str, Vec<str>>, s
             }
         }
     }
-    .Some(BridgeFn { name: fn_name, args: move args, result: ret_ty, has_needs: has_needs, orig_ret: orig_ret, ret_enum_variants: move ret_enum_vs, ret_err_enum_variants: move ret_err_enum_vs, ret_err_struct_fields: move ret_err_struct_fs, ret_struct_fields: move ret_struct_fs })
+    .Some(BridgeFn { name: fn_name, args: move args, result: ret_ty, has_needs: has_needs, orig_ret: orig_ret, ret_enum_variants: move ret_enum_vs, ret_err_enum_variants: move ret_err_enum_vs, ret_err_struct_fields: move ret_err_struct_fs, ret_struct_fields: move ret_struct_fs, call_name: call_name, impl_struct: impl_struct, impl_method: impl_method })
 }
 
 pub fn parse_bridge_signatures(src: str, is_rust: bool) -> Vec<BridgeFn> fails { BridgeError } {
@@ -2019,16 +2174,33 @@ pub fn parse_bridge_signatures(src: str, is_rust: bool) -> Vec<BridgeFn> fails {
     let fns: Vec<BridgeFn> = []
     let depth: i64 = 0
     let skip_next_item = false
+    let cur_impl: str = ""
     let i: u64 = 0
     while i < lines.len() {
         let trimmed = lines[i].trim()
-        if depth == 0 {
+        if depth == 0 && is_rust && trimmed.starts_with("impl ") {
+            let sname = bridge_parse_impl_struct(trimmed)
+            if !sname.is_empty() && structs.get_view(sname) is .Some(_) {
+                let delta = count_line_brace_delta(trimmed)
+                depth += delta
+                if depth < 0 { depth = 0 }
+                if depth >= 1 {
+                    cur_impl = sname
+                }
+                skip_next_item = false
+                i += 1
+                continue
+            }
+        }
+        let in_impl_body = depth == 1 && !cur_impl.is_empty()
+        if depth == 0 || in_impl_body {
             if trimmed.starts_with("#[") || trimmed.starts_with("#![") || trimmed.starts_with("@") {
                 if trimmed.contains("test") || trimmed.starts_with("@export") || trimmed.starts_with("@c_fn") {
                     skip_next_item = true
                 }
                 depth += count_line_brace_delta(trimmed)
                 if depth < 0 { depth = 0 }
+                if !cur_impl.is_empty() && depth < 1 { cur_impl = "" }
                 i += 1
                 continue
             }
@@ -2050,12 +2222,14 @@ pub fn parse_bridge_signatures(src: str, is_rust: bool) -> Vec<BridgeFn> fails {
                 let joined = bridge_bytes_str(move sig_buf)
                 depth += count_line_brace_delta(joined)
                 if depth < 0 { depth = 0 }
-                if parse_pub_fn_line(joined, is_rust, enums, structs)? is .Some(sig) {
+                let impl_arg = if in_impl_body { cur_impl.clone() } else { "" }
+                if parse_pub_fn_line_impl(joined, is_rust, enums, structs, impl_arg)? is .Some(sig) {
                     if bridge_has_fn_name(fns, sig.name) {
                         fail BridgeError { message: "${sig.name}: duplicate function" }
                     }
                     fns.push(move sig)
                 }
+                if !cur_impl.is_empty() && depth < 1 { cur_impl = "" }
                 skip_next_item = false
                 i += 1
                 continue
@@ -2064,6 +2238,7 @@ pub fn parse_bridge_signatures(src: str, is_rust: bool) -> Vec<BridgeFn> fails {
         }
         depth += count_line_brace_delta(trimmed)
         if depth < 0 { depth = 0 }
+        if !cur_impl.is_empty() && depth < 1 { cur_impl = "" }
         i += 1
     }
     if fns.len() == 0 {
@@ -2091,7 +2266,7 @@ pub fn extract_blood_namespace(src: str) -> str fails { BridgeError } {
 }
 
 pub fn is_batch_eligible(f: BridgeFn, all_fns: Vec<BridgeFn>) -> bool {
-    if f.args.len() != 1 {
+    if f.orig_ret == "unit" || f.args.len() != 1 {
         return false
     }
     if !is_abi_scalar(f.args[0].ty) || f.args[0].ty == "bool" || !is_abi_scalar(f.result) || f.result == "bool" {
@@ -2303,7 +2478,7 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
     }
     if is_export {
         let call_buf = std.bytes.Bytes.with_capacity(64)
-        call_buf.push_str(f.name)
+        call_buf.push_str(if f.call_name.is_empty() { f.name } else { f.call_name })
         call_buf.push_byte('(')
         for i in 0..f.args.len() {
             if i > 0 {
@@ -2318,6 +2493,8 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
                 call_buf.push_str("(std.text.from_utf8_slice(x")
                 call_buf.push_u64(i)
                 call_buf.push_str(") catch { std.Malformed { .. } => \"\" })")
+            } else if f.args[i].orig_size == "opt_tuple3" && f.args[i].struct_fields.len() == 3 {
+                call_buf.push_str("(if x${i}_has != 0 { Option.Some((x${i}_f0, x${i}_f1, x${i}_f2)) } else { Option.None })")
             } else if f.args[i].orig_size == "opt_tuple2" && f.args[i].struct_fields.len() == 2 {
                 call_buf.push_str("(if x${i}_has != 0 { Option.Some((x${i}_f0, x${i}_f1)) } else { Option.None })")
             } else if is_opt_struct_arg(f.args[i]) {
@@ -2334,7 +2511,7 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
                 if abi_option_inner(f.args[i].ty) == "str" {
                     call_buf.push_str("(if x${i}_has != 0 { Option.Some(std.text.from_utf8_slice(x${i}) catch { std.Malformed { .. } => \"\" }) } else { Option.None })")
                 } else if is_abi_imm_slice(abi_option_inner(f.args[i].ty)) {
-                    let conv = if f.args[i].orig_size.starts_with("opt_vec") { ".to_vec()" } else { "" }
+                    let conv = if f.args[i].orig_size.starts_with("opt_vec") || f.args[i].orig_size.starts_with("opt_arr") { ".to_vec()" } else { "" }
                     call_buf.push_str("(if x${i}_has != 0 { Option.Some(x${i}${conv}) } else { Option.None })")
                 } else {
                     call_buf.push_str("(if x")
@@ -2537,6 +2714,9 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
                 out.push_u64(ei)
             }
             out.push_str(" }")
+        } else if f.orig_ret == "unit" {
+            out.push_str(call_str)
+            out.push_str("\n    0")
         } else {
             out.push_str(call_str)
         }
@@ -3467,9 +3647,13 @@ priv fn gen_bindings_rs(fns: Vec<BridgeFn>, batch_fns: Vec<str>) -> str {
             externs.push_str(f.result)
             externs.push_str(";\n")
             let call_str = bridge_bytes_str(move call_args)
-            wrappers.push_str(") -> Result<")
-            wrappers.push_str(f.result)
-            wrappers.push_str(", i32> {\n")
+            if f.orig_ret == "unit" {
+                wrappers.push_str(") -> Result<(), i32> {\n")
+            } else {
+                wrappers.push_str(") -> Result<")
+                wrappers.push_str(f.result)
+                wrappers.push_str(", i32> {\n")
+            }
             wrappers.push_str("    // SAFETY: slices live through the synchronous call.\n")
             wrappers.push_str("    unsafe {\n")
             wrappers.push_str("        let status = blood_thread_enter();\n")
@@ -3488,7 +3672,11 @@ priv fn gen_bindings_rs(fns: Vec<BridgeFn>, batch_fns: Vec<str>) -> str {
             wrappers.push_str("        let trap = blood_last_trap_code();\n")
             wrappers.push_str("        blood_thread_leave();\n")
             if has_mut_vec_arg(f) { push_rs_mut_vec_wb(mut wrappers, f) }
-            wrappers.push_str("        if trap == 0 { Ok(value) } else { Err(trap) }\n")
+            if f.orig_ret == "unit" {
+                wrappers.push_str("        let _ = value;\n        if trap == 0 { Ok(()) } else { Err(trap) }\n")
+            } else {
+                wrappers.push_str("        if trap == 0 { Ok(value) } else { Err(trap) }\n")
+            }
             wrappers.push_str("    }\n}\n")
         }
     }
@@ -4081,7 +4269,7 @@ priv fn gen_bindings_py(fns: Vec<BridgeFn>) -> str {
             methods.push_str("            trap = self.lib.blood_last_trap_code()\n")
             methods.push_str("            if trap:\n")
             methods.push_str("                raise RuntimeError(f\"Blood trap {trap}\")\n")
-            methods.push_str("            return value\n")
+            methods.push_str(if f.orig_ret == "unit" { "            return None\n" } else { "            return value\n" })
             methods.push_str("        finally:\n")
             methods.push_str("            self.lib.blood_thread_leave()\n")
         }
@@ -4282,6 +4470,8 @@ priv fn gen_bindings_go(fns: Vec<BridgeFn>) -> str {
             out.push_byte(',')
             out.push_str(abi_to_go_type(t1))
             out.push_str(",bool,error) {\n    ")
+        } else if f.orig_ret == "unit" {
+            out.push_str(") error {\n    ")
         } else if is_opt {
             out.push_str(") (")
             out.push_str(ret)
@@ -4297,9 +4487,13 @@ priv fn gen_bindings_go(fns: Vec<BridgeFn>) -> str {
             out.push_str("\n    ")
         }
         out.push_str("runtime.LockOSThread()\n    defer runtime.UnlockOSThread()\n")
-        out.push_str("    if s:=C.blood_thread_enter(); s!=0 { return ")
-        out.push_str(err_prefix)
-        out.push_str(",fmt.Errorf(\"Blood entry %d\",s) }\n")
+        if f.orig_ret == "unit" {
+            out.push_str("    if s:=C.blood_thread_enter(); s!=0 { return fmt.Errorf(\"Blood entry %d\",s) }\n")
+        } else {
+            out.push_str("    if s:=C.blood_thread_enter(); s!=0 { return ")
+            out.push_str(err_prefix)
+            out.push_str(",fmt.Errorf(\"Blood entry %d\",s) }\n")
+        }
         out.push_str("    defer C.blood_thread_leave()\n")
         if has_mut_vec_arg(f) {
             for mj in 0..f.args.len() {
@@ -4603,6 +4797,12 @@ priv fn gen_bindings_go(fns: Vec<BridgeFn>) -> str {
                 out.push_str(ret)
                 out.push_str("(outOk),nil\n}\n")
             }
+        } else if f.orig_ret == "unit" {
+            out.push_str("    _ = C.ba_")
+            out.push_str(f.name)
+            out.push_byte('(')
+            out.push_str(bridge_bytes_str(move call))
+            out.push_str(")\n    if s:=C.blood_last_trap_code(); s!=0 { return fmt.Errorf(\"Blood trap %d\",s) }\n    return nil\n}\n")
         } else {
             out.push_str("    v:=C.ba_")
             out.push_str(f.name)
@@ -5240,14 +5440,18 @@ priv fn gen_node_addon_c(fns: Vec<BridgeFn>) -> str {
             if has_mut_struct_arg(f) { push_napi_mut_struct_wb(mut out, f) }
         }
         if !is_tup2 && !is_tup3 && !is_ret_struct && !(is_opt && (val_ty == "str" || is_abi_vec_return(val_ty) || is_abi_tuple2(val_ty))) && !(is_res && (val_ty == "str" || is_abi_vec_return(val_ty) || is_abi_tuple2(val_ty))) {
-            out.push_str("    CHECK(napi_create_")
-            if rjs == "bigint" {
-                out.push_str("bigint_")
-                out.push_str(abi_to_napi_suffix(val_ty))
+            if f.orig_ret == "unit" {
+                out.push_str("    (void)value;\n    CHECK(napi_get_undefined(env,&result)==napi_ok);\n    return result;\n}\n")
             } else {
-                out.push_str("double")
+                out.push_str("    CHECK(napi_create_")
+                if rjs == "bigint" {
+                    out.push_str("bigint_")
+                    out.push_str(abi_to_napi_suffix(val_ty))
+                } else {
+                    out.push_str("double")
+                }
+                out.push_str("(env,value,&result)==napi_ok);\n    return result;\n}\n")
             }
-            out.push_str("(env,value,&result)==napi_ok);\n    return result;\n}\n")
         }
 
         exports.push_str("    CHECK(napi_create_function(env,\"")
@@ -5346,6 +5550,8 @@ priv fn gen_node_dts(fns: Vec<BridgeFn>) -> str {
             } else {
                 out.push_str(abi_to_js_type(ok_t))
             }
+        } else if f.orig_ret == "unit" {
+            out.push_str("void")
         } else {
             out.push_str(abi_to_js_type(f.result))
         }
