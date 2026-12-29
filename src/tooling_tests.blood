@@ -3358,3 +3358,47 @@ test "e2e wave 53b bridge verify flat numeric struct param and return" {
         assert dts_src.contains("{ x: bigint; y: bigint }")
     }
 }
+
+test "e2e wave 54b bridge verify &Struct params Option<Struct> and Result<Struct, E>" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave54b_opt_res_struct_verify"
+        let src_path = "${base}/opt_struct.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        pub struct Point {
+            pub x: i64,
+            pub y: i64,
+        }
+        pub fn dist_sq(a: &Point, b: &Point) -> i64 {
+            let dx = a.x.wrapping_sub(b.x);
+            let dy = a.y.wrapping_sub(b.y);
+            dx.wrapping_mul(dx).wrapping_add(dy.wrapping_mul(dy))
+        }
+        pub fn midpoint(a: &Point, b: &Point) -> Option<Point> {
+            if a.x == b.x && a.y == b.y {
+                None
+            } else {
+                Some(Point { x: a.x.wrapping_add(b.x) / 2, y: a.y.wrapping_add(b.y) / 2 })
+            }
+        }
+        pub fn make_pos_point(x: i64, y: i64) -> Result<Point, &'static str> {
+            if x < 0 || y < 0 { Err("negative") } else { Ok(Point { x, y }) }
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir.clone(), "--verify", "--count", "8", "--namespace", "osmod"])
+        assert rc == 0
+
+        let rs_src = std.sys.Fs.read_text("${out_dir}/bindings.rs") catch { _ => { assert false; return } }
+        assert rs_src.contains("-> Result<Option<(i64, i64)>, i32>")
+        assert rs_src.contains("-> Result<Result<(i64, i64), String>, i32>")
+
+        let go_src = std.sys.Fs.read_text("${out_dir}/bindings.go") catch { _ => { assert false; return } }
+        assert go_src.contains("(int64,int64,bool,error)")
+        assert go_src.contains("(int64,int64,error)")
+
+        let dts_src = std.sys.Fs.read_text("${out_dir}/node/index.d.ts") catch { _ => { assert false; return } }
+        assert dts_src.contains("{ x: bigint; y: bigint } | null;")
+    }
+}

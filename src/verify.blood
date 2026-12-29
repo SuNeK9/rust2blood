@@ -629,9 +629,11 @@ priv fn emit_verify_main_body(
                 let lit = sample_literal_for(aty, s, opts.edges, mut rng)
                 if f.args[j].struct_fields.len() > 0 {
                     let sfs = f.args[j].struct_fields
-                    let sname_v: view str = osz[7..osz.len()]
+                    let is_ref_s = osz.starts_with("ref_struct:")
+                    let off: u64 = if is_ref_s { 11 } else { 7 }
+                    let sname_v: view str = osz[off..osz.len()]
                     let sname = sname_v.to_owned()
-                    orig_args.push_str("original::${sname} { ")
+                    orig_args.push_str(if is_ref_s { "&original::${sname} { " } else { "original::${sname} { " })
                     for fi in 0..sfs.len() {
                         if fi > 0 { orig_args.push_str(", "); bind_args.push_str(", ") }
                         let lit_f = sample_literal_for(sfs[fi].ty, s + fi, opts.edges, mut rng)
@@ -751,10 +753,27 @@ priv fn emit_verify_main_body(
                     }
                 }
                 if sfs.len() > 1 { ob.push_byte(')'); bb.push_byte(')') }
-                (
-                    "{ let __s = original::${prefix}${f.name}(${orig_args_str}); ${verify_bytes_str(move ob)} }",
-                    "{ let __t = bindings::${f.name}(${args_str}).unwrap(); ${verify_bytes_str(move bb)} }",
-                )
+                let ob_s = verify_bytes_str(move ob)
+                let bb_s = verify_bytes_str(move bb)
+                if is_abi_option(f.result) {
+                    (
+                        "original::${prefix}${f.name}(${orig_args_str}).map(|__s| ${ob_s})",
+                        "bindings::${f.name}(${args_str}).unwrap().map(|__t| ${bb_s})",
+                    )
+                } else if is_abi_result(f.result) {
+                    let err_t = abi_result_err(f.result)
+                    let em = if err_t == "str" { ".map_err(|e| e.to_string())" } else if err_t.starts_with("f") { ".map_err(|e| e.to_bits())" } else if err_t == "u64" { ".map_err(|e| e as u64)" } else if err_t == "i64" { ".map_err(|e| e as i64)" } else { "" }
+                    let bem = if err_t.starts_with("f") { ".map_err(|e| e.to_bits())" } else { "" }
+                    (
+                        "original::${prefix}${f.name}(${orig_args_str}).map(|__s| ${ob_s})${em}",
+                        "bindings::${f.name}(${args_str}).unwrap().map(|__t| ${bb_s})${bem}",
+                    )
+                } else {
+                    (
+                        "{ let __s = original::${prefix}${f.name}(${orig_args_str}); ${ob_s} }",
+                        "{ let __t = bindings::${f.name}(${args_str}).unwrap(); ${bb_s} }",
+                    )
+                }
             } else if f.orig_ret.starts_with("enum:") && f.ret_enum_variants.len() > 0 {
                 let ename_v: view str = f.orig_ret[5..f.orig_ret.len()]
                 let ename = ename_v.to_owned()
