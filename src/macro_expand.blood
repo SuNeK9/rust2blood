@@ -511,7 +511,7 @@ priv fn me_match_frag(frag: str, input: Vec<str>, i_pos: u64, i_end: u64, next_l
             }
             .Some(p)
         }
-        "ty" | "expr" | "pat" | "pat_param" | "stmt" => {
+        "ty" | "expr" | "expr_2021" | "pat" | "pat_param" | "pat_2021" | "stmt" => {
             let p = i_pos
             let paren: u64 = 0
             let bracket: u64 = 0

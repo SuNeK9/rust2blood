@@ -19,6 +19,7 @@ priv enum IterStageKind {
     Chain { other: u32 }
     Cycle
     Intersperse { sep: u32 }
+    IntersperseWith { gen_fn: u32 }
     Rev
     StepBy { step: u32 }
 }
@@ -55,6 +56,7 @@ priv enum IterSrcKind {
     OnceWith { gen_fn: u32 }
     Empty
     Repeat { val: u32 }
+    RepeatN { val: u32, count: u32 }
     Successors { init: u32, next_fn: u32 }
     RepeatWith { gen_fn: u32 }
     FromFn { gen_fn: u32 }
@@ -144,6 +146,11 @@ priv fn match_std_iter_source(ast: Ast, expr_id: u32) -> (bool, IterSrcKind, u32
                     let v = ast.id_pool[args.start.to_u64()]
                     return (true, .Repeat { val: v }, v)
                 }
+                if (p == "std::iter::repeat_n" || p == "core::iter::repeat_n" || p == "iter::repeat_n") && args.len == 2 && (args.start + 1).to_u64() < ast.id_pool.len() {
+                    let v = ast.id_pool[args.start.to_u64()]
+                    let n = ast.id_pool[(args.start + 1).to_u64()]
+                    return (true, .RepeatN { val: v, count: n }, v)
+                }
                 if (p == "std::iter::successors" || p == "core::iter::successors" || p == "iter::successors") && args.len == 2 && (args.start + 1).to_u64() < ast.id_pool.len() {
                     let init_v = ast.id_pool[args.start.to_u64()]
                     let fn_v = ast.id_pool[(args.start + 1).to_u64()]
@@ -208,7 +215,7 @@ priv fn is_iter_chain_expr(ast: Ast, expr_id: u32) -> bool {
                     | "keys" | "into_keys" | "values" | "into_values"
                     | "copied" | "cloned" | "by_ref" | "fuse"
                     | "filter" | "filter_map" | "map_while" | "flat_map" | "flatten" | "scan" | "inspect" | "map" | "enumerate"
-                    | "take" | "take_while" | "skip" | "skip_while" | "zip" | "chain" | "cycle" | "intersperse" | "rev" | "step_by" => true
+                    | "take" | "take_while" | "skip" | "skip_while" | "zip" | "chain" | "cycle" | "intersperse" | "intersperse_with" | "rev" | "step_by" => true
                     _ => false
                 }
             }
@@ -906,6 +913,8 @@ priv fn collect_iter_chain(ast: Ast, start_expr: u32) -> (bool, u32, IterSrcKind
                     stages_rev.push(IterStageKind.Cycle)
                 } else if m == "intersperse" && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
                     stages_rev.push(IterStageKind.Intersperse { sep: ast.id_pool[margs.start.to_u64()] })
+                } else if m == "intersperse_with" && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
+                    stages_rev.push(IterStageKind.IntersperseWith { gen_fn: ast.id_pool[margs.start.to_u64()] })
                 } else if m == "rev" {
                     stages_rev.push(IterStageKind.Rev)
                 } else if m == "step_by" && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
@@ -3554,7 +3563,7 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
         }
     }
 
-    let wrap_block = has_enum || has_rev || has_take || has_skip || has_step || has_chain || has_cycle || has_flat_map || has_zip || has_pred || src_is_range || (src_kind is .CustomIter) || (src_kind is .Chunks { .. }) || (src_kind is .RChunks { .. }) || (src_kind is .Windows { .. }) || (src_kind is .CharIndices) || (src_kind is .SplitWhitespace) || (src_kind is .SplitInclusive { .. }) || (src_kind is .SplitTerminator { .. }) || (src_kind is .SplitN { .. }) || (src_kind is .RSplit { .. }) || (src_kind is .RSplitN { .. }) || (src_kind is .Once { .. }) || (src_kind is .OnceWith { .. }) || (src_kind is .Repeat { .. }) || (src_kind is .Successors { .. }) || (src_kind is .RepeatWith { .. }) || (src_kind is .FromFn { .. })
+    let wrap_block = has_enum || has_rev || has_take || has_skip || has_step || has_chain || has_cycle || has_flat_map || has_zip || has_pred || src_is_range || (src_kind is .CustomIter) || (src_kind is .Chunks { .. }) || (src_kind is .RChunks { .. }) || (src_kind is .Windows { .. }) || (src_kind is .CharIndices) || (src_kind is .SplitWhitespace) || (src_kind is .SplitInclusive { .. }) || (src_kind is .SplitTerminator { .. }) || (src_kind is .SplitN { .. }) || (src_kind is .RSplit { .. }) || (src_kind is .RSplitN { .. }) || (src_kind is .Once { .. }) || (src_kind is .OnceWith { .. }) || (src_kind is .Repeat { .. }) || (src_kind is .RepeatN { .. }) || (src_kind is .Successors { .. }) || (src_kind is .RepeatWith { .. }) || (src_kind is .FromFn { .. })
     if wrap_block {
         ctx.out.push_str("{\n")
         ctx.indent += 1
@@ -4523,6 +4532,24 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
             ctx.indent += 1
             ctx.push_line("let ${elem} = ${rv}")
         }
+        .RepeatN { val, count } => {
+            let rv = ctx.fresh_tmp("frepn")
+            let rc = ctx.fresh_tmp("frepnc")
+            let ri = ctx.fresh_tmp("frepni")
+            ctx.write_indent()
+            ctx.out.push_str("let ${rv} = ")
+            emit_expr(mut ctx, ast, sema, val)
+            ctx.out.push_byte('\n')
+            ctx.write_indent()
+            ctx.out.push_str("let ${rc}: u64 = ")
+            emit_expr(mut ctx, ast, sema, count)
+            ctx.out.push_byte('\n')
+            ctx.push_line("let ${ri}: u64 = 0")
+            ctx.push_line("while ${ri} < ${rc} {")
+            ctx.indent += 1
+            ctx.push_line("${ri} += 1")
+            ctx.push_line("let ${elem} = ${rv}")
+        }
         .Successors { init, next_fn } => {
             let sopt = ctx.fresh_tmp("fsucc")
             let sfirst = ctx.fresh_tmp("fsuccf")
@@ -5323,7 +5350,7 @@ priv fn infer_chain_elem_ty_upto(ast: Ast, sema: SemaResult, locals: Map<str, st
         .StrMatches { pat: _, with_idx, is_rev: _ } => if with_idx { "(u64, str)" } else { "str" }
         .Split { sep } | .RSplit { sep } => if is_closure_expr_id(ast, sep) { "" } else { "str" }
         .Chunks { size: _, exact: _, size_span: _ } | .RChunks { size: _, exact: _ } | .Windows { size: _, size_span: _ } | .ChunkBy { pred: _ } | .Empty => ""
-        .Once { val } | .Repeat { val } => infer_expr_type(ast, sema, locals, val)
+        .Once { val } | .Repeat { val } | .RepeatN { val, count: _ } => infer_expr_type(ast, sema, locals, val)
         .Successors { init, next_fn: _ } => unwrap_result_or_option_inner(infer_expr_type(ast, sema, locals, init))
         .RepeatWith { gen_fn } | .OnceWith { gen_fn } => {
             let gb = unpack_closure0(ast, gen_fn)
@@ -5398,7 +5425,7 @@ priv fn infer_chain_elem_ty_upto(ast: Ast, sema: SemaResult, locals: Map<str, st
         let st = chain.stages[st_i]
         match st {
             .Filter { closure: _ } | .Inspect { closure: _ } | .Take { count: _ } | .TakeWhile { closure: _ }
-            | .Skip { count: _ } | .SkipWhile { closure: _ } | .Rev | .StepBy { step: _ } | .Cycle | .Intersperse { sep: _ } => continue
+            | .Skip { count: _ } | .SkipWhile { closure: _ } | .Rev | .StepBy { step: _ } | .Cycle | .Intersperse { sep: _ } | .IntersperseWith { gen_fn: _ } => continue
             .Enumerate => base = "(u64, ${base})"
             .Flatten => {
                 let nt = if base.starts_with("Option<") || base.starts_with("Result<") {
@@ -5838,6 +5865,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
     let isp_vars: Vec<str> = []
     let isp_sep_vars: Vec<str> = []
     let isp_seps: Vec<u32> = []
+    let isp_is_with: Vec<bool> = []
     for si in 0..chain.stages.len() {
         let st = chain.stages[si]
         match st {
@@ -5887,6 +5915,14 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                 isp_vars.push(ctx.fresh_tmp("ispseen"))
                 isp_sep_vars.push(ctx.fresh_tmp("ispsep"))
                 isp_seps.push(sep)
+                isp_is_with.push(false)
+            }
+            .IntersperseWith { gen_fn } => {
+                has_nested_loop = true
+                isp_vars.push(ctx.fresh_tmp("ispseen"))
+                isp_sep_vars.push(ctx.fresh_tmp("ispsep"))
+                isp_seps.push(gen_fn)
+                isp_is_with.push(true)
             }
             .Take { count } => {
                 has_take = true
@@ -6491,10 +6527,12 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         let iv = isp_vars[ispi]
         let sv = isp_sep_vars[ispi]
         ctx.push_line("let ${iv} = false")
-        ctx.write_indent()
-        ctx.out.push_str("let ${sv} = ")
-        emit_expr(mut ctx, ast, sema, isp_seps[ispi])
-        ctx.out.push_byte('\n')
+        if !isp_is_with[ispi] {
+            ctx.write_indent()
+            ctx.out.push_str("let ${sv} = ")
+            emit_expr(mut ctx, ast, sema, isp_seps[ispi])
+            ctx.out.push_byte('\n')
+        }
     }
 
     let zip_vars: Vec<str> = []
@@ -6784,6 +6822,23 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         ctx.out.push_byte('\n')
         ctx.push_line("while true {")
         ctx.indent += 1
+        ctx.push_line("let ${elem} = ${rv}")
+    } else if chain.src_kind is .RepeatN { val, count } {
+        let rv = ctx.fresh_tmp("repn")
+        let rc = ctx.fresh_tmp("repnc")
+        let ri = ctx.fresh_tmp("repni")
+        ctx.write_indent()
+        ctx.out.push_str("let ${rv} = ")
+        emit_expr(mut ctx, ast, sema, val)
+        ctx.out.push_byte('\n')
+        ctx.write_indent()
+        ctx.out.push_str("let ${rc}: u64 = ")
+        emit_expr(mut ctx, ast, sema, count)
+        ctx.out.push_byte('\n')
+        ctx.push_line("let ${ri}: u64 = 0")
+        ctx.push_line("while ${ri} < ${rc} {")
+        ctx.indent += 1
+        ctx.push_line("${ri} += 1")
         ctx.push_line("let ${elem} = ${rv}")
     } else if chain.src_kind is .Successors { init, next_fn } {
         let sopt = ctx.fresh_tmp("succ")
@@ -7820,6 +7875,30 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                 ctx.indent += 1
                 open_is_loop.push(true)
                 ctx.push_line("let ${el_v} = if ${cnt_v} == 2 && ${idx_v} == 0 { ${sv} } else { ${cur_elem} }")
+                ctx.push_line("${idx_v} += 1")
+                cur_elem = el_v
+            }
+            .IntersperseWith { gen_fn } => {
+                let iv = isp_vars[isp_pos]
+                isp_pos += 1
+                let cnt_v = ctx.fresh_tmp("ispcnt")
+                let idx_v = ctx.fresh_tmp("ispi")
+                let el_v = ctx.fresh_tmp("ispel")
+                ctx.push_line("let ${cnt_v}: u64 = if ${iv} { 2 } else { ${iv} = true; 1 }")
+                ctx.push_line("let ${idx_v}: u64 = 0")
+                ctx.push_line("while ${idx_v} < ${cnt_v} {")
+                ctx.indent += 1
+                open_is_loop.push(true)
+                let gb = unpack_closure0(ast, gen_fn)
+                ctx.write_indent()
+                ctx.out.push_str("let ${el_v} = if ${cnt_v} == 2 && ${idx_v} == 0 { ")
+                if gb != NO_ID {
+                    emit_closure_body_expr(mut ctx, ast, sema, gb, false)
+                } else {
+                    emit_expr(mut ctx, ast, sema, gen_fn)
+                    ctx.out.push_str("()")
+                }
+                ctx.out.push_str(" } else { ${cur_elem} }\n")
                 ctx.push_line("${idx_v} += 1")
                 cur_elem = el_v
             }
@@ -13145,5 +13224,102 @@ test "iter wave75d iter_zip once_with de_consumers and assert_matches commas e2e
     assert(out.code.contains(".next_back()"))
     provide { std.sys.Host } {
         check_iter_e2e("wave75d_zip_ow_de_macros", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave76d repeat_n intersperse_with step_by_custom and rust2024 syntax e2e" {
+    let src = """
+    #[unsafe(no_mangle)]
+    pub fn rust2024_exported(a: i64) -> i64 { a + 1 }
+
+    #[unsafe(export_name = "custom_sym")]
+    pub fn rust2024_named(a: i64) -> i64 { a * 2 }
+
+    unsafe extern "C" {
+        fn ext_stub(x: i32) -> i32;
+    }
+
+    macro_rules! dbl_2021 {
+        ($$x:expr_2021) => { ($$x) + ($$x) };
+    }
+
+    pub struct RangeIter {
+        pub cur: i64,
+        pub end: i64,
+    }
+
+    impl RangeIter {
+        pub fn new(start: i64, end: i64) -> RangeIter {
+            RangeIter { cur: start, end }
+        }
+    }
+
+    impl Iterator for RangeIter {
+        type Item = i64;
+        fn next(&mut self) -> Option<i64> {
+            if self.cur >= self.end {
+                None
+            } else {
+                let v = self.cur;
+                self.cur += 1;
+                Some(v)
+            }
+        }
+    }
+
+    pub fn repeat_n_and_step() -> (Vec<i64>, i64, Vec<i64>, i64, Vec<i64>, i64) {
+        let rn: Vec<i64> = std::iter::repeat_n(7i64, 4).collect();
+        let mut rn_s: i64 = 0;
+        for v in core::iter::repeat_n(5i64, 3) {
+            rn_s += v;
+        }
+        let sb: Vec<i64> = RangeIter::new(0, 10).step_by(3).collect();
+        let mut sb_s: i64 = 0;
+        for v in RangeIter::new(0, 10).step_by(3) {
+            sb_s += v;
+        }
+        let mut calls: i64 = 0;
+        let iw: Vec<i64> = [10i64, 20, 30].iter().copied().intersperse_with(|| {
+            calls += 1;
+            -calls
+        }).collect();
+        let mut zero_calls: i64 = 0;
+        let _one: Vec<i64> = [99i64].iter().copied().intersperse_with(|| {
+            zero_calls += 1;
+            0
+        }).collect();
+        (rn, rn_s, sb, sb_s, iw, calls + zero_calls * 100)
+    }
+
+    pub fn let_chain_and_macro(x: Option<i64>, y: Option<i64>) -> i64 {
+        let mut res: i64 = 0;
+        if let Some(a) = x && let Some(b) = y && a < b {
+            res = dbl_2021!(b - a);
+        }
+        res
+    }
+
+    #[test]
+    fn test_wave76d_runtime() {
+        let (rn, rn_s, sb, sb_s, iw, cc) = repeat_n_and_step();
+        assert_eq!(rn, vec![7, 7, 7, 7]);
+        assert_eq!(rn_s, 15);
+        assert_eq!(sb, vec![0, 3, 6, 9]);
+        assert_eq!(sb_s, 18);
+        assert_eq!(iw, vec![10, -1, 20, -2, 30]);
+        assert_eq!(cc, 2);
+        assert_eq!(let_chain_and_macro(Some(3), Some(8)), 10);
+        assert_eq!(let_chain_and_macro(Some(9), Some(2)), 0);
+        assert_eq!(let_chain_and_macro(Some(3), None), 0);
+        assert_eq!(rust2024_exported(4), 5);
+        assert_eq!(rust2024_named(4), 8);
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(out.parse_errors.is_empty())
+    assert(!out.code.contains("repeat_n("))
+    assert(!out.code.contains("intersperse_with("))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave76d_repn_iw_step_2024", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }
