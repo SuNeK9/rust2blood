@@ -121,6 +121,45 @@ pub fn sample_byte_slice(index: u64, mut rng: Rng) -> str {
     verify_bytes_str(move buf)
 }
 
+pub fn sample_int_vec_literal(elem: str, index: u64, mut rng: Rng) -> str {
+    if index == 0 {
+        return "Vec::<${elem}>::new()"
+    }
+    if index == 1 {
+        return "vec![0${elem}]"
+    }
+    if index == 2 {
+        return if elem == "u8" { "vec![255u8]" } else if elem.starts_with("i") { "vec![-1${elem}]" } else { "vec![1${elem}]" }
+    }
+    if index == 3 {
+        return if elem == "u8" { "vec![0u8, 1, 2, 3]" } else if elem.starts_with("i") { "vec![-5${elem}, 0, 7, 42]" } else { "vec![0${elem}, 1, 2, 100]" }
+    }
+    let slen = (rng.next_u64() % 24) + 1
+    let buf = std.bytes.Bytes.with_capacity(slen * 6 + 8)
+    buf.push_str("vec![")
+    for i in 0..slen {
+        if i > 0 { buf.push_str(", ") }
+        if elem == "u8" {
+            buf.push_u64(rng.next_u64() % 256)
+        } else if elem.starts_with("i") {
+            let v = rng.range_i64(-50, 50)
+            if v < 0 {
+                buf.push_byte('-')
+                buf.push_u64((0 - v).to_u64())
+            } else {
+                buf.push_u64(v.to_u64())
+            }
+        } else {
+            buf.push_u64(rng.next_u64() % 1000)
+        }
+        if i == 0 {
+            buf.push_str(elem)
+        }
+    }
+    buf.push_byte(']')
+    verify_bytes_str(move buf)
+}
+
 pub fn sample_str(index: u64) -> str {
     match index % 6 {
         0 => "\"\""
@@ -258,7 +297,91 @@ priv fn emit_verify_main_body(
         let (orig_suffix, bind_suffix) = verify_result_suffixes(f.result)
         let is_batch = verify_contains_str(batch_fns, f.name)
         let vectors: Vec<str> = []
+        let has_mut_slice = false
+        for j in 0..f.args.len() {
+            if is_abi_mut_slice(f.args[j].ty) {
+                has_mut_slice = true
+                break
+            }
+        }
         for s in 0..opts.count {
+            if has_mut_slice {
+                let orig_args = std.bytes.Bytes.with_capacity(64)
+                let bind_args = std.bytes.Bytes.with_capacity(64)
+                out.push_str("    {\n")
+                for j in 0..f.args.len() {
+                    if j > 0 {
+                        orig_args.push_str(", ")
+                        bind_args.push_str(", ")
+                    }
+                    let aty = f.args[j].ty
+                    if is_abi_mut_slice(aty) {
+                        let lit = sample_int_vec_literal(abi_slice_elem(aty), s, mut rng)
+                        out.push_str("        let mut __orig_a")
+                        out.push_u64(j)
+                        out.push_str(" = ")
+                        out.push_str(lit)
+                        out.push_str(";\n        let mut __bind_a")
+                        out.push_u64(j)
+                        out.push_str(" = __orig_a")
+                        out.push_u64(j)
+                        out.push_str(".clone();\n")
+                        orig_args.push_str("&mut __orig_a")
+                        orig_args.push_u64(j)
+                        bind_args.push_str("&mut __bind_a")
+                        bind_args.push_u64(j)
+                    } else {
+                        let lit = sample_literal_for(aty, s, opts.edges, mut rng)
+                        orig_args.push_str(lit)
+                        bind_args.push_str(lit)
+                    }
+                }
+                let orig_a_str = verify_bytes_str(move orig_args)
+                let bind_a_str = verify_bytes_str(move bind_args)
+                out.push_str("        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| original::")
+                out.push_str(prefix)
+                out.push_str(f.name)
+                out.push_byte('(')
+                out.push_str(orig_a_str)
+                out.push_byte(')')
+                out.push_str(orig_suffix)
+                out.push_str(")) {\n            Ok(__orig_v) => {\n                let __bind_v = bindings::")
+                out.push_str(f.name)
+                out.push_byte('(')
+                out.push_str(bind_a_str)
+                out.push_str(").unwrap()")
+                out.push_str(bind_suffix)
+                out.push_str(";\n                assert_eq!(__orig_v, __bind_v, \"")
+                out.push_str(f.name)
+                out.push_str(" sample ")
+                out.push_u64(s)
+                out.push_str("\");\n")
+                for j in 0..f.args.len() {
+                    if is_abi_mut_slice(f.args[j].ty) {
+                        out.push_str("                assert_eq!(__orig_a")
+                        out.push_u64(j)
+                        out.push_str(", __bind_a")
+                        out.push_u64(j)
+                        out.push_str(", \"")
+                        out.push_str(f.name)
+                        out.push_str(" mut slice arg ")
+                        out.push_u64(j)
+                        out.push_str(" sample ")
+                        out.push_u64(s)
+                        out.push_str("\");\n")
+                    }
+                }
+                out.push_str("            }\n            Err(_) => assert!(bindings::")
+                out.push_str(f.name)
+                out.push_byte('(')
+                out.push_str(bind_a_str)
+                out.push_str(").is_err(), \"")
+                out.push_str(f.name)
+                out.push_str(" trap parity sample ")
+                out.push_u64(s)
+                out.push_str("\"),\n        }\n    }\n")
+                continue
+            }
             let args = std.bytes.Bytes.with_capacity(64)
             for j in 0..f.args.len() {
                 if j > 0 {

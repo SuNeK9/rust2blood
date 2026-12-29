@@ -85,8 +85,22 @@ pub fn is_abi_scalar(ty: str) -> bool {
     }
 }
 
+pub fn is_abi_mut_slice(ty: str) -> bool {
+    ty == "mut [u8]" || ty == "mut [i32]" || ty == "mut [i64]" || ty == "mut [u64]"
+}
+
+pub fn abi_slice_elem(ty: str) -> str {
+    match ty {
+        "[u8]" | "mut [u8]" | "str" => "u8"
+        "mut [i32]" => "i32"
+        "mut [i64]" => "i64"
+        "mut [u64]" => "u64"
+        _ => "u8"
+    }
+}
+
 pub fn is_abi_slice(ty: str) -> bool {
-    ty == "[u8]" || ty == "mut [u8]" || ty == "str"
+    ty == "[u8]" || ty == "str" || is_abi_mut_slice(ty)
 }
 
 pub fn is_abi_option(ty: str) -> bool {
@@ -235,6 +249,9 @@ pub fn abi_to_c_type(ty: str) -> str {
         "f64" => "double"
         "[u8]" | "str" => "const uint8_t *"
         "mut [u8]" => "uint8_t *"
+        "mut [i32]" => "int32_t *"
+        "mut [i64]" => "int64_t *"
+        "mut [u64]" => "uint64_t *"
         _ => "int64_t"
     }
 }
@@ -243,6 +260,9 @@ pub fn abi_to_rust_type(ty: str) -> str {
     match ty {
         "[u8]" => "&[u8]"
         "mut [u8]" => "&mut [u8]"
+        "mut [i32]" => "&mut [i32]"
+        "mut [i64]" => "&mut [i64]"
+        "mut [u64]" => "&mut [u64]"
         "str" => "&str"
         _ => ty.clone()
     }
@@ -279,6 +299,9 @@ pub fn abi_to_go_type(ty: str) -> str {
         "f32" => "float32"
         "f64" => "float64"
         "[u8]" | "mut [u8]" => "[]byte"
+        "mut [i32]" => "[]int32"
+        "mut [i64]" => "[]int64"
+        "mut [u64]" => "[]uint64"
         "str" => "string"
         _ => "int64"
     }
@@ -298,6 +321,9 @@ pub fn abi_to_go_ctype(ty: str) -> str {
         "f32" => "float"
         "f64" => "double"
         "[u8]" | "mut [u8]" | "str" => "uint8_t"
+        "mut [i32]" => "int32_t"
+        "mut [i64]" => "int64_t"
+        "mut [u64]" => "uint64_t"
         _ => "int64_t"
     }
 }
@@ -305,6 +331,9 @@ pub fn abi_to_go_ctype(ty: str) -> str {
 pub fn abi_to_js_type(ty: str) -> str {
     match ty {
         "[u8]" | "mut [u8]" => "Buffer"
+        "mut [i32]" => "Int32Array"
+        "mut [i64]" => "BigInt64Array"
+        "mut [u64]" => "BigUint64Array"
         "str" => "string"
         "i64" | "u64" => "bigint"
         _ => "number"
@@ -508,6 +537,12 @@ pub fn rust_to_abi_type(raw: str) -> str {
         "[u8]"
     } else if norm == "&mut [u8]" {
         "mut [u8]"
+    } else if norm == "&mut [i32]" {
+        "mut [i32]"
+    } else if norm == "&mut [i64]" {
+        "mut [i64]"
+    } else if norm == "&mut [u64]" {
+        "mut [u64]"
     } else if norm == "&str" || norm == "&'static str" || norm == "str" {
         "str"
     } else if norm == "usize" {
@@ -566,14 +601,14 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str) -> BridgeArg f
     let ty: str = ""
     if is_rust {
         ty = rust_to_abi_type(rhs_raw)
-        if ty == "mut [u8]" {
+        if is_abi_mut_slice(ty) {
             is_mut = true
         }
     } else {
         let norm = normalize_spaces(rhs_raw)
         if is_mut {
-            if norm == "[u8]" {
-                ty = "mut [u8]"
+            if norm == "[u8]" || norm == "[i32]" || norm == "[i64]" || norm == "[u64]" {
+                ty = "mut ${norm}"
             } else {
                 ty = ""
             }
@@ -789,7 +824,7 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
             out.push_str(", ")
         }
         let arg = f.args[i]
-        let is_mut_slice = arg.ty == "mut [u8]"
+        let is_mut_slice = is_abi_mut_slice(arg.ty)
         if is_mut_slice {
             out.push_str("mut ")
         }
@@ -800,7 +835,11 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
             out.push_str(arg.name)
         }
         out.push_str(": ")
-        if is_mut_slice || (is_export && arg.ty == "str") {
+        if is_mut_slice {
+            out.push_byte('[')
+            out.push_str(abi_slice_elem(arg.ty))
+            out.push_byte(']')
+        } else if is_export && arg.ty == "str" {
             out.push_str("[u8]")
         } else {
             out.push_str(arg.ty)
@@ -853,7 +892,7 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
             if i > 0 {
                 call_buf.push_str(", ")
             }
-            if f.args[i].ty == "mut [u8]" {
+            if is_abi_mut_slice(f.args[i].ty) {
                 call_buf.push_str("mut ")
             }
             if f.args[i].ty == "str" {
@@ -993,10 +1032,8 @@ priv fn push_c_proto(mut out: std.bytes.Bytes, f: BridgeFn) {
             }
             let ty = f.args[j].ty
             if is_abi_slice(ty) {
-                if ty == "[u8]" || ty == "str" {
-                    out.push_str("const ")
-                }
-                out.push_str("uint8_t *x")
+                out.push_str(abi_to_c_type(ty))
+                out.push_str("x")
                 out.push_u64(j)
                 out.push_str("_ptr, size_t x")
                 out.push_u64(j)
@@ -1139,13 +1176,18 @@ priv fn gen_bindings_rs(fns: Vec<BridgeFn>, batch_fns: Vec<str>) -> str {
             wrappers.push_str(": ")
             wrappers.push_str(abi_to_rust_type(ty))
             if is_abi_slice(ty) {
-                let is_m = ty == "mut [u8]"
+                let is_m = is_abi_mut_slice(ty)
+                let elem = abi_slice_elem(ty)
                 externs.push_byte('x')
                 externs.push_u64(j)
                 if is_m {
-                    externs.push_str(": *mut u8, x")
+                    externs.push_str(": *mut ")
+                    externs.push_str(elem)
+                    externs.push_str(", x")
                 } else {
-                    externs.push_str(": *const u8, x")
+                    externs.push_str(": *const ")
+                    externs.push_str(elem)
+                    externs.push_str(", x")
                 }
                 externs.push_u64(j)
                 externs.push_str("_len: usize")
@@ -1401,11 +1443,14 @@ priv fn gen_bindings_py(fns: Vec<BridgeFn>) -> str {
             methods.push_str(", x")
             methods.push_u64(j)
             if is_abi_slice(ty) {
-                let is_m = ty == "mut [u8]"
+                let is_m = is_abi_mut_slice(ty)
+                let elem = abi_slice_elem(ty)
                 if is_m {
                     mut_ids.push("id(x${j})")
                 }
-                init.push_str("c.POINTER(c.c_uint8), c.c_size_t")
+                init.push_str("c.POINTER(c.")
+                init.push_str(abi_to_ctypes(elem))
+                init.push_str("), c.c_size_t")
                 if ty == "str" {
                     pcall.push_str("*_bytes(x")
                     pcall.push_u64(j)
@@ -1675,7 +1720,7 @@ priv fn gen_bindings_go(fns: Vec<BridgeFn>) -> str {
             out.push_str(abi_to_go_type(ty))
             if is_abi_slice(ty) {
                 for k in 0..seen_names.len() {
-                    if ty == "mut [u8]" || seen_tys[k] == "mut [u8]" {
+                    if is_abi_mut_slice(ty) || is_abi_mut_slice(seen_tys[k]) {
                         checks.push_str("if overlap(")
                         checks.push_str(x)
                         checks.push_byte(',')
@@ -1881,7 +1926,7 @@ priv fn gen_node_addon_c(fns: Vec<BridgeFn>) -> str {
                 out.push_u64(j)
                 out.push_str(";\n")
                 for k in 0..seen_idx.len() {
-                    if ty == "mut [u8]" || seen_tys[k] == "mut [u8]" {
+                    if is_abi_mut_slice(ty) || is_abi_mut_slice(seen_tys[k]) {
                         let pk = seen_idx[k]
                         out.push_str("    CHECK(!l")
                         out.push_u64(j)
