@@ -4500,3 +4500,121 @@ test "emit and e2e blood check wave 11a cast unsigned_abs wrapping_neg redundant
         check_emitted_pkg("wave11a_cast_uabs_wneg_idx", src)?
     }
 }
+
+test "emit and e2e blood check wave 12a supertraits trait impls mut hoists shift rhs slice alias and shadow" {
+    let src = """
+    pub trait Sealed {
+        fn is_special(self) -> bool;
+    }
+
+    pub trait Float: Sealed {}
+
+    pub fn is_spec<F: Float>(f: F) -> bool {
+        f.is_special()
+    }
+
+    pub trait Table {
+        const MAX_POS: usize = 65535;
+        fn get_at(&self, pos: usize) -> usize;
+        fn put_at(&mut self, pos: usize, val: usize);
+        fn hash_pos(x: usize) -> usize {
+            x & 15
+        }
+    }
+
+    pub struct SmallTable {
+        data: Vec<u16>,
+    }
+
+    impl SmallTable {
+        pub fn new() -> SmallTable {
+            SmallTable { data: vec![0u16; 16] }
+        }
+    }
+
+    impl Table for SmallTable {
+        const MAX_POS: usize = 1024;
+        fn get_at(&self, pos: usize) -> usize {
+            self.data[pos & 15] as usize
+        }
+        fn put_at(&mut self, pos: usize, val: usize) {
+            self.data[pos & 15] = val as u16;
+        }
+    }
+
+    pub fn use_table<T: Table>(t: &mut T, x: usize) -> usize {
+        let p = T::hash_pos(x);
+        t.put_at(p, x);
+        t.get_at(p)
+    }
+
+    fn mut_scalar_callee(mut v: u64) -> u64 {
+        v += 1;
+        v
+    }
+
+    pub fn call_mut_scalar(x: u64) -> u64 {
+        mut_scalar_callee(x)
+    }
+
+    fn mul_step(a: u32, mut b: u32) -> u32 {
+        let mut p = 0u32;
+        let mut i: i32 = 0;
+        while i < 32 {
+            p ^= b & ((a >> (31 - i)) & 1).wrapping_neg();
+            b >>= 1;
+            i += 1;
+        }
+        p
+    }
+
+    pub fn combine_bits(x: u32, len2: u64) -> u32 {
+        let mut p = x;
+        let n = 64 - len2.leading_zeros();
+        for i in 0..n {
+            if (len2 >> i & 1) != 0 {
+                p = mul_step(p, (i as u32) << 1);
+            }
+        }
+        p
+    }
+
+    pub fn write_len(output: &mut [u8], pos: usize, mut n: usize) -> usize {
+        let count = n / 255;
+        n -= count * 255;
+        let out = &mut output[pos..];
+        out[0..count].fill(0xFF);
+        out[count] = n as u8;
+        pos + count + 1
+    }
+
+    pub fn trailing_u64(buf: &[u8], matched: usize) -> usize {
+        let x = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+        let y = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+        let diff = x ^ y;
+        matched + (diff.trailing_zeros() / 8) as usize
+    }
+
+    pub fn shrink_slice(mut buf: &[u8]) -> usize {
+        if buf.len() >= 8 {
+            buf = &buf[8..];
+        }
+        if buf.len() >= 4 {
+            buf = &buf[4..];
+        }
+        buf.len()
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("<F: Float + Sealed>")
+    assert out.code.contains("impl Table for SmallTable {")
+    assert out.code.contains("let _ma_")
+    assert !out.code.contains(".to_u64()") || !out.code.contains("trailing_zeros((diff)) / 8)).to_u64()")
+    assert !out.code.contains("len2 >> (i).to_u64()")
+    assert out.code.contains("let buf: [u8] = buf")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave12a_supertraits_impl_mut_slice", src)?
+    }
+}

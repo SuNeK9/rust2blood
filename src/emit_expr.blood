@@ -120,6 +120,29 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
                                 return
                             }
                         }
+                        if ast.exprs[init.to_u64()].kind is .Unary { op: .RefMut, operand: r_op } && r_op != NO_ID && r_op.to_u64() < ast.exprs.len() {
+                            if ast.exprs[r_op.to_u64()].kind is .Index { target: idx_t, index: idx_i } && idx_t != NO_ID && idx_i != NO_ID && idx_t.to_u64() < ast.exprs.len() && idx_i.to_u64() < ast.exprs.len() {
+                                if ast.exprs[idx_t.to_u64()].kind is .Path { path: bp, turbofish: _ } && ast.exprs[idx_i.to_u64()].kind is .Range { lo: r_lo, hi: r_hi, inclusive: _ } {
+                                    let braw = span_str(ast.src, bp)
+                                    let lraw_chk = span_str(ast.src, cname)
+                                    if !braw.contains("::") && ctx.mut_vars.contains(braw) && r_lo != NO_ID && r_hi == NO_ID && !ctx.fn_call_arg_vars.contains(lraw_chk) {
+                                        let lraw = lraw_chk
+                                        if !lraw.is_empty() && lraw != "_" {
+                                            let lbuf = std.bytes.Bytes.with_capacity(32)
+                                            let saved_l = std.mem.replace(mut ctx.out, lbuf)
+                                            emit_expr(mut ctx, ast, sema, r_lo)
+                                            let lo_s = std.mem.replace(mut ctx.out, saved_l).to_str() catch { std.Malformed => "0" }
+                                            ctx.mut_slice_aliases.insert(lraw.clone(), (escape_blood_ident(braw), lo_s))
+                                            if ctx.locals.get_view(braw) is .Some(bty) {
+                                                ctx.locals.insert(lraw.clone(), bty.to_owned())
+                                            }
+                                            ctx.mut_vars.insert(lraw)
+                                            return
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 if else_br == NO_ID && try_emit_chunks_exact_let(mut ctx, ast, sema, pat, init) {
@@ -1875,10 +1898,26 @@ priv fn emit_binary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: BinOp, lhs
                     _ => false
                 }
                 if is_ref_slice {
+                    let is_shadowed = false
+                    let l_un = unwrap_parens_id(ast, lhs)
+                    while l_un != NO_ID && l_un.to_u64() < ast.exprs.len() {
+                        match ast.exprs[l_un.to_u64()].kind {
+                            .Unary { op: .Deref, operand } => { l_un = unwrap_parens_id(ast, operand) }
+                            _ => break
+                        }
+                    }
+                    if l_un != NO_ID && l_un.to_u64() < ast.exprs.len() && ast.exprs[l_un.to_u64()].kind is .Path { path: lp, turbofish: _ } {
+                        let lr = span_str(ast.src, lp)
+                        if ctx.shadowed_slice_params.contains(lr) {
+                            is_shadowed = true
+                        }
+                    }
                     emit_expr(mut ctx, ast, sema, lhs)
                     ctx.out.push_str(" = ")
                     emit_expr(mut ctx, ast, sema, rhs)
-                    ctx.out.push_str(".to_vec()")
+                    if !is_shadowed {
+                        ctx.out.push_str(".to_vec()")
+                    }
                     return
                 }
             }
@@ -1982,6 +2021,18 @@ priv fn emit_binary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: BinOp, lhs
     }
     emit_expr(mut ctx, ast, sema, lhs)
     ctx.out.push_str(op_str)
+    if (op is .Shl || op is .Shr) && !is_untyped_int_expr(ast, rhs) {
+        let lty = infer_expr_type(ast, sema, ctx.locals, lhs)
+        let rty = infer_expr_type(ast, sema, ctx.locals, rhs)
+        if is_int_blood_type(lty) && is_int_blood_type(rty) && lty != rty {
+            ctx.out.push_byte('(')
+            emit_expr(mut ctx, ast, sema, rhs)
+            ctx.out.push_str(").to_")
+            ctx.out.push_str(lty)
+            ctx.out.push_str("()")
+            return
+        }
+    }
     emit_expr(mut ctx, ast, sema, rhs)
 }
 
@@ -2042,9 +2093,39 @@ priv fn emit_cast(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32, ty
 }
 
 priv fn emit_index(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, target: u32, index: u32) {
+    let alias_base = ""
+    let alias_lo = ""
+    if target != NO_ID && target.to_u64() < ast.exprs.len() && ast.exprs[target.to_u64()].kind is .Path { path: tp, turbofish: _ } {
+        let tr = span_str(ast.src, tp)
+        if ctx.mut_slice_aliases.get_view(tr) is .Some(pair) {
+            alias_base = pair.0.clone()
+            alias_lo = pair.1.clone()
+        }
+    }
     if index.to_u64() < ast.exprs.len() {
         let idx_e = ast.exprs[index.to_u64()]
         if idx_e.kind is .Range { lo, hi, inclusive } {
+            if !alias_base.is_empty() {
+                ctx.out.push_str(alias_base)
+                ctx.out.push_str("[(")
+                ctx.out.push_str(alias_lo)
+                ctx.out.push_str(") + (")
+                if lo != NO_ID { emit_expr(mut ctx, ast, sema, lo) } else { ctx.out.push_byte('0') }
+                ctx.out.push_byte(')')
+                ctx.out.push_str(if inclusive { "..=" } else { ".." })
+                if hi != NO_ID {
+                    ctx.out.push_byte('(')
+                    ctx.out.push_str(alias_lo)
+                    ctx.out.push_str(") + (")
+                    emit_expr(mut ctx, ast, sema, hi)
+                    ctx.out.push_byte(')')
+                } else {
+                    ctx.out.push_str(alias_base)
+                    ctx.out.push_str(".len()")
+                }
+                ctx.out.push_byte(']')
+                return
+            }
             emit_expr(mut ctx, ast, sema, target)
             ctx.out.push_byte('[')
             if lo != NO_ID {
@@ -2062,6 +2143,15 @@ priv fn emit_index(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, target: u32, in
             ctx.out.push_byte(']')
             return
         }
+    }
+    if !alias_base.is_empty() {
+        ctx.out.push_str(alias_base)
+        ctx.out.push_str("[(")
+        ctx.out.push_str(alias_lo)
+        ctx.out.push_str(") + (")
+        emit_expr(mut ctx, ast, sema, index)
+        ctx.out.push_str(")]")
+        return
     }
     let target_ty = infer_expr_type(ast, sema, ctx.locals, target)
     if target_ty.starts_with("Map<") || target_ty.starts_with("std.OrderedMap<") {
@@ -2960,6 +3050,65 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
         ctx.out.push_str(") }")
         return
     }
+    let fn_mut_hoists: Vec<(u32, str, u32, bool)> = []
+    let sig_mut_indices: Vec<u32> = []
+    let sig_param_types: Vec<str> = []
+    if !raw_callee.is_empty() {
+        if !raw_callee.contains("::") {
+            if sema.fn_sigs.get_view(raw_callee) is .Some(sig) {
+                for mi in sig.mut_indices { sig_mut_indices.push(mi) }
+                for pi in 0..sig.param_types.len() { sig_param_types.push(sig.param_types[pi].clone()) }
+            }
+        } else {
+            let mk = raw_callee.replace("::", ".")
+            if sema.method_sigs.get_view(mk) is .Some(msig) {
+                for mi in msig.mut_indices { sig_mut_indices.push(mi) }
+                for pi in 0..msig.param_types.len() { sig_param_types.push(msig.param_types[pi].clone()) }
+            }
+        }
+    }
+    for mi in sig_mut_indices {
+        if mi < args.len && mi.to_u64() < sig_param_types.len() {
+            let pt = sig_param_types[mi.to_u64()]
+            let is_slice_pt = pt.starts_with("[") && !pt.contains(";")
+            let is_val_copy = is_numeric_blood_type(pt) || pt == "bool" || is_slice_pt
+            if is_val_copy {
+                let aidx = (args.start + mi).to_u64()
+                if aidx < ast.id_pool.len() {
+                    let aid = ast.id_pool[aidx]
+                    if aid != NO_ID && aid.to_u64() < ast.exprs.len() {
+                        let is_mut_local = false
+                        if ast.exprs[aid.to_u64()].kind is .Path { path: ap, turbofish: _ } {
+                            let ar = span_str(ast.src, ap)
+                            if !ar.contains("::") && ctx.mut_vars.contains(ar) {
+                                is_mut_local = true
+                            }
+                        }
+                        if !is_mut_local {
+                            fn_mut_hoists.push((mi, ctx.fresh_tmp("ma"), aid, is_slice_pt))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !fn_mut_hoists.is_empty() {
+        ctx.out.push_str("{ ")
+        for hi in 0..fn_mut_hoists.len() {
+            let (_, htmp, haid, hslice) = fn_mut_hoists[hi]
+            ctx.out.push_str("let ")
+            ctx.out.push_str(htmp)
+            ctx.out.push_str(" = ")
+            emit_expr(mut ctx, ast, sema, haid)
+            if hslice {
+                let hty = infer_expr_type(ast, sema, ctx.locals, haid)
+                if !hty.starts_with("Vec<") {
+                    ctx.out.push_str(".to_vec()")
+                }
+            }
+            ctx.out.push_str("; ")
+        }
+    }
     emit_expr(mut ctx, ast, sema, callee)
     ctx.out.push_byte('(')
     let prepended: u64 = 0
@@ -2993,8 +3142,37 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
     if prepended > 0 && args.len > 0 {
         ctx.out.push_str(", ")
     }
-    emit_arg_list(mut ctx, ast, sema, args, raw_callee)
-    ctx.out.push_byte(')')
+    if !fn_mut_hoists.is_empty() {
+        for ai in 0..args.len {
+            if ai > 0 { ctx.out.push_str(", ") }
+            let matched = ""
+            for hi in 0..fn_mut_hoists.len() {
+                let (hmi, htmp, _, _) = fn_mut_hoists[hi]
+                if hmi == ai {
+                    matched = htmp.clone()
+                    break
+                }
+            }
+            if !matched.is_empty() {
+                ctx.out.push_str("mut ")
+                ctx.out.push_str(matched)
+            } else {
+                let aidx = (args.start + ai).to_u64()
+                if aidx < ast.id_pool.len() {
+                    let is_m = false
+                    for mi in sig_mut_indices {
+                        if mi == ai { is_m = true; break }
+                    }
+                    if is_m { ctx.out.push_str("mut ") }
+                    emit_expr(mut ctx, ast, sema, ast.id_pool[aidx])
+                }
+            }
+        }
+        ctx.out.push_str(") }")
+    } else {
+        emit_arg_list(mut ctx, ast, sema, args, raw_callee)
+        ctx.out.push_byte(')')
+    }
 }
 
 priv fn emit_arg_list(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, args: IdRange, fn_name: str) {
@@ -3014,6 +3192,16 @@ priv fn emit_arg_list(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, args: IdRang
                     if mi == i {
                         needs_mut = true
                         break
+                    }
+                }
+            } else if fn_name.contains("::") {
+                let mk = fn_name.replace("::", ".")
+                if sema.method_sigs.get_view(mk) is .Some(msig) {
+                    for mi in msig.mut_indices {
+                        if mi == i {
+                            needs_mut = true
+                            break
+                        }
                     }
                 }
             }
@@ -3111,6 +3299,21 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
         return
     }
     match mraw {
+        "len" => {
+            if args.len == 0 && receiver != NO_ID && receiver.to_u64() < ast.exprs.len() {
+                if ast.exprs[receiver.to_u64()].kind is .Path { path: rp, turbofish: _ } {
+                    let rr = span_str(ast.src, rp)
+                    if ctx.mut_slice_aliases.get_view(rr) is .Some(pair) {
+                        ctx.out.push_byte('(')
+                        ctx.out.push_str(pair.0)
+                        ctx.out.push_str(".len() - (")
+                        ctx.out.push_str(pair.1)
+                        ctx.out.push_str("))")
+                        return
+                    }
+                }
+            }
+        }
         "to_string" | "to_owned" => {
             emit_expr(mut ctx, ast, sema, receiver)
             ctx.out.push_str(".to_str()")
@@ -3270,6 +3473,26 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
             if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
                 let fv = ctx.fresh_tmp("fv")
                 let fi = ctx.fresh_tmp("fi")
+                let r_un = unwrap_parens_id(ast, receiver)
+                let cur = r_un
+                let base_tgt = NO_ID
+                let los: Vec<u32> = []
+                while cur != NO_ID && cur.to_u64() < ast.exprs.len() {
+                    let ce = ast.exprs[cur.to_u64()]
+                    if ce.kind is .Index { target: r_tgt, index: r_idx } {
+                        if r_idx != NO_ID && r_idx.to_u64() < ast.exprs.len() {
+                            if ast.exprs[r_idx.to_u64()].kind is .Range { lo: r_lo, hi: _, inclusive: _ } {
+                                if r_lo != NO_ID {
+                                    los.push(r_lo)
+                                }
+                                cur = unwrap_parens_id(ast, r_tgt)
+                                base_tgt = cur
+                                continue
+                            }
+                        }
+                    }
+                    break
+                }
                 ctx.out.push_str("{ let ")
                 ctx.out.push_str(fv)
                 ctx.out.push_str(" = ")
@@ -3279,10 +3502,56 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                 ctx.out.push_str(" in 0..")
                 emit_expr(mut ctx, ast, sema, receiver)
                 ctx.out.push_str(".len() { ")
-                emit_expr(mut ctx, ast, sema, receiver)
-                ctx.out.push_byte('[')
-                ctx.out.push_str(fi)
-                ctx.out.push_str("] = ")
+                if base_tgt != NO_ID {
+                    let b_alias = ""
+                    let b_lo = ""
+                    if base_tgt.to_u64() < ast.exprs.len() && ast.exprs[base_tgt.to_u64()].kind is .Path { path: bp, turbofish: _ } {
+                        let br = span_str(ast.src, bp)
+                        if ctx.mut_slice_aliases.get_view(br) is .Some(pair) {
+                            b_alias = pair.0.clone()
+                            b_lo = pair.1.clone()
+                        }
+                    }
+                    if !b_alias.is_empty() {
+                        ctx.out.push_str(b_alias)
+                        ctx.out.push_str("[(")
+                        ctx.out.push_str(b_lo)
+                        ctx.out.push_str(") + ")
+                    } else {
+                        emit_expr(mut ctx, ast, sema, base_tgt)
+                        ctx.out.push_byte('[')
+                    }
+                    for li in 0..los.len() {
+                        ctx.out.push_byte('(')
+                        emit_expr(mut ctx, ast, sema, los[li])
+                        ctx.out.push_str(") + ")
+                    }
+                    ctx.out.push_str(fi)
+                    ctx.out.push_str("] = ")
+                } else {
+                    let r_alias = ""
+                    let r_lo = ""
+                    if r_un != NO_ID && r_un.to_u64() < ast.exprs.len() && ast.exprs[r_un.to_u64()].kind is .Path { path: rp, turbofish: _ } {
+                        let rr = span_str(ast.src, rp)
+                        if ctx.mut_slice_aliases.get_view(rr) is .Some(pair) {
+                            r_alias = pair.0.clone()
+                            r_lo = pair.1.clone()
+                        }
+                    }
+                    if !r_alias.is_empty() {
+                        ctx.out.push_str(r_alias)
+                        ctx.out.push_str("[(")
+                        ctx.out.push_str(r_lo)
+                        ctx.out.push_str(") + ")
+                        ctx.out.push_str(fi)
+                        ctx.out.push_str("] = ")
+                    } else {
+                        emit_expr(mut ctx, ast, sema, receiver)
+                        ctx.out.push_byte('[')
+                        ctx.out.push_str(fi)
+                        ctx.out.push_str("] = ")
+                    }
+                }
                 ctx.out.push_str(fv)
                 ctx.out.push_str(" } }")
                 return
@@ -5018,7 +5287,19 @@ priv fn emit_for(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat: u32, iter: u
     let pbinds: Vec<str> = []
     collect_pat_bindings(ast, pat, mut pbinds)
     let saved_locals = if pbinds.len() > 0 { clone_locals_map(ctx.locals) } else { Map.new<str, str>() }
-    if pbinds.len() > 0 { insert_pat_locals(mut ctx, pbinds) }
+    if pbinds.len() > 0 {
+        insert_pat_locals(mut ctx, pbinds)
+        if pbinds.len() == 1 && iter != NO_ID && iter.to_u64() < ast.exprs.len() {
+            if ast.exprs[iter.to_u64()].kind is .Range { lo, hi, inclusive: _ } {
+                let ht = if hi != NO_ID && !is_untyped_int_expr(ast, hi) { infer_expr_type(ast, sema, ctx.locals, hi) } else { "" }
+                let lt = if lo != NO_ID && !is_untyped_int_expr(ast, lo) { infer_expr_type(ast, sema, ctx.locals, lo) } else { "" }
+                let rty = if is_int_blood_type(ht) { ht } else if is_int_blood_type(lt) { lt } else { "" }
+                if !rty.is_empty() {
+                    ctx.locals.insert(pbinds[0].clone(), rty)
+                }
+            }
+        }
+    }
     emit_block_contents(mut ctx, ast, sema, body)
     if pbinds.len() > 0 { ctx.locals = saved_locals }
     ctx.indent -= 1
@@ -6404,5 +6685,244 @@ pub fn infer_fn_local_numeric_types(mut ctx: EmitCtx, ast: Ast, sema: SemaResult
         } else if untyped_muts.contains(v) {
             ctx.inferred_local_types.insert(v.clone(), "f64")
         }
+    }
+}
+
+pub fn expr_reassigns_slice_var(ast: Ast, expr_id: u32, var_name: str) -> bool {
+    expr_reassigns_slice_depth(ast, expr_id, var_name, 0)
+}
+
+priv fn expr_reassigns_slice_depth(ast: Ast, expr_id: u32, var_name: str, depth: u32) -> bool {
+    if expr_id == NO_ID || depth > 24 || expr_id.to_u64() >= ast.exprs.len() {
+        return false
+    }
+    match ast.exprs[expr_id.to_u64()].kind {
+        .Binary { op, lhs, rhs } => {
+            if op is .Assign && lhs != NO_ID && lhs.to_u64() < ast.exprs.len() {
+                let l_un = unwrap_parens_id(ast, lhs)
+                while l_un != NO_ID && l_un.to_u64() < ast.exprs.len() {
+                    match ast.exprs[l_un.to_u64()].kind {
+                        .Unary { op: .Deref, operand } => { l_un = unwrap_parens_id(ast, operand) }
+                        _ => break
+                    }
+                }
+                if l_un != NO_ID && l_un.to_u64() < ast.exprs.len() && ast.exprs[l_un.to_u64()].kind is .Path { path: lp, turbofish: _ } && span_str(ast.src, lp) == var_name {
+                    return true
+                }
+            }
+            expr_reassigns_slice_depth(ast, lhs, var_name, depth + 1) || expr_reassigns_slice_depth(ast, rhs, var_name, depth + 1)
+        }
+        .Block { stmts, tail, is_unsafe: _ } => {
+            for i in 0..stmts.len {
+                let idx = (stmts.start + i).to_u64()
+                if idx >= ast.id_pool.len() { continue }
+                let sid = ast.id_pool[idx]
+                if sid.to_u64() >= ast.stmts.len() { continue }
+                match ast.stmts[sid.to_u64()].kind {
+                    .Expr { expr, .. } => {
+                        if expr_reassigns_slice_depth(ast, expr, var_name, depth + 1) { return true }
+                    }
+                    .Let { pat: _, ty: _, init, else_br } => {
+                        if expr_reassigns_slice_depth(ast, init, var_name, depth + 1) || expr_reassigns_slice_depth(ast, else_br, var_name, depth + 1) { return true }
+                    }
+                    _ => {}
+                }
+            }
+            expr_reassigns_slice_depth(ast, tail, var_name, depth + 1)
+        }
+        .If { cond, then_br, else_br } => {
+            expr_reassigns_slice_depth(ast, cond, var_name, depth + 1)
+                || expr_reassigns_slice_depth(ast, then_br, var_name, depth + 1)
+                || expr_reassigns_slice_depth(ast, else_br, var_name, depth + 1)
+        }
+        .While { label: _, cond, body } => {
+            expr_reassigns_slice_depth(ast, cond, var_name, depth + 1)
+                || expr_reassigns_slice_depth(ast, body, var_name, depth + 1)
+        }
+        .For { label: _, pat: _, iter, body } => {
+            expr_reassigns_slice_depth(ast, iter, var_name, depth + 1)
+                || expr_reassigns_slice_depth(ast, body, var_name, depth + 1)
+        }
+        .Loop { label: _, body } => expr_reassigns_slice_depth(ast, body, var_name, depth + 1)
+        .Match { scrutinee, arms } => {
+            if expr_reassigns_slice_depth(ast, scrutinee, var_name, depth + 1) { return true }
+            for i in 0..arms.len {
+                let idx = (arms.start + i).to_u64()
+                if idx >= ast.id_pool.len() { continue }
+                let aid = ast.id_pool[idx]
+                if aid.to_u64() >= ast.arms.len() { continue }
+                if expr_reassigns_slice_depth(ast, ast.arms[aid.to_u64()].body, var_name, depth + 1) { return true }
+            }
+            false
+        }
+        .Paren { inner } => expr_reassigns_slice_depth(ast, inner, var_name, depth + 1)
+        _ => false
+    }
+}
+
+pub fn expr_elem_mutates_var(ast: Ast, expr_id: u32, var_name: str) -> bool {
+    expr_elem_mutates_depth(ast, expr_id, var_name, 0)
+}
+
+priv fn expr_elem_mutates_depth(ast: Ast, expr_id: u32, var_name: str, depth: u32) -> bool {
+    if expr_id == NO_ID || depth > 24 || expr_id.to_u64() >= ast.exprs.len() {
+        return false
+    }
+    match ast.exprs[expr_id.to_u64()].kind {
+        .Binary { op, lhs, rhs } => {
+            if op is .Assign && lhs != NO_ID && lhs.to_u64() < ast.exprs.len() {
+                if ast.exprs[lhs.to_u64()].kind is .Index { target: it, index: _ } && it != NO_ID && it.to_u64() < ast.exprs.len() {
+                    if ast.exprs[it.to_u64()].kind is .Path { path: lp, turbofish: _ } && span_str(ast.src, lp) == var_name {
+                        return true
+                    }
+                }
+            }
+            expr_elem_mutates_depth(ast, lhs, var_name, depth + 1) || expr_elem_mutates_depth(ast, rhs, var_name, depth + 1)
+        }
+        .Block { stmts, tail, is_unsafe: _ } => {
+            for i in 0..stmts.len {
+                let idx = (stmts.start + i).to_u64()
+                if idx >= ast.id_pool.len() { continue }
+                let sid = ast.id_pool[idx]
+                if sid.to_u64() >= ast.stmts.len() { continue }
+                match ast.stmts[sid.to_u64()].kind {
+                    .Expr { expr, .. } => {
+                        if expr_elem_mutates_depth(ast, expr, var_name, depth + 1) { return true }
+                    }
+                    .Let { pat: _, ty: _, init, else_br } => {
+                        if expr_elem_mutates_depth(ast, init, var_name, depth + 1) || expr_elem_mutates_depth(ast, else_br, var_name, depth + 1) { return true }
+                    }
+                    _ => {}
+                }
+            }
+            expr_elem_mutates_depth(ast, tail, var_name, depth + 1)
+        }
+        .If { cond, then_br, else_br } => {
+            expr_elem_mutates_depth(ast, cond, var_name, depth + 1)
+                || expr_elem_mutates_depth(ast, then_br, var_name, depth + 1)
+                || expr_elem_mutates_depth(ast, else_br, var_name, depth + 1)
+        }
+        .While { label: _, cond, body } => {
+            expr_elem_mutates_depth(ast, cond, var_name, depth + 1)
+                || expr_elem_mutates_depth(ast, body, var_name, depth + 1)
+        }
+        .For { label: _, pat: _, iter, body } => {
+            expr_elem_mutates_depth(ast, iter, var_name, depth + 1)
+                || expr_elem_mutates_depth(ast, body, var_name, depth + 1)
+        }
+        .Loop { label: _, body } => expr_elem_mutates_depth(ast, body, var_name, depth + 1)
+        .Match { scrutinee, arms } => {
+            if expr_elem_mutates_depth(ast, scrutinee, var_name, depth + 1) { return true }
+            for i in 0..arms.len {
+                let idx = (arms.start + i).to_u64()
+                if idx >= ast.id_pool.len() { continue }
+                let aid = ast.id_pool[idx]
+                if aid.to_u64() >= ast.arms.len() { continue }
+                if expr_elem_mutates_depth(ast, ast.arms[aid.to_u64()].body, var_name, depth + 1) { return true }
+            }
+            false
+        }
+        .Paren { inner } => expr_elem_mutates_depth(ast, inner, var_name, depth + 1)
+        _ => false
+    }
+}
+
+pub fn collect_call_arg_vars(ast: Ast, expr_id: u32, mut out: Set<str>) {
+    collect_call_arg_vars_depth(ast, expr_id, mut out, 0)
+}
+
+priv fn collect_call_arg_vars_depth(ast: Ast, expr_id: u32, mut out: Set<str>, depth: u32) {
+    if expr_id == NO_ID || depth > 24 || expr_id.to_u64() >= ast.exprs.len() {
+        return
+    }
+    match ast.exprs[expr_id.to_u64()].kind {
+        .Call { callee, args } => {
+            collect_call_arg_vars_depth(ast, callee, mut out, depth + 1)
+            for i in 0..args.len {
+                let idx = (args.start + i).to_u64()
+                if idx >= ast.id_pool.len() { continue }
+                let aid = ast.id_pool[idx]
+                let un = unwrap_parens_id(ast, aid)
+                while un != NO_ID && un.to_u64() < ast.exprs.len() {
+                    match ast.exprs[un.to_u64()].kind {
+                        .Unary { op, operand } if op is .Ref || op is .RefMut => { un = unwrap_parens_id(ast, operand) }
+                        _ => break
+                    }
+                }
+                if un != NO_ID && un.to_u64() < ast.exprs.len() && ast.exprs[un.to_u64()].kind is .Path { path: ap, turbofish: _ } {
+                    let ar = span_str(ast.src, ap)
+                    if !ar.contains("::") && !ar.is_empty() { let _ = out.insert(ar) }
+                }
+                collect_call_arg_vars_depth(ast, aid, mut out, depth + 1)
+            }
+        }
+        .MethodCall { receiver, method: _, turbofish: _, args } => {
+            collect_call_arg_vars_depth(ast, receiver, mut out, depth + 1)
+            for i in 0..args.len {
+                let idx = (args.start + i).to_u64()
+                if idx >= ast.id_pool.len() { continue }
+                let aid = ast.id_pool[idx]
+                let un = unwrap_parens_id(ast, aid)
+                while un != NO_ID && un.to_u64() < ast.exprs.len() {
+                    match ast.exprs[un.to_u64()].kind {
+                        .Unary { op, operand } if op is .Ref || op is .RefMut => { un = unwrap_parens_id(ast, operand) }
+                        _ => break
+                    }
+                }
+                if un != NO_ID && un.to_u64() < ast.exprs.len() && ast.exprs[un.to_u64()].kind is .Path { path: ap, turbofish: _ } {
+                    let ar = span_str(ast.src, ap)
+                    if !ar.contains("::") && !ar.is_empty() { let _ = out.insert(ar) }
+                }
+                collect_call_arg_vars_depth(ast, aid, mut out, depth + 1)
+            }
+        }
+        .Block { stmts, tail, is_unsafe: _ } => {
+            for i in 0..stmts.len {
+                let idx = (stmts.start + i).to_u64()
+                if idx >= ast.id_pool.len() { continue }
+                let sid = ast.id_pool[idx]
+                if sid.to_u64() >= ast.stmts.len() { continue }
+                match ast.stmts[sid.to_u64()].kind {
+                    .Expr { expr, .. } => collect_call_arg_vars_depth(ast, expr, mut out, depth + 1)
+                    .Let { pat: _, ty: _, init, else_br } => {
+                        collect_call_arg_vars_depth(ast, init, mut out, depth + 1)
+                        collect_call_arg_vars_depth(ast, else_br, mut out, depth + 1)
+                    }
+                    _ => {}
+                }
+            }
+            collect_call_arg_vars_depth(ast, tail, mut out, depth + 1)
+        }
+        .If { cond, then_br, else_br } => {
+            collect_call_arg_vars_depth(ast, cond, mut out, depth + 1)
+            collect_call_arg_vars_depth(ast, then_br, mut out, depth + 1)
+            collect_call_arg_vars_depth(ast, else_br, mut out, depth + 1)
+        }
+        .While { label: _, cond, body } => {
+            collect_call_arg_vars_depth(ast, cond, mut out, depth + 1)
+            collect_call_arg_vars_depth(ast, body, mut out, depth + 1)
+        }
+        .For { label: _, pat: _, iter, body } => {
+            collect_call_arg_vars_depth(ast, iter, mut out, depth + 1)
+            collect_call_arg_vars_depth(ast, body, mut out, depth + 1)
+        }
+        .Loop { label: _, body } => collect_call_arg_vars_depth(ast, body, mut out, depth + 1)
+        .Match { scrutinee, arms } => {
+            collect_call_arg_vars_depth(ast, scrutinee, mut out, depth + 1)
+            for i in 0..arms.len {
+                let idx = (arms.start + i).to_u64()
+                if idx >= ast.id_pool.len() { continue }
+                let aid = ast.id_pool[idx]
+                if aid.to_u64() >= ast.arms.len() { continue }
+                collect_call_arg_vars_depth(ast, ast.arms[aid.to_u64()].body, mut out, depth + 1)
+            }
+        }
+        .Binary { op: _, lhs, rhs } => {
+            collect_call_arg_vars_depth(ast, lhs, mut out, depth + 1)
+            collect_call_arg_vars_depth(ast, rhs, mut out, depth + 1)
+        }
+        .Unary { op: _, operand } => collect_call_arg_vars_depth(ast, operand, mut out, depth + 1)
+        .Paren { inner } => collect_call_arg_vars_depth(ast, inner, mut out, depth + 1)
+        _ => {}
     }
 }

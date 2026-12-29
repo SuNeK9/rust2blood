@@ -1846,6 +1846,14 @@ priv fn infer_expr_depth(
                 .ShrAssign => "()"
                 _ => {
                     let lt = infer_expr_depth(ast, sema, locals, self_ty, lhs, depth + 1)
+                    if lhs != NO_ID && lhs.to_u64() < ast.exprs.len() {
+                        if ast.exprs[lhs.to_u64()].kind is .IntLit { span: lspan } && rust_int_suffix(span_str(ast.src, lspan)).is_empty() {
+                            let rt = infer_expr_depth(ast, sema, locals, self_ty, rhs, depth + 1)
+                            if is_numeric_blood_type(rt) {
+                                return rt
+                            }
+                        }
+                    }
                     if lt.len() > 0 {
                         return lt
                     }
@@ -1977,6 +1985,15 @@ priv fn infer_expr_depth(
                         }
                         if full == "String::from_utf8" || full == "std::string::String::from_utf8" {
                             return "Result<str, std.Malformed>"
+                        }
+                        if full.ends_with("::from_le_bytes") || full.ends_with("::from_be_bytes") || full.ends_with("::from_ne_bytes") {
+                            let head_v: view str = full[0..(full.len() - 15)]
+                            let pty = head_v.to_owned()
+                            if pty == "u16" || pty == "u32" || pty == "u64" || pty == "i16" || pty == "i32" || pty == "i64" {
+                                return pty
+                            }
+                            if pty == "usize" || pty == "u128" { return "u64" }
+                            if pty == "isize" || pty == "i128" { return "i64" }
                         }
                         if full == "Vec::new" || full == "std::vec::Vec::new"
                             || full == "Vec::with_capacity" || full == "std::vec::Vec::with_capacity"
@@ -2138,9 +2155,12 @@ priv fn infer_std_method_ret(recv_t: str, method: str) -> str {
         "floor" => if is_float_blood_type(recv_t) { recv_t.clone() } else { "f64" }
         "ceil" => if is_float_blood_type(recv_t) { recv_t.clone() } else { "f64" }
         "round" => if is_float_blood_type(recv_t) { recv_t.clone() } else { "f64" }
-        "count_ones" | "count_zeros" => "u32"
-        "leading_zeros" => "u32"
-        "trailing_zeros" => "u32"
+        "count_ones" | "count_zeros" | "leading_zeros" | "trailing_zeros" => {
+            if recv_t == "u8" || recv_t == "u16" || recv_t == "u32" || recv_t == "u64" {
+                return recv_t.clone()
+            }
+            "u32"
+        }
         "is_ascii" => "bool"
         "is_ascii_lowercase" | "is_ascii_uppercase" => "bool"
         "is_ascii_digit" => "bool"
