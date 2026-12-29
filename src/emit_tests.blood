@@ -4832,3 +4832,46 @@ test "emit and e2e blood check wave 16b const generic turbofish try_into int and
         check_emitted_pkg("wave16b_const_gen_try_into_int", e2e_src)?
     }
 }
+
+test "emit and e2e blood check wave 18a uninit let if vec slice copy_within slice get range alloc vec" {
+    let src = """
+    pub fn uninit_assign(n: u64) -> u64 {
+        let mut x;
+        x = n + 1;
+        x
+    }
+
+    pub fn if_vec_or_slice(flag: bool) -> usize {
+        let v: Vec<u8> = vec![0u8; 8];
+        let s = if flag {
+            &v[4..]
+        } else {
+            &v
+        };
+        s.len()
+    }
+
+    pub fn copy_in(out: &mut [u8], src: usize, dst: usize) {
+        out.copy_within(src..src + 2, dst);
+    }
+
+    pub fn slice_get_rng(bs: &[u8]) -> Option<&[u8]> {
+        bs.get(0..4)
+    }
+
+    pub fn alloc_box_vec() -> Vec<u16> {
+        alloc::vec![0u16; 4].into_boxed_slice().to_vec()
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert !out.code.contains("Default.default()")
+    assert out.code.contains("v[0..v.len()]")
+    assert out.code.contains(".to_vec(); let _cd_")
+    assert out.code.contains("Option.Some<[u8]>(")
+    assert !out.code.contains(".to_vec()") || out.code.contains("let _cw_")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave18a_uninit_if_slice_copy_within", src)?
+    }
+}

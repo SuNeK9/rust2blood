@@ -2063,7 +2063,7 @@ priv fn infer_expr_depth(
             infer_std_method_ret(recv_t, mname)
         }
         .MacroCall { name, body_start: _, body_end: _, args: _ } => {
-            let mname = strip_raw_ident(span_str(ast.src, name))
+            let mname = strip_raw_ident(last_path_segment(span_str(ast.src, name)))
             match mname {
                 "format" => "str"
                 "matches" => "bool"

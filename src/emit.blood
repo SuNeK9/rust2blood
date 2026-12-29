@@ -144,6 +144,7 @@ pub struct EmitCtx {
     pub trait_method_muts: Map<str, Vec<u32>>
     pub fn_generic_bounds: Map<str, Vec<str>>
     pub const_generic_params: Set<str>
+    pub current_fn_body: u32
     pub in_trait_impl: bool
     pub opts: TranspileOptions
 }
@@ -522,6 +523,7 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         trait_method_muts: Map.new<str, Vec<u32>>()
         fn_generic_bounds: Map.new<str, Vec<str>>()
         const_generic_params: Set.new<str>()
+        current_fn_body: NO_ID
         in_trait_impl: false
         opts: TranspileOptions {
             namespace_name: opts.namespace_name.clone()
@@ -599,6 +601,7 @@ pub fn EmitCtx.reset_for_file(mut ctx: EmitCtx) {
     ctx.trait_method_muts.clear()
     ctx.fn_generic_bounds.clear()
     ctx.const_generic_params.clear()
+    ctx.current_fn_body = NO_ID
     ctx.in_trait_impl = false
     ctx.root_fn_ret_types.clear()
     ctx.local_closures.clear()
@@ -3725,6 +3728,8 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     let saved_call_arg_vars = std.mem.replace(mut ctx.fn_call_arg_vars, Set.new<str>())
     let saved_fn_gen_bounds = std.mem.replace(mut ctx.fn_generic_bounds, Map.new<str, Vec<str>>())
     let saved_const_gparams = std.mem.replace(mut ctx.const_generic_params, Set.new<str>())
+    let saved_fn_body = ctx.current_fn_body
+    ctx.current_fn_body = fn_d.body
     ctx.in_test_fn = fn_d.derives.is_test
     ctx.current_fn_name = raw_name.clone()
     let saved_self_ident = ctx.self_ident.clone()
@@ -3976,6 +3981,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
         ctx.fn_call_arg_vars = saved_call_arg_vars
         ctx.fn_generic_bounds = saved_fn_gen_bounds
         ctx.const_generic_params = saved_const_gparams
+        ctx.current_fn_body = saved_fn_body
         ctx.self_ident = saved_self_ident
         return rep
     }
@@ -4163,6 +4169,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     ctx.fn_call_arg_vars = saved_call_arg_vars
     ctx.fn_generic_bounds = saved_fn_gen_bounds
     ctx.const_generic_params = saved_const_gparams
+    ctx.current_fn_body = saved_fn_body
     ctx.self_ident = saved_self_ident
     FnReport {
         rust_name: raw_name
