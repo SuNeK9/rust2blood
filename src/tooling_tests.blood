@@ -3762,3 +3762,91 @@ test "e2e wave 60b bridge verify fixed-size numeric arrays [T; N]" {
         assert rs_src.contains("-> Result<Vec<u8>, i32>")
     }
 }
+
+test "wave 61b Cargo.toml section audit ignores lints/bench/example/patch headers with comments" {
+    let toml = """
+    [workspace] # root
+    members = ["core"]
+
+    [workspace.lints.rust] # strict
+    unsafe_code = "forbid"
+
+    [workspace.package] # shared
+    edition = "2021"
+    version = "0.9.0"
+
+    [package] # crate
+    name = "demo"
+    edition.workspace = true
+
+    [dependencies] # runtime deps
+    alpha = "1.0"
+
+    [lints.rust] # crate lints
+    missing_docs = "warn"
+
+    [[bench]] # perf
+    name = "fast"
+    path = "benches/fast.rs"
+
+    [[example]] # demo
+    name = "ex"
+    path = "examples/ex.rs"
+
+    [patch.crates-io] # overrides
+    beta = { path = "../beta" }
+
+    [dependencies.gamma] # table dep
+    path = "../gamma"
+
+    [lints.clippy] # clippy
+    path = "should_not_leak"
+    """
+    let (ed, ver) = ws_parse_workspace_package(toml)
+    assert ed == "2021"
+    assert ver == "0.9.0"
+    let deps = ws_parse_cargo_deps(toml)
+    assert ws_contains(deps, "alpha")
+    assert ws_contains(deps, "gamma")
+    assert !ws_contains(deps, "unsafe_code")
+    assert !ws_contains(deps, "missing_docs")
+    assert !ws_contains(deps, "beta")
+    let pdeps = ws_parse_cargo_path_deps(toml)
+    assert pdeps.contains_str("gamma")
+    assert !pdeps.contains_str("beta")
+    assert !pdeps.contains_str("lints")
+    let targets = ws_parse_cargo_targets(toml)
+    assert targets.len() == 0
+}
+
+test "e2e wave 61b bridge verify Option<[T; N]> and Result<[T; N], E>" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave61b_opt_res_arr"
+        let src_path = "${base}/oa.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        pub fn make_ip(a: i32, b: i32, c: i32, d: i32) -> Option<[u8; 4]> {
+            if a < 0 || b < 0 || c < 0 || d < 0 || a > 255 || b > 255 || c > 255 || d > 255 {
+                None
+            } else {
+                Some([a as u8, b as u8, c as u8, d as u8])
+            }
+        }
+        pub fn split_u64(x: u64) -> Result<[u32; 2], &'static str> {
+            if x == 0 {
+                Err("zero")
+            } else {
+                Ok([(x & 0xFFFF_FFFF) as u32, (x >> 32) as u32])
+            }
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir.clone(), "--verify", "--count", "8", "--namespace", "oamod"])
+        assert rc == 0
+
+        let rs_src = std.sys.Fs.read_text("${out_dir}/bindings.rs") catch { _ => { assert false; return } }
+        assert rs_src.contains("-> Result<Option<Vec<u8>>, i32>")
+        assert rs_src.contains("-> Result<Result<Vec<u32>, String>, i32>")
+    }
+}

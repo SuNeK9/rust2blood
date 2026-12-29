@@ -306,6 +306,33 @@ priv fn verify_result_suffixes_for(result_ty: str, orig_ret: str) -> (str, str) 
             return (".to_vec()", "")
         }
     }
+    if orig_ret.starts_with("opt_arr") && is_abi_option(result_ty) && is_abi_vec_return(abi_option_inner(result_ty)) {
+        let inner = abi_vec_inner(abi_option_inner(result_ty))
+        let orig_e = verify_arr_orig_elem(orig_ret)
+        if inner.starts_with("f") {
+            return (".map(|__a| __a.iter().map(|v| v.to_bits()).collect::<Vec<_>>())", ".map(|__a| __a.iter().map(|v| v.to_bits()).collect::<Vec<_>>())")
+        } else if !orig_e.is_empty() {
+            return (".map(|__a| __a.iter().map(|&v| v as ${inner}).collect::<Vec<_>>())", "")
+        } else {
+            return (".map(|__a| __a.to_vec())", "")
+        }
+    }
+    if orig_ret.starts_with("res_arr") && is_abi_result(result_ty) && is_abi_vec_return(abi_result_ok(result_ty)) {
+        let inner = abi_vec_inner(abi_result_ok(result_ty))
+        let err_t = abi_result_err(result_ty)
+        let orig_e = verify_arr_orig_elem(orig_ret)
+        let om = if inner.starts_with("f") {
+            ".map(|__a| __a.iter().map(|v| v.to_bits()).collect::<Vec<_>>())"
+        } else if !orig_e.is_empty() {
+            ".map(|__a| __a.iter().map(|&v| v as ${inner}).collect::<Vec<_>>())"
+        } else {
+            ".map(|__a| __a.to_vec())"
+        }
+        let bom = if inner.starts_with("f") { ".map(|__a| __a.iter().map(|v| v.to_bits()).collect::<Vec<_>>())" } else { "" }
+        let em = if err_t == "str" { ".map_err(|e| e.to_string())" } else if err_t.starts_with("f") { ".map_err(|e| e.to_bits())" } else if err_t == "u64" { ".map_err(|e| e as u64)" } else if err_t == "i64" { ".map_err(|e| e as i64)" } else { "" }
+        let bem = if err_t.starts_with("f") { ".map_err(|e| e.to_bits())" } else { "" }
+        return ("${om}${em}", "${bom}${bem}")
+    }
     verify_result_suffixes(result_ty)
 }
 

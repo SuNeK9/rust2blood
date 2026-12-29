@@ -401,6 +401,10 @@ pub fn parse_abi_return_type(raw: str) -> str {
             }
             return ""
         }
+        let (oae, oam, _, _) = parse_fixed_array_ty(inner_raw)
+        if oam == "val" && oae.len() > 0 {
+            return "Option<Vec<${oae}>>"
+        }
         if is_abi_tuple2(inner_raw) {
             let a = normalize_abi_scalar_or_size(abi_tuple2_first(inner_raw))
             let b = normalize_abi_scalar_or_size(abi_tuple2_second(inner_raw))
@@ -461,6 +465,9 @@ pub fn parse_abi_return_type(raw: str) -> str {
             let ev: view str = ok_raw[4..ok_raw.len() - 1]
             let elem = normalize_abi_scalar_or_size(ev.to_owned())
             if elem.len() > 0 { "Vec<${elem}>" } else { "" }
+        } else if parse_fixed_array_ty(ok_raw).1 == "val" {
+            let (rae, _, _, _) = parse_fixed_array_ty(ok_raw)
+            if rae.len() > 0 { "Vec<${rae}>" } else { "" }
         } else if is_abi_tuple2(ok_raw) {
             let a = normalize_abi_scalar_or_size(abi_tuple2_first(ok_raw))
             let b = normalize_abi_scalar_or_size(abi_tuple2_second(ok_raw))
@@ -1593,6 +1600,24 @@ priv fn parse_pub_fn_line(line: str, is_rust: bool, enums: Map<str, Vec<str>>, s
             for si in 0..sfs.len() { ret_struct_fs.push(sfs[si].clone()) }
             orig_ret = "res_struct:${sname}"
             ret_ty = "Result<struct:${sname}, ${err_ty}>"
+        }
+    } else if is_abi_option(ret_norm) && parse_fixed_array_ty(abi_option_inner(ret_norm)).1 == "val" {
+        let (rae, _, raorig, ralen) = parse_fixed_array_ty(abi_option_inner(ret_norm))
+        let sfx = if raorig == "usize" { "_usize" } else if raorig == "isize" { "_isize" } else { "" }
+        orig_ret = "opt_arr${sfx}:${ralen}"
+        ret_ty = "Option<Vec<${rae}>>"
+    } else if is_abi_result(ret_norm) && parse_fixed_array_ty(abi_result_ok(ret_norm)).1 == "val" {
+        let (rae, _, raorig, ralen) = parse_fixed_array_ty(abi_result_ok(ret_norm))
+        let err_raw = normalize_spaces(abi_result_err(ret_norm))
+        let err_ty = if err_raw == "str" || err_raw == "&'static str" || err_raw == "&str" || err_raw == "String" {
+            "str"
+        } else {
+            normalize_abi_scalar_or_size(err_raw)
+        }
+        if err_ty.len() > 0 {
+            let sfx = if raorig == "usize" { "_usize" } else if raorig == "isize" { "_isize" } else { "" }
+            orig_ret = "res_arr${sfx}:${ralen}"
+            ret_ty = "Result<Vec<${rae}>, ${err_ty}>"
         }
     } else {
         let (rae, ram, raorig, ralen) = parse_fixed_array_ty(ret_norm)
