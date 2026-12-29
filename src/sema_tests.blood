@@ -280,8 +280,7 @@ test "analyze_ast propagates needs_stdio transitively and detects mut_indices" {
     if sema.fn_sigs.get_view("helper") is .Some(hs) {
         assert(hs.needs_stdio)
         assert(hs.is_abi_numeric)
-        assert(hs.mut_indices.len() == 1)
-        assert(hs.mut_indices[0] == 0)
+        assert(hs.mut_indices.len() == 0)
     } else {
         assert(false)
     }

@@ -1239,6 +1239,36 @@ priv fn collect_all_item_ids(ast: Ast, ids: Vec<u32>, mut out: Vec<u32>) {
     }
 }
 
+/// Returns true when `ty` is a numeric/bool/char scalar or a tuple of them.
+pub fn is_copy_scalar_or_tuple_ty(ty: str) -> bool {
+    if is_numeric_blood_type(ty) || ty == "bool" || ty == "char" {
+        return true
+    }
+    if ty.starts_with("(") && ty.ends_with(")") && ty.len() > 2 {
+        let inner_v: view str = ty[1..ty.len() - 1]
+        let parts = split_top_level_commas(inner_v.to_owned())
+        if parts.is_empty() {
+            return false
+        }
+        for i in 0..parts.len() {
+            if !is_copy_scalar_or_tuple_ty(parts[i].trim()) {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+/// True when a Rust param `mut x: T` (not `&mut ...`) is a by-value Copy scalar/tuple
+/// that should be emitted as `x: T` + `let x: T = x` instead of a Blood `mut x: T` borrow.
+pub fn is_by_val_mut_scalar_param(ast: Ast, p: Param, blood_ty: str) -> bool {
+    if !p.is_mut || p.ty == NO_ID || is_mut_ref_ty(ast, p.ty) {
+        return false
+    }
+    is_copy_scalar_or_tuple_ty(blood_ty)
+}
+
 /// Builds a `FnSigInfo` and returns its direct `BodyFacts`.
 priv fn build_fn_sig(ast: Ast, sema: SemaResult, fn_id: u32, owner_type: str, is_method: bool) -> (FnSigInfo, BodyFacts) {
     let f = ast.fns[fn_id.to_u64()]
@@ -1247,6 +1277,7 @@ priv fn build_fn_sig(ast: Ast, sema: SemaResult, fn_id: u32, owner_type: str, is
     let param_types: Vec<str> = []
     let mut_indices: Vec<u32> = []
     let param_names: Vec<str> = []
+    let by_val_mut_flags: Vec<bool> = []
     let self_kind = ParamKind.Normal
     let non_self_idx: u32 = 0
 
@@ -1260,12 +1291,14 @@ priv fn build_fn_sig(ast: Ast, sema: SemaResult, fn_id: u32, owner_type: str, is
             .Normal => {
                 let raw_t = map_rust_type(ast, sema, p.ty)
                 let pt = subst_self_ty(raw_t, owner_type)
+                let is_bvm = is_by_val_mut_scalar_param(ast, p, pt)
+                by_val_mut_flags.push(is_bvm)
                 param_types.push(pt.clone())
                 param_names.push(strip_raw_ident(span_str(ast.src, p.name)))
                 if p.is_mut || is_mut_ref_ty(ast, p.ty) {
                     let praw = strip_raw_ident(span_str(ast.src, p.name))
                     let is_shadowed_slice = pt.starts_with("[") && !pt.contains(";") && f.body != NO_ID && expr_reassigns_slice_var(ast, f.body, praw) && !expr_elem_mutates_var(ast, f.body, praw)
-                    if !is_shadowed_slice {
+                    if !is_shadowed_slice && !is_bvm {
                         mut_indices.push(non_self_idx)
                     }
                 }
@@ -1289,7 +1322,8 @@ priv fn build_fn_sig(ast: Ast, sema: SemaResult, fn_id: u32, owner_type: str, is
             if vec_has_str(facts.mutated_vars, pn.to_owned()) {
                 let pt_i = if i < param_types.len() { param_types[i].clone() } else { "" }
                 let is_shadowed_slice = pt_i.starts_with("[") && !pt_i.contains(";") && f.body != NO_ID && expr_reassigns_slice_var(ast, f.body, pn.to_owned()) && !expr_elem_mutates_var(ast, f.body, pn.to_owned())
-                if !is_shadowed_slice {
+                let is_bvm = i < by_val_mut_flags.len() && by_val_mut_flags[i]
+                if !is_shadowed_slice && !is_bvm {
                     let _ = push_unique_u32(mut mut_indices, i.to_u32())
                 }
             }

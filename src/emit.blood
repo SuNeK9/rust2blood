@@ -3966,6 +3966,11 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
                         shadow_decls.push((ep.clone(), pbty))
                         let _ = ctx.shadowed_slice_params.insert(praw.clone())
                         let _ = ctx.shadowed_slice_params.insert(ep)
+                    } else if is_by_val_mut_scalar_param(ast, p, pbty) {
+                        let ep = escape_blood_ident(praw)
+                        shadow_decls.push((ep.clone(), pbty))
+                        let _ = ctx.shadowed_slice_params.insert(praw.clone())
+                        let _ = ctx.shadowed_slice_params.insert(ep)
                     }
                 }
             }

@@ -4610,7 +4610,8 @@ test "emit and e2e blood check wave 12a supertraits trait impls mut hoists shift
     assert out.blocked_count == 0
     assert out.code.contains("<F: Float + Sealed>")
     assert out.code.contains("impl Table for SmallTable {")
-    assert out.code.contains("let _ma_")
+    assert out.code.contains("let v: u64 = v")
+    assert out.code.contains("let b: u32 = b")
     assert !out.code.contains(".to_u64()") || !out.code.contains("trailing_zeros((diff)) / 8)).to_u64()")
     assert !out.code.contains("len2 >> (i).to_u64()")
     assert out.code.contains("let buf: [u8] = buf")
@@ -5074,4 +5075,47 @@ test "emit wave 23a assoc const tuple match pat untyped if let copy struct hoist
     assert out.code.contains("let width: i8 =")
     assert out.code.contains("mut _ma_")
     assert !out.code.contains("}).f0")
+}
+
+test "emit and e2e blood check wave 24a by-value mut scalar and tuple params" {
+    let src = """
+    pub fn avalanche(mut input: u64) -> u64 {
+        input ^= input >> 33;
+        input = input.wrapping_mul(0xff51afd7ed558ccd);
+        input ^= input >> 33;
+        input
+    }
+
+    pub fn mix_pair(mut acc: (u64, u64), d: u64) -> (u64, u64) {
+        acc.0 = acc.0.wrapping_add(d);
+        acc.1 ^= d;
+        acc
+    }
+
+    pub fn call_both(x: u64) -> u64 {
+        let p = mix_pair((x, 1), avalanche(x));
+        p.0 ^ p.1
+    }
+
+    pub fn mut_ref_kept(x: &mut u64) {
+        *x += 1;
+    }
+
+    pub fn call_ref(mut v: u64) -> u64 {
+        mut_ref_kept(&mut v);
+        v
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("pub fn avalanche(input: u64) -> u64")
+    assert out.code.contains("let input: u64 = input")
+    assert out.code.contains("pub fn mix_pair(acc: (u64, u64), d: u64) -> (u64, u64)")
+    assert out.code.contains("let acc: (u64, u64) = acc")
+    assert out.code.contains("pub fn mut_ref_kept(mut x: u64)")
+    assert !out.code.contains("avalanche(mut ")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave24a_by_val_mut_scalar_tuple", src)?
+    }
 }
