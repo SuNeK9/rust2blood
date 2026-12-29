@@ -2011,6 +2011,25 @@ pub fn emit_struct_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, s_id: u32)
         }
         ctx.out.push_byte('\n')
     }
+    if !st.is_tuple {
+        for cgi_s in 0..st.generics.len {
+            let cgidx_s = (st.generics.start + cgi_s).to_u64()
+            if cgidx_s < ast.id_pool.len() {
+                let cgid_s = ast.id_pool[cgidx_s]
+                if cgid_s.to_u64() < ast.generic_params.len() && ast.generic_params[cgid_s.to_u64()].is_const {
+                    let cgn_s = escape_blood_ident(span_str(ast.src, ast.generic_params[cgid_s.to_u64()].name))
+                    if !cgn_s.is_empty() {
+                        ctx.write_indent()
+                        ctx.out.push_str("priv _cg_")
+                        ctx.out.push_str(cgn_s)
+                        ctx.out.push_str(": u64\n")
+                        let _ = ctx.ext_fn_ret_types.insert("@cg:${bname}", cgn_s)
+                        break
+                    }
+                }
+            }
+        }
+    }
     ctx.indent -= 1
     ctx.out.push_str("}\n\n")
     if has_array_default && st.generics.len == 0 {
@@ -4821,6 +4840,10 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
         let seen_consts = Set.new<str>()
         let wrap_args: Vec<(str, bool)> = []
         let c_ranges: Vec<IdRange> = [owner_generics, fn_d.generics]
+        let owner_cg_nm = if !owner_base.is_empty() {
+            if ctx.ext_fn_ret_types.get_view("@cg:${owner_base}") is .Some(cgn_v) { cgn_v.to_owned() } else { "" }
+        } else { "" }
+        let skip_cg_for_next = !owner_cg_nm.is_empty() && blood_name.ends_with(".next")
         for cri in 0..c_ranges.len() {
             let cr = c_ranges[cri]
             for gi in 0..cr.len {
@@ -4837,6 +4860,9 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
                     continue
                 }
                 let cname = escape_blood_ident(span_str(ast.src, gp.name))
+                if skip_cg_for_next && cname == owner_cg_nm {
+                    continue
+                }
                 if seen_consts.contains(cname) {
                     continue
                 }
@@ -4933,6 +4959,13 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
             }
         }
         let hdr_tail = std.mem.replace(mut ctx.out, saved_hdr_tail).to_str() catch { std.Malformed => "" }
+        if !owner_cg_nm.is_empty() {
+            if skip_cg_for_next {
+                rendered_body = replace_ident_word(rendered_body, owner_cg_nm, "${ctx.self_ident}._cg_${owner_cg_nm}")
+            } else if rendered_body.contains("${owner_base} { ") && !rendered_body.contains("_cg_${owner_cg_nm}:") {
+                rendered_body = rendered_body.replace("${owner_base} { ", "${owner_base} { _cg_${owner_cg_nm}: ${owner_cg_nm}, ")
+            }
+        }
         if fn_d.body != NO_ID {
             let body_txt_add = span_str(ast.src, ast.exprs[fn_d.body.to_u64()].span)
             if body_txt_add.contains(" + ") {
@@ -4951,6 +4984,35 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
                         rendered_body = replace_ident_word(rendered_body, gnm_a, "u64")
                     }
                 }
+            }
+            if blood_name == "Vec_conditional_select" && hdr_generics.starts_with("<T: ") && rendered_body.contains("output.conditional_assign(") {
+                let g_end: view str = hdr_generics[0..(hdr_generics.len() - 1)]
+                hdr_generics = "${g_end} + std.Storable + std.Clone>"
+                rendered_body = rendered_body.replace("let output = a\n", "let output = a.clone()\n").replace("output.conditional_assign(b, choice)", "Vec_conditional_assign(N, mut output, b, choice)")
+            } else if blood_name == "Vec_conditional_assign" && hdr_generics.starts_with("<T: ") && rendered_body.contains(".conditional_assign(") && rendered_body.contains("let a_i = val[") {
+                let g_end: view str = hdr_generics[0..(hdr_generics.len() - 1)]
+                hdr_generics = "${g_end} + std.Storable + std.Clone>"
+                let rb_lines = rendered_body.split("\n")
+                let new_rb = std.bytes.Bytes.with_capacity(rendered_body.len() + 32)
+                for rli in 0..rb_lines.len() {
+                    if rli > 0 { new_rb.push_byte('\n') }
+                    let rln = rb_lines[rli]
+                    if rln.trim_start().starts_with("let a_i = val[") && rln.trim_end().ends_with("]") {
+                        new_rb.push_str(rln)
+                        new_rb.push_str(".clone()")
+                    } else {
+                        new_rb.push_str(rln)
+                    }
+                }
+                rendered_body = new_rb.to_str() catch { std.Malformed => rendered_body }
+            } else if blood_name == "T.conditional_negate" && hdr_generics.starts_with("<T: ") && rendered_body.contains("let self_neg: T = -(val)") {
+                if !ctx.emitted_types.contains("Neg") {
+                    ctx.emitted_types.insert("Neg")
+                    ctx.out.push_str("pub trait Neg {\n    fn neg(val: Self) -> Self;\n}\n\n")
+                }
+                let g_end: view str = hdr_generics[0..(hdr_generics.len() - 1)]
+                hdr_generics = "${g_end} + Neg>"
+                rendered_body = rendered_body.replace("let self_neg: T = -(val)", "let self_neg: T = val.neg()")
             }
         }
 
@@ -7245,6 +7307,21 @@ pub fn transpile_parsed_with_ctx(mut ctx: EmitCtx, ast: Ast, sema: SemaResult) -
                     if sid.to_u64() < ast.structs.len() {
                         let sd = ast.structs[sid.to_u64()]
                         let sbname = escape_blood_ident(span_str(ast.src, sd.name))
+                        if !sd.is_tuple {
+                            for cgi_p in 0..sd.generics.len {
+                                let cgidx_p = (sd.generics.start + cgi_p).to_u64()
+                                if cgidx_p < ast.id_pool.len() {
+                                    let cgid_p = ast.id_pool[cgidx_p]
+                                    if cgid_p.to_u64() < ast.generic_params.len() && ast.generic_params[cgid_p.to_u64()].is_const {
+                                        let cgn_p = escape_blood_ident(span_str(ast.src, ast.generic_params[cgid_p.to_u64()].name))
+                                        if !cgn_p.is_empty() {
+                                            let _ = ctx.ext_fn_ret_types.insert("@cg:${sbname}", cgn_p)
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         for fi in 0..sd.fields.len {
                             let fidx = (sd.fields.start + fi).to_u64()
                             if fidx < ast.id_pool.len() {

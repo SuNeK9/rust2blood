@@ -3572,10 +3572,149 @@ priv fn try_emit_std_wrapper_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
     false
 }
 
+priv fn infer_cg_len_from_body(ast: Ast, body_id: u32, depth: u32) -> str {
+    if body_id == NO_ID || depth > 12 || body_id.to_u64() >= ast.exprs.len() {
+        return ""
+    }
+    match ast.exprs[body_id.to_u64()].kind {
+        .Call { callee: cc_l, args: ca_l } => {
+            if cc_l != NO_ID && cc_l.to_u64() < ast.exprs.len() && ast.exprs[cc_l.to_u64()].kind is .Path { path: cp_l, .. } {
+                let cr_l = strip_raw_ident(last_path_segment(span_str(ast.src, cp_l)))
+                for fi in 0..ast.fns.len() {
+                    let fd = ast.fns[fi]
+                    if span_str(ast.src, fd.name) == cr_l {
+                        for pi in 0..fd.params.len {
+                            let pidx = (fd.params.start + pi).to_u64()
+                            if pidx < ast.id_pool.len() {
+                                let pid = ast.id_pool[pidx]
+                                if pid.to_u64() < ast.params.len() {
+                                    let p = ast.params[pid.to_u64()]
+                                    if p.kind is .Normal && p.ty != NO_ID && p.ty.to_u64() < ast.tys.len() {
+                                        if ast.tys[p.ty.to_u64()].kind is .Array { len_expr: le, .. } && le != NO_ID && le.to_u64() < ast.exprs.len() {
+                                            let ls = span_str(ast.src, ast.exprs[le.to_u64()].span).trim()
+                                            if !ls.is_empty() && ls.byte(0) >= '0' && ls.byte(0) <= '9' {
+                                                return ls
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for ai in 0..ca_l.len {
+                let aidx = (ca_l.start + ai).to_u64()
+                if aidx < ast.id_pool.len() {
+                    let ra = infer_cg_len_from_body(ast, ast.id_pool[aidx], depth + 1)
+                    if !ra.is_empty() { return ra }
+                }
+            }
+            ""
+        }
+        .MethodCall { receiver, method, args, .. } => {
+            let mr = span_str(ast.src, method)
+            for fi in 0..ast.fns.len() {
+                let fd = ast.fns[fi]
+                if span_str(ast.src, fd.name) == mr {
+                    for pi in 0..fd.params.len {
+                        let pidx = (fd.params.start + pi).to_u64()
+                        if pidx < ast.id_pool.len() {
+                            let pid = ast.id_pool[pidx]
+                            if pid.to_u64() < ast.params.len() {
+                                let p = ast.params[pid.to_u64()]
+                                if p.kind is .Normal && p.ty != NO_ID && p.ty.to_u64() < ast.tys.len() {
+                                    if ast.tys[p.ty.to_u64()].kind is .Array { len_expr: le, .. } && le != NO_ID && le.to_u64() < ast.exprs.len() {
+                                        let ls = span_str(ast.src, ast.exprs[le.to_u64()].span).trim()
+                                        if !ls.is_empty() && ls.byte(0) >= '0' && ls.byte(0) <= '9' {
+                                            return ls
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let r = infer_cg_len_from_body(ast, receiver, depth + 1)
+            if !r.is_empty() { return r }
+            for ai in 0..args.len {
+                let aidx = (args.start + ai).to_u64()
+                if aidx < ast.id_pool.len() {
+                    let ra = infer_cg_len_from_body(ast, ast.id_pool[aidx], depth + 1)
+                    if !ra.is_empty() { return ra }
+                }
+            }
+            ""
+        }
+        .Block { stmts, tail, .. } => {
+            for si in 0..stmts.len {
+                let sidx = (stmts.start + si).to_u64()
+                if sidx < ast.id_pool.len() {
+                    let sid = ast.id_pool[sidx]
+                    if sid.to_u64() < ast.stmts.len() {
+                        match ast.stmts[sid.to_u64()].kind {
+                            .Expr { expr, .. } => {
+                                let r = infer_cg_len_from_body(ast, expr, depth + 1)
+                                if !r.is_empty() { return r }
+                            }
+                            .Let { init, .. } => {
+                                let r = infer_cg_len_from_body(ast, init, depth + 1)
+                                if !r.is_empty() { return r }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            infer_cg_len_from_body(ast, tail, depth + 1)
+        }
+        .For { body, .. } => infer_cg_len_from_body(ast, body, depth + 1)
+        .Unary { operand, .. } => infer_cg_len_from_body(ast, operand, depth + 1)
+        .Index { target, .. } => infer_cg_len_from_body(ast, target, depth + 1)
+        .TryOp { expr } => infer_cg_len_from_body(ast, expr, depth + 1)
+        .Paren { inner } => infer_cg_len_from_body(ast, inner, depth + 1)
+        .Binary { lhs, rhs, .. } => {
+            let r = infer_cg_len_from_body(ast, lhs, depth + 1)
+            if !r.is_empty() { return r }
+            infer_cg_len_from_body(ast, rhs, depth + 1)
+        }
+        .If { then_br, else_br, .. } => {
+            let r = infer_cg_len_from_body(ast, then_br, depth + 1)
+            if !r.is_empty() { return r }
+            infer_cg_len_from_body(ast, else_br, depth + 1)
+        }
+        .IfLet { then_br, else_br, .. } => {
+            let r = infer_cg_len_from_body(ast, then_br, depth + 1)
+            if !r.is_empty() { return r }
+            infer_cg_len_from_body(ast, else_br, depth + 1)
+        }
+        _ => ""
+    }
+}
+
 priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, args: IdRange) {
     if callee != NO_ID && callee.to_u64() < ast.exprs.len() {
         if ast.exprs[callee.to_u64()].kind is .Path { path: lc_path, turbofish: _ } {
             let lc_name = span_str(ast.src, lc_path)
+            if lc_name.ends_with("::new") {
+                let owner_v: view str = lc_name[0..(lc_name.len() - 5)]
+                let owner_b = escape_blood_ident(last_path_segment(owner_v.to_owned()))
+                if !owner_b.is_empty() && ctx.ext_fn_ret_types.contains_str("@cg:${owner_b}") && ctx.current_fn_body != NO_ID {
+                    let cg_len = infer_cg_len_from_body(ast, ctx.current_fn_body, 0)
+                    if !cg_len.is_empty() {
+                        ctx.out.push_str(owner_b)
+                        ctx.out.push_str(".new(")
+                        ctx.out.push_str(cg_len)
+                        if args.len > 0 {
+                            ctx.out.push_str(", ")
+                            emit_arg_list(mut ctx, ast, sema, args, "")
+                        }
+                        ctx.out.push_byte(')')
+                        return
+                    }
+                }
+            }
             if !lc_name.is_empty() && !lc_name.contains("::") {
                 if ctx.local_closures.get_view(lc_name) is .Some(cid) {
                     let cl_id = cid
