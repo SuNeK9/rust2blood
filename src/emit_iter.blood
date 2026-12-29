@@ -52,6 +52,7 @@ priv enum IterSrcKind {
     ChunkBy { pred: u32 }
     StrMatches { pat: u32, with_idx: bool, is_rev: bool }
     Once { val: u32 }
+    OnceWith { gen_fn: u32 }
     Empty
     Repeat { val: u32 }
     Successors { init: u32, next_fn: u32 }
@@ -132,6 +133,10 @@ priv fn match_std_iter_source(ast: Ast, expr_id: u32) -> (bool, IterSrcKind, u32
                     let v = ast.id_pool[args.start.to_u64()]
                     return (true, .Once { val: v }, v)
                 }
+                if (p == "std::iter::once_with" || p == "core::iter::once_with" || p == "iter::once_with") && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                    let fn_v = ast.id_pool[args.start.to_u64()]
+                    return (true, .OnceWith { gen_fn: fn_v }, fn_v)
+                }
                 if (p == "std::iter::empty" || p == "core::iter::empty" || p == "iter::empty") && args.len == 0 {
                     return (true, .Empty, cur)
                 }
@@ -158,6 +163,25 @@ priv fn match_std_iter_source(ast: Ast, expr_id: u32) -> (bool, IterSrcKind, u32
     (false, .Normal, NO_ID)
 }
 
+priv fn match_std_iter_zip(ast: Ast, expr_id: u32) -> (bool, u32, u32) {
+    let cur = unwrap_parens_id(ast, expr_id)
+    if cur == NO_ID || cur.to_u64() >= ast.exprs.len() {
+        return (false, NO_ID, NO_ID)
+    }
+    if ast.exprs[cur.to_u64()].kind is .Call { callee, args } && args.len == 2 && (args.start + 1).to_u64() < ast.id_pool.len() {
+        let cid = unwrap_parens_id(ast, callee)
+        if cid != NO_ID && cid.to_u64() < ast.exprs.len() {
+            if ast.exprs[cid.to_u64()].kind is .Path { path, turbofish: _ } {
+                let p = span_str(ast.src, path)
+                if p == "std::iter::zip" || p == "core::iter::zip" || p == "iter::zip" {
+                    return (true, ast.id_pool[args.start.to_u64()], ast.id_pool[(args.start + 1).to_u64()])
+                }
+            }
+        }
+    }
+    (false, NO_ID, NO_ID)
+}
+
 priv fn is_iter_chain_expr(ast: Ast, expr_id: u32) -> bool {
     let cur = expr_id
     for _ in 0..8 {
@@ -172,7 +196,9 @@ priv fn is_iter_chain_expr(ast: Ast, expr_id: u32) -> bool {
             .Range { .. } => return true
             .Call { .. } => {
                 let (ok, _, _) = match_std_iter_source(ast, cur)
-                return ok
+                if ok { return true }
+                let (is_z, _, _) = match_std_iter_zip(ast, cur)
+                return is_z
             }
             .MethodCall { receiver: _, method: msp, turbofish: _, args: _ } => {
                 let m = span_str(ast.src, msp)
@@ -899,6 +925,17 @@ priv fn collect_iter_chain(ast: Ast, start_expr: u32) -> (bool, u32, IterSrcKind
                 break
             }
             .Call { .. } => {
+                let (is_z, za, zb) = match_std_iter_zip(ast, cur)
+                if is_z {
+                    stages_rev.push(IterStageKind.Zip { other: zb })
+                    if is_iter_chain_expr(ast, za) {
+                        cur = za
+                        continue
+                    }
+                    source_expr = za
+                    found_source = true
+                    break
+                }
                 let (ok, sk, sexp) = match_std_iter_source(ast, cur)
                 if ok {
                     source_expr = sexp
@@ -2928,6 +2965,14 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                 break
             }
         }
+        let (is_z, za, zb) = match_std_iter_zip(ast, cur)
+        if is_z {
+            has_zip = true
+            zip_others.push(zb)
+            matched_any = true
+            cur = za
+            continue
+        }
         if matched_any {
             let (is_si, sk, sexp) = match_std_iter_source(ast, cur)
             if is_si {
@@ -3509,7 +3554,7 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
         }
     }
 
-    let wrap_block = has_enum || has_rev || has_take || has_skip || has_step || has_chain || has_cycle || has_flat_map || has_zip || has_pred || src_is_range || (src_kind is .CustomIter) || (src_kind is .Chunks { .. }) || (src_kind is .RChunks { .. }) || (src_kind is .Windows { .. }) || (src_kind is .CharIndices) || (src_kind is .SplitWhitespace) || (src_kind is .SplitInclusive { .. }) || (src_kind is .SplitTerminator { .. }) || (src_kind is .SplitN { .. }) || (src_kind is .RSplit { .. }) || (src_kind is .RSplitN { .. }) || (src_kind is .Once { .. }) || (src_kind is .Repeat { .. }) || (src_kind is .Successors { .. }) || (src_kind is .RepeatWith { .. }) || (src_kind is .FromFn { .. })
+    let wrap_block = has_enum || has_rev || has_take || has_skip || has_step || has_chain || has_cycle || has_flat_map || has_zip || has_pred || src_is_range || (src_kind is .CustomIter) || (src_kind is .Chunks { .. }) || (src_kind is .RChunks { .. }) || (src_kind is .Windows { .. }) || (src_kind is .CharIndices) || (src_kind is .SplitWhitespace) || (src_kind is .SplitInclusive { .. }) || (src_kind is .SplitTerminator { .. }) || (src_kind is .SplitN { .. }) || (src_kind is .RSplit { .. }) || (src_kind is .RSplitN { .. }) || (src_kind is .Once { .. }) || (src_kind is .OnceWith { .. }) || (src_kind is .Repeat { .. }) || (src_kind is .Successors { .. }) || (src_kind is .RepeatWith { .. }) || (src_kind is .FromFn { .. })
     if wrap_block {
         ctx.out.push_str("{\n")
         ctx.indent += 1
@@ -4451,6 +4496,23 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
             ctx.push_line("${od} = true")
             ctx.push_line("let ${elem} = ${ov}")
         }
+        .OnceWith { gen_fn } => {
+            let od = ctx.fresh_tmp("foncewd")
+            ctx.push_line("let ${od} = false")
+            ctx.push_line("while !${od} {")
+            ctx.indent += 1
+            ctx.push_line("${od} = true")
+            let gb = unpack_closure0(ast, gen_fn)
+            ctx.write_indent()
+            ctx.out.push_str("let ${elem} = ")
+            if gb != NO_ID {
+                emit_closure_body_expr(mut ctx, ast, sema, gb, false)
+            } else {
+                emit_expr(mut ctx, ast, sema, gen_fn)
+                ctx.out.push_str("()")
+            }
+            ctx.out.push_byte('\n')
+        }
         .Repeat { val } => {
             let rv = ctx.fresh_tmp("frep")
             ctx.write_indent()
@@ -5263,7 +5325,7 @@ priv fn infer_chain_elem_ty_upto(ast: Ast, sema: SemaResult, locals: Map<str, st
         .Chunks { size: _, exact: _, size_span: _ } | .RChunks { size: _, exact: _ } | .Windows { size: _, size_span: _ } | .ChunkBy { pred: _ } | .Empty => ""
         .Once { val } | .Repeat { val } => infer_expr_type(ast, sema, locals, val)
         .Successors { init, next_fn: _ } => unwrap_result_or_option_inner(infer_expr_type(ast, sema, locals, init))
-        .RepeatWith { gen_fn } => {
+        .RepeatWith { gen_fn } | .OnceWith { gen_fn } => {
             let gb = unpack_closure0(ast, gen_fn)
             if gb != NO_ID { infer_expr_type(ast, sema, locals, gb) } else { "" }
         }
@@ -6692,6 +6754,28 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         ctx.indent += 1
         ctx.push_line("${od} = true")
         ctx.push_line("let ${elem} = ${ov}")
+    } else if chain.src_kind is .OnceWith { gen_fn } {
+        let od = ctx.fresh_tmp("oncewd")
+        ctx.push_line("let ${od} = false")
+        ctx.push_line("while !${od} {")
+        ctx.indent += 1
+        ctx.push_line("${od} = true")
+        if has_take && !has_filter_like && !has_skip && zip_count == 0 {
+            ctx.write_indent()
+            ctx.out.push_str("if ${taken_var} >= ")
+            emit_expr(mut ctx, ast, sema, take_expr)
+            ctx.out.push_str(" { break }\n")
+        }
+        let gb = unpack_closure0(ast, gen_fn)
+        ctx.write_indent()
+        ctx.out.push_str("let ${elem} = ")
+        if gb != NO_ID {
+            emit_closure_body_expr(mut ctx, ast, sema, gb, false)
+        } else {
+            emit_expr(mut ctx, ast, sema, gen_fn)
+            ctx.out.push_str("()")
+        }
+        ctx.out.push_byte('\n')
     } else if chain.src_kind is .Repeat { val } {
         let rv = ctx.fresh_tmp("rep")
         ctx.write_indent()
@@ -12964,5 +13048,102 @@ test "iter wave74d double ended next_back chain and writeln result e2e" {
     assert(out.code.contains(".next_back()"))
     provide { std.sys.Host } {
         check_iter_e2e("wave74d_de_chain_writeln", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave75d iter_zip once_with de_consumers and assert_matches commas e2e" {
+    let src = """
+    pub struct DeIter {
+        pub lo: i64,
+        pub hi: i64,
+    }
+
+    impl DeIter {
+        pub fn new(lo: i64, hi: i64) -> DeIter {
+            DeIter { lo, hi }
+        }
+    }
+
+    impl Iterator for DeIter {
+        type Item = i64;
+        fn next(&mut self) -> Option<i64> {
+            if self.lo >= self.hi {
+                None
+            } else {
+                let v = self.lo;
+                self.lo += 1;
+                Some(v)
+            }
+        }
+    }
+
+    impl DoubleEndedIterator for DeIter {
+        fn next_back(&mut self) -> Option<i64> {
+            if self.lo >= self.hi {
+                None
+            } else {
+                self.hi -= 1;
+                Some(self.hi)
+            }
+        }
+    }
+
+    pub fn zip_and_once_with() -> (Vec<(i64, i64)>, i64, Vec<i64>, Vec<i64>, Vec<i64>) {
+        let a = [1i64, 2, 3];
+        let b = [10i64, 20, 30, 40];
+        let zc: Vec<(i64, i64)> = std::iter::zip(a, b).collect();
+        let mut zf: i64 = 0;
+        for (x, y) in core::iter::zip(DeIter::new(1, 4), b.iter().copied()) {
+            zf += x * y;
+        }
+        let ow1: Vec<i64> = std::iter::once_with(|| 42i64).collect();
+        let ow0: Vec<i64> = std::iter::once_with(|| 99i64).take(0).collect();
+        let mut ow_for: Vec<i64> = Vec::new();
+        for v in std::iter::once_with(|| 7i64) {
+            ow_for.push(v);
+        }
+        (zc, zf, ow1, ow0, ow_for)
+    }
+
+    pub fn de_consumers_custom() -> (Option<i64>, Option<i64>, i64, Option<i64>) {
+        let rf = DeIter::new(1, 6).rfind(|x| *x % 2 == 0);
+        let nb = DeIter::new(1, 6).nth_back(1);
+        let rfd = DeIter::new(1, 5).rfold(0i64, |acc, x| acc * 10 + x);
+        let trf = DeIter::new(1, 5).try_rfold(0i64, |acc, x| {
+            if x == 2 { None } else { Some(acc + x) }
+        });
+        (rf, nb, rfd, trf)
+    }
+
+    pub fn assert_and_matches_commas(x: i64, opt: Option<i64>) -> (bool, bool, bool) {
+        assert!(x > 0, "expected positive, got {}", x,);
+        assert_eq!(x, 5, "x={} != 5", x,);
+        assert_ne!(x, 9, "x={} == 9", x,);
+        let m1 = matches!(opt, Some(5),);
+        let m2 = matches!(opt, Some(v) if v > 3,);
+        let m3 = matches!(x, 1..=10,);
+        (m1, m2, m3)
+    }
+
+    #[test]
+    fn test_wave75d_runtime() {
+        let (zc, zf, ow1, ow0, ow_for) = zip_and_once_with();
+        assert_eq!(zc, vec![(1, 10), (2, 20), (3, 30)]);
+        assert_eq!(zf, 140);
+        assert_eq!(ow1, vec![42]);
+        assert_eq!(ow0, vec![]);
+        assert_eq!(ow_for, vec![7]);
+        let (rf, nb, rfd, trf) = de_consumers_custom();
+        assert_eq!(rf, Some(4));
+        assert_eq!(nb, Some(4));
+        assert_eq!(rfd, 4321);
+        assert_eq!(trf, None);
+        assert_eq!(assert_and_matches_commas(5, Some(5)), (true, true, true));
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(out.code.contains(".next_back()"))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave75d_zip_ow_de_macros", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }
