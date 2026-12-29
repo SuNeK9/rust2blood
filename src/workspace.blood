@@ -488,6 +488,126 @@ pub fn ws_parse_unavailable_features(cargo_toml: str, avail_deps: Set<str>) -> S
     missing
 }
 
+pub fn ws_parse_cargo_default_features(cargo_toml: str) -> Set<str> {
+    let defaults = Set.new<str>()
+    let lines = cargo_toml.lines()
+    let section = ""
+    for line in lines {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        if t.starts_with("[") && t.ends_with("]") {
+            section = t.clone()
+            continue
+        }
+        if section != "[features]" { continue }
+        let eq = t.find("=") catch { NotFound { .. } => continue }
+        let fname_v: view str = t[0..eq]
+        if fname_v.trim() != "default" { continue }
+        let rhs_v: view str = t[(eq + 1)..t.len()]
+        let lb = rhs_v.find("[") catch { NotFound { .. } => continue }
+        let scan_v: view str = rhs_v[(lb + 1)..rhs_v.len()]
+        let scan = scan_v.to_owned()
+        let i: u64 = 0
+        let sn = scan.len()
+        while i < sn {
+            let ch = scan.byte(i)
+            if ch == ']' { break }
+            if ch == '"' {
+                let j = i + 1
+                while j < sn && scan.byte(j) != '"' { j += 1 }
+                if j > i + 1 && j < sn {
+                    let item_v: view str = scan[(i + 1)..j]
+                    let item = item_v.trim()
+                    if !item.is_empty() {
+                        let _ = defaults.insert(item)
+                    }
+                }
+                i = j + 1
+                continue
+            }
+            i += 1
+        }
+    }
+    defaults
+}
+
+priv fn ws_collect_cfg_feature_names(expr: str, mut pos_feats: Set<str>, mut neg_feats: Set<str>, negated: bool) {
+    let needle = "feature"
+    let n = expr.len()
+    let i: u64 = 0
+    while i < n {
+        if expr.byte(i) == 'n' && i + 4 <= n {
+            let nv: view str = expr[i..(i + 4)]
+            if nv == "not(" {
+                let d: i64 = 1
+                let j = i + 4
+                while j < n && d > 0 {
+                    if expr.byte(j) == '(' { d += 1 }
+                    else if expr.byte(j) == ')' { d -= 1 }
+                    j += 1
+                }
+                let inner_end = if j > 0 { j - 1 } else { j }
+                if inner_end > i + 4 {
+                    let inner_v: view str = expr[(i + 4)..inner_end]
+                    ws_collect_cfg_feature_names(inner_v.to_owned(), mut pos_feats, mut neg_feats, !negated)
+                }
+                i = j
+                continue
+            }
+        }
+        if i + needle.len() <= n {
+            let fv: view str = expr[i..(i + needle.len())]
+            if fv == needle {
+                let k = i + needle.len()
+                while k < n && expr.byte(k) == ' ' { k += 1 }
+                if k < n && expr.byte(k) == '=' {
+                    k += 1
+                    while k < n && expr.byte(k) == ' ' { k += 1 }
+                    if k < n && expr.byte(k) == '"' {
+                        let q1 = k + 1
+                        let q2 = q1
+                        while q2 < n && expr.byte(q2) != '"' { q2 += 1 }
+                        if q2 > q1 && q2 < n {
+                            let fnv: view str = expr[q1..q2]
+                            let fnm = fnv.trim()
+                            if !fnm.is_empty() {
+                                if negated {
+                                    let _ = neg_feats.insert(fnm)
+                                } else {
+                                    let _ = pos_feats.insert(fnm)
+                                }
+                            }
+                            i = q2 + 1
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn ws_collect_toggled_off_features(src: str, defaults: Set<str>, mut disabled: Set<str>) {
+    if !src.contains("#[cfg(") || !src.contains("feature") {
+        return
+    }
+    let pos_feats = Set.new<str>()
+    let neg_feats = Set.new<str>()
+    let lines = src.lines()
+    for i in 0..lines.len() {
+        let cfg_inner = ws_extract_cfg_inner(lines[i])
+        if !cfg_inner.is_empty() && cfg_inner.contains("feature") {
+            ws_collect_cfg_feature_names(cfg_inner, mut pos_feats, mut neg_feats, false)
+        }
+    }
+    for f in pos_feats.items_view() {
+        if neg_feats.contains(f) && f != "default" && f != "std" && f != "alloc" && !defaults.contains(f) {
+            let _ = disabled.insert(f.clone())
+        }
+    }
+}
+
 pub fn ws_strip_disabled_features(src: str, disabled: Set<str>) -> str {
     if !src.contains("#[cfg(") {
         return src.clone()
@@ -524,16 +644,20 @@ pub fn ws_strip_disabled_features(src: str, disabled: Set<str>) -> str {
             }
             if j < lines.len() {
                 let depth: i64 = 0
+                let pdepth: i64 = 0
                 let saw_brace = false
                 let k = j
                 while k < lines.len() {
                     let lk = lines[k]
                     let d = ws_brace_delta(lk)
+                    let pd = ws_paren_delta(lk)
                     if lk.contains("{") { saw_brace = true }
                     depth += d
+                    pdepth += pd
                     k += 1
                     if saw_brace && depth <= 0 { break }
-                    if !saw_brace && lines[k - 1].contains(";") { break }
+                    let tk = lines[k - 1].trim()
+                    if !saw_brace && pdepth <= 0 && (lines[k - 1].contains(";") || tk.ends_with(",")) { break }
                 }
                 i = k
                 continue
@@ -933,22 +1057,71 @@ priv fn ws_collect_mod_files(
 }
 
 pub fn ws_discover_rs_files_ex(input_path: str, disabled: Set<str>) -> (str, Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let pkg_root = input_path.clone()
+    let cargo_path = ""
     let root_dir = input_path.clone()
     if input_path.ends_with("Cargo.toml") {
         let p = std.path.parent(input_path) catch { NotFound { .. } => "." }
+        pkg_root = p.clone()
+        cargo_path = input_path.clone()
         let p_src = std.path.join(p, "src")
         root_dir = if std.sys.Fs.exists(p_src)? { p_src } else { p }
-    } else if (std.sys.Fs.exists(std.path.join(input_path, "Cargo.toml"))?)
-        && (std.sys.Fs.exists(std.path.join(input_path, "src"))?)
-    {
-        root_dir = std.path.join(input_path, "src")
+    } else if std.sys.Fs.exists(std.path.join(input_path, "Cargo.toml"))? {
+        pkg_root = input_path.clone()
+        cargo_path = std.path.join(input_path, "Cargo.toml")
+        let p_src = std.path.join(input_path, "src")
+        if std.sys.Fs.exists(p_src)? {
+            root_dir = p_src
+        }
     }
 
     let seen: Vec<str> = []
     let rels: Vec<str> = []
+    let target_rels: Vec<str> = []
+    if !cargo_path.is_empty() && (std.sys.Fs.exists(cargo_path)?) {
+        let ctxt = std.sys.Fs.read_text(cargo_path)?
+        let targets = ws_parse_cargo_targets(ctxt)
+        if !targets.is_empty() {
+            let p_src = std.path.join(pkg_root, "src")
+            let all_under_src = std.sys.Fs.exists(p_src)?
+            for ti in 0..targets.len() {
+                if !targets[ti].starts_with("src/") {
+                    all_under_src = false
+                }
+            }
+            if all_under_src {
+                root_dir = p_src
+                for ti in 0..targets.len() {
+                    let tv: view str = targets[ti][4..targets[ti].len()]
+                    target_rels.push(tv.to_owned())
+                }
+            } else {
+                root_dir = pkg_root.clone()
+                for ti in 0..targets.len() {
+                    target_rels.push(targets[ti].clone())
+                }
+            }
+        }
+    }
+    for ti in 0..target_rels.len() {
+        let trel = target_rels[ti]
+        let tabs = std.path.join(root_dir, trel)
+        if (std.sys.Fs.exists(tabs)?) && !ws_contains(seen, trel) {
+            seen.push(trel.clone())
+            rels.push(trel.clone())
+            let tsrc = std.sys.Fs.read_text(tabs)?
+            let tmods = ws_extract_mod_decls_with_paths_ex(tsrc, disabled)
+            let tparent = std.path.parent(tabs) catch { NotFound { .. } => root_dir.clone() }
+            let tprefix = std.path.parent(trel) catch { NotFound { .. } => "" }
+            if tprefix == "." { tprefix = "" }
+            for i in 0..tmods.len() {
+                ws_collect_mod_files(tparent, tprefix, tmods[i], disabled, mut seen, mut rels)?
+            }
+        }
+    }
     let lib_rs = std.path.join(root_dir, "lib.rs")
     let main_rs = std.path.join(root_dir, "main.rs")
-    if std.sys.Fs.exists(lib_rs)? {
+    if (std.sys.Fs.exists(lib_rs)?) && !ws_contains(seen, "lib.rs") {
         seen.push("lib.rs")
         rels.push("lib.rs")
         let lib_src = std.sys.Fs.read_text(lib_rs)?
@@ -956,7 +1129,7 @@ pub fn ws_discover_rs_files_ex(input_path: str, disabled: Set<str>) -> (str, Vec
         for i in 0..mods.len() {
             ws_collect_mod_files(root_dir, "", mods[i], disabled, mut seen, mut rels)?
         }
-    } else if std.sys.Fs.exists(main_rs)? {
+    } else if (std.sys.Fs.exists(main_rs)?) && !ws_contains(seen, "main.rs") {
         seen.push("main.rs")
         rels.push("main.rs")
         let main_src = std.sys.Fs.read_text(main_rs)?
@@ -1103,6 +1276,39 @@ priv fn ws_brace_delta(line: str) -> i64 {
             }
         } else if ch == '{' { delta += 1 }
         else if ch == '}' { delta -= 1 }
+        i += 1
+    }
+    delta
+}
+
+priv fn ws_paren_delta(line: str) -> i64 {
+    let delta: i64 = 0
+    let n = line.len()
+    let i: u64 = 0
+    let in_str = false
+    let in_char = false
+    while i < n {
+        let ch = line.byte(i)
+        if in_str {
+            if ch == '\\' && i + 1 < n { i += 2; continue }
+            if ch == '"' { in_str = false }
+            i += 1
+            continue
+        }
+        if in_char {
+            if ch == '\\' && i + 1 < n { i += 2; continue }
+            if ch == '\'' { in_char = false }
+            i += 1
+            continue
+        }
+        if ch == '/' && i + 1 < n && line.byte(i + 1) == '/' { break }
+        if ch == '"' { in_str = true }
+        else if ch == '\'' {
+            if i + 2 < n && (line.byte(i + 2) == '\'' || (line.byte(i + 1) == '\\' && i + 3 < n && line.byte(i + 3) == '\'')) {
+                in_char = true
+            }
+        } else if ch == '(' || ch == '[' { delta += 1 }
+        else if ch == ')' || ch == ']' { delta -= 1 }
         i += 1
     }
     delta
@@ -1580,6 +1786,71 @@ priv fn ws_parse_cargo_pkg_name(cargo_txt: str) -> str {
     ""
 }
 
+pub fn ws_parse_cargo_edition(cargo_txt: str) -> str {
+    let in_pkg = false
+    let lines = cargo_txt.lines()
+    for line in lines {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        if t.starts_with("[") {
+            in_pkg = t == "[package]"
+            continue
+        }
+        if in_pkg && t.starts_with("edition") {
+            let eq = t.find("=") catch { NotFound { .. } => continue }
+            let lhs_v: view str = t[0..eq]
+            if lhs_v.trim() != "edition" { continue }
+            let rhs_v: view str = t[(eq + 1)..t.len()]
+            let rhs = rhs_v.trim()
+            if rhs.starts_with("\"") && rhs.len() >= 2 {
+                let inner_v: view str = rhs[1..rhs.len()]
+                let q2 = inner_v.find("\"") catch { NotFound { .. } => continue }
+                let ed_v: view str = inner_v[0..q2]
+                let ed = ed_v.trim()
+                if ed == "2015" || ed == "2018" || ed == "2021" || ed == "2024" {
+                    return ed
+                }
+            }
+        }
+    }
+    "2024"
+}
+
+pub fn ws_parse_cargo_targets(cargo_txt: str) -> Vec<str> {
+    let targets: Vec<str> = []
+    let in_target = false
+    let lines = cargo_txt.lines()
+    for line in lines {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        if t.starts_with("[") {
+            in_target = t == "[lib]" || t == "[[bin]]"
+            continue
+        }
+        if in_target && t.starts_with("path") {
+            let eq = t.find("=") catch { NotFound { .. } => continue }
+            let lhs_v: view str = t[0..eq]
+            if lhs_v.trim() != "path" { continue }
+            let rhs_v: view str = t[(eq + 1)..t.len()]
+            let rhs = rhs_v.trim()
+            if rhs.starts_with("\"") && rhs.len() >= 2 {
+                let inner_v: view str = rhs[1..rhs.len()]
+                let q2 = inner_v.find("\"") catch { NotFound { .. } => continue }
+                let pv: view str = inner_v[0..q2]
+                let norm = pv.trim().replace("\\", "/")
+                if norm.starts_with("./") && norm.len() > 2 {
+                    let sv: view str = norm[2..norm.len()]
+                    norm = sv.to_owned()
+                }
+                if !norm.is_empty() {
+                    targets.push(norm)
+                }
+            }
+        }
+    }
+    targets
+}
+
 pub fn ws_parse_workspace_deps(cargo_toml: str) -> Map<str, str> {
     let ws_deps = Map.new<str, str>()
     let in_ws_deps = false
@@ -1918,12 +2189,21 @@ priv fn ws_verify_crate(
     std.sys.write_text(std.path.join(vsrc, "exports.blood"), bundle.exports_blood)?
     std.sys.write_text(std.path.join(vdir, "bindings.rs"), bundle.bindings_rs)?
     std.sys.write_text(std.path.join(vdir, "package.blood"), ws_emit_verify_package_blood(pkg_name, dep_crates, bundle.symbols))?
+    let crate_edition = "2024"
+    let crate_cargo = std.path.join(crate_in_dir, "Cargo.toml")
+    if crate_in_dir.ends_with("Cargo.toml") && (std.sys.Fs.exists(crate_in_dir)?) {
+        let ctxt = std.sys.Fs.read_text(crate_in_dir)?
+        crate_edition = ws_parse_cargo_edition(ctxt)
+    } else if std.sys.Fs.exists(crate_cargo)? {
+        let ctxt = std.sys.Fs.read_text(crate_cargo)?
+        crate_edition = ws_parse_cargo_edition(ctxt)
+    }
     let v_opts = VerifyOptions {
         count: opts.count,
         seed: opts.seed,
         edges: opts.edges,
         bench: false,
-        edition: "2024",
+        edition: crate_edition,
         compiler: "rustc",
     }
     let orig_entry_rel = "orig_src/${entry_rel}"
@@ -2938,12 +3218,14 @@ priv fn run_single_crate_into(
     file_prefix: str,
 ) -> (u64, u64, u64) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let disabled_feats = Set.new<str>()
+    let default_feats = Set.new<str>()
     let missing_dev_deps = Set.new<str>()
     let cargo_path = if input_path.ends_with("Cargo.toml") {
         input_path.clone()
     } else {
         std.path.join(input_path, "Cargo.toml")
     }
+    let cargo_dir = std.path.parent(cargo_path) catch { NotFound { .. } => "." }
     if std.sys.Fs.exists(cargo_path)? {
         let avail = Set.new<str>()
         for di in 0..dep_crates.len() {
@@ -2951,11 +3233,17 @@ priv fn run_single_crate_into(
         }
         let ctxt = std.sys.Fs.read_text(cargo_path)?
         disabled_feats = ws_parse_unavailable_features(ctxt, avail)
+        default_feats = ws_parse_cargo_default_features(ctxt)
         let raw_devs = ws_parse_dev_deps(ctxt)
         for dv in raw_devs.items_view() {
             if !avail.contains(dv) {
                 let _ = missing_dev_deps.insert(dv.clone())
             }
+        }
+        let lib_probe = std.path.join(std.path.join(cargo_dir, "src"), "lib.rs")
+        if std.sys.Fs.exists(lib_probe)? {
+            let ltxt = std.sys.Fs.read_text(lib_probe)?
+            ws_collect_toggled_off_features(ltxt, default_feats, mut disabled_feats)
         }
     }
     let (src_root, rel_files) = ws_discover_rs_files_ex(input_path, disabled_feats)?
@@ -2972,10 +3260,12 @@ priv fn run_single_crate_into(
     let seen_consts = Set.new<str>()
     let is_no_std_crate = false
     for ri0 in 0..rel_files.len() {
-        if rel_files[ri0] == "lib.rs" || rel_files[ri0] == "main.rs" {
+        if ri0 == 0 || rel_files[ri0] == "lib.rs" || rel_files[ri0] == "main.rs" {
             let root_txt = std.sys.Fs.read_text(std.path.join(src_root, rel_files[ri0]))?
-            is_no_std_crate = ws_is_no_std_crate(root_txt)
-            break
+            if ws_is_no_std_crate(root_txt) {
+                is_no_std_crate = true
+                break
+            }
         }
     }
     // Pre-parse sibling files so single-crate runs index enum variants, prelude imports,
@@ -3023,7 +3313,10 @@ priv fn run_single_crate_into(
         let raw_unit = ws_strip_rs_ext(rel.replace("/", "_"))
         let unit = ws_sanitize_unit_name(raw_unit)
         let raw_src = std.sys.Fs.read_text(abs)?
-        let src = ws_strip_unavailable_dev_dep_blocks(ws_strip_no_std_cfg_std_io(ws_strip_disabled_features(ws_unwrap_cfg_if_fallback(raw_src), disabled_feats), is_no_std_crate), missing_dev_deps)
+        let file_disabled = Set.new<str>()
+        for df in disabled_feats.items_view() { let _ = file_disabled.insert(df.clone()) }
+        ws_collect_toggled_off_features(raw_src, default_feats, mut file_disabled)
+        let src = ws_strip_unavailable_dev_dep_blocks(ws_strip_no_std_cfg_std_io(ws_strip_disabled_features(ws_unwrap_cfg_if_fallback(raw_src), file_disabled), is_no_std_crate), missing_dev_deps)
         let ast = parse_rust(move src)
         let sema = analyze_ast(ast)
         ws_collect_fn_ret_types(sema, mut sc_fn_ret_seen, mut sc_fn_ret_types)
@@ -3384,25 +3677,34 @@ pub fn run_workspace(
         for i in 0..members.len() {
             let mabs = member_abs_paths[i]
             let m_disabled_feats = Set.new<str>()
+            let m_default_feats = Set.new<str>()
             let m_missing_devs = Set.new<str>()
             let mcargo = std.path.join(mabs, "Cargo.toml")
             if std.sys.Fs.exists(mcargo)? {
                 let ctxt = std.sys.Fs.read_text(mcargo)?
                 m_disabled_feats = ws_parse_unavailable_features(ctxt, member_set)
+                m_default_feats = ws_parse_cargo_default_features(ctxt)
                 let raw_devs = ws_parse_dev_deps(ctxt)
                 for dv in raw_devs.items_view() {
                     if !member_set.contains(dv) {
                         let _ = m_missing_devs.insert(dv.clone())
                     }
                 }
+                let mlib_probe = std.path.join(std.path.join(mabs, "src"), "lib.rs")
+                if std.sys.Fs.exists(mlib_probe)? {
+                    let mltxt = std.sys.Fs.read_text(mlib_probe)?
+                    ws_collect_toggled_off_features(mltxt, m_default_feats, mut m_disabled_feats)
+                }
             }
             let (msrc_root, mrels) = ws_discover_rs_files_ex(mabs, m_disabled_feats)?
             let m_no_std = false
             for ri0 in 0..mrels.len() {
-                if mrels[ri0] == "lib.rs" || mrels[ri0] == "main.rs" {
+                if ri0 == 0 || mrels[ri0] == "lib.rs" || mrels[ri0] == "main.rs" {
                     let root_txt = std.sys.Fs.read_text(std.path.join(msrc_root, mrels[ri0]))?
-                    m_no_std = ws_is_no_std_crate(root_txt)
-                    break
+                    if ws_is_no_std_crate(root_txt) {
+                        m_no_std = true
+                        break
+                    }
                 }
             }
             let fcount: u64 = 0
@@ -3412,7 +3714,10 @@ pub fn run_workspace(
                     continue
                 }
                 let raw_fsrc = std.sys.Fs.read_text(std.path.join(msrc_root, rel))?
-                let fsrc = ws_strip_unavailable_dev_dep_blocks(ws_strip_no_std_cfg_std_io(ws_strip_disabled_features(ws_unwrap_cfg_if_fallback(raw_fsrc), m_disabled_feats), m_no_std), m_missing_devs)
+                let mf_disabled = Set.new<str>()
+                for df in m_disabled_feats.items_view() { let _ = mf_disabled.insert(df.clone()) }
+                ws_collect_toggled_off_features(raw_fsrc, m_default_feats, mut mf_disabled)
+                let fsrc = ws_strip_unavailable_dev_dep_blocks(ws_strip_no_std_cfg_std_io(ws_strip_disabled_features(ws_unwrap_cfg_if_fallback(raw_fsrc), mf_disabled), m_no_std), m_missing_devs)
                 total_src_bytes += fsrc.len()
                 let raw_unit = ws_strip_rs_ext(rel.replace("/", "_"))
                 let unit = ws_sanitize_unit_name(raw_unit)

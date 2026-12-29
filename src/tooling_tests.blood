@@ -2289,3 +2289,55 @@ test "e2e wave 17c workspace cross-file fn_ret_types unary bitwise not" {
         assert combine_src.contains("~update_slow")
     }
 }
+
+test "wave 18c cargo edition 2024 custom lib bin paths and cfg call arg strip" {
+    let toml_24 = "[package]\nname = \"my24\"\nedition = \"2024\"\n\n[lib]\npath = \"custom/entry.rs\"\n\n[[bin]]\nname = \"tool\"\npath = \"bin/tool.rs\"\n\n[[bin]]\nname = \"helper\"\npath = \"./src/helper.rs\"\n"
+    assert ws_parse_cargo_edition(toml_24) == "2024"
+    assert ws_parse_cargo_edition("[package]\nname = \"my21\"\nedition = \"2021\"\n") == "2021"
+    assert ws_parse_cargo_edition("[package]\nname = \"def\"\n") == "2024"
+    let tgts = ws_parse_cargo_targets(toml_24)
+    assert tgts.len() == 3
+    assert tgts[0] == "custom/entry.rs"
+    assert tgts[1] == "bin/tool.rs"
+    assert tgts[2] == "src/helper.rs"
+
+    let cjk_toml = "[features]\ndefault = [\"cjk\"]\ncjk = []\n"
+    let defs = ws_parse_cargo_default_features(cjk_toml)
+    assert defs.contains("cjk")
+
+    let dis = Set.new<str>()
+    let _ = dis.insert("small")
+    let rs_arg = "fn f(m2: u64, q: u32) -> u64 {\n    mul64(\n        m2,\n        #[cfg(feature = \"small\")]\n        &compute_inv_pow5(q),\n        #[cfg(not(feature = \"small\"))]\n        {\n            TABLE[q as usize]\n        },\n        q,\n    )\n}\n"
+    let stripped = ws_strip_disabled_features(rs_arg, dis)
+    assert !stripped.contains("compute_inv_pow5")
+    assert stripped.contains("TABLE[q as usize]")
+
+    let toggled = Set.new<str>()
+    ws_collect_toggled_off_features(rs_arg, Set.new<str>(), mut toggled)
+    assert toggled.contains("small")
+    let keep_cjk = Set.new<str>()
+    let cjk_src = "#[cfg(feature = \"cjk\")]\nconst A: u32 = 1;\n#[cfg(not(feature = \"cjk\"))]\nconst A: u32 = 2;\n"
+    ws_collect_toggled_off_features(cjk_src, defs, mut keep_cjk)
+    assert !keep_cjk.contains("cjk")
+}
+
+test "e2e wave 18c workspace custom lib and bin paths with edition 2024" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave18c_custom_paths"
+        let in_dir = "${base}/pkg"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all("${in_dir}/custom") catch { _ => {} }
+        std.sys.Fs.make_dir_all("${in_dir}/bin") catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[package]\nname = \"cust24\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\npath = \"custom/entry.rs\"\n\n[[bin]]\nname = \"cli\"\npath = \"bin/tool.rs\"\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/custom/math.rs", "pub fn triple(x: i32) -> i32 { x * 3 }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/custom/entry.rs", "pub mod math;\npub fn compute(x: i32) -> i32 { math::triple(x) + 1 }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/bin/tool.rs", "pub fn run_tool(x: i32) -> i32 { x + 42 }\n") catch { _ => {} }
+
+        let rep = run_workspace(in_dir, out_dir, WorkspaceOptions {
+            namespace_name: "cust24",
+            check: true,
+        }) catch { _ => { assert false; return } }
+        assert rep.total_files == 3
+        assert rep.check_ok
+    }
+}
