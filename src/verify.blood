@@ -770,6 +770,15 @@ priv fn emit_verify_main_body(
                             }
                         }
                         orig_args.push_str(verify_rust_struct_ctor(sname, sfs, leaf_exprs, is_ref_s, false))
+                    } else if (f.args[j].orig_size.starts_with("enum:") || f.args[j].orig_size.starts_with("ref_enum:")) && f.args[j].enum_variants.len() > 0 {
+                        let evs = f.args[j].enum_variants
+                        let is_re = f.args[j].orig_size.starts_with("ref_enum:")
+                        let off: u64 = if is_re { 9 } else { 5 }
+                        let ename_v: view str = f.args[j].orig_size[off..f.args[j].orig_size.len()]
+                        let idx = s % evs.len()
+                        let rp = if is_re { "&" } else { "" }
+                        orig_args.push_str("${rp}original::${ename_v.to_owned()}::${evs[idx]}")
+                        bind_args.push_str("${idx}u32")
                     } else if f.args[j].orig_size == "mut_str" {
                         let lit = sample_literal_for("str", s, false, mut rng)
                         out.push_str("        let mut __bind_a${j} = (${lit}).to_string();\n        let mut __orig_a${j} = __bind_a${j}.clone();\n")
@@ -1119,11 +1128,14 @@ priv fn emit_verify_main_body(
                     orig_args.push_str(verify_rust_struct_ctor(sname, sfs, leaf_exprs, is_ref_s, false))
                     continue
                 }
-                if osz.starts_with("enum:") && f.args[j].enum_variants.len() > 0 {
+                if (osz.starts_with("enum:") || osz.starts_with("ref_enum:")) && f.args[j].enum_variants.len() > 0 {
                     let evs = f.args[j].enum_variants
-                    let ename_v: view str = osz[5..osz.len()]
+                    let is_re = osz.starts_with("ref_enum:")
+                    let off: u64 = if is_re { 9 } else { 5 }
+                    let ename_v: view str = osz[off..osz.len()]
                     let idx = s % evs.len()
-                    orig_args.push_str("original::${ename_v.to_owned()}::${evs[idx]}")
+                    let rp = if is_re { "&" } else { "" }
+                    orig_args.push_str("${rp}original::${ename_v.to_owned()}::${evs[idx]}")
                     bind_args.push_str("${idx}u32")
                     continue
                 }

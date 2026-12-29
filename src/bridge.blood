@@ -1528,6 +1528,10 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str, enums: Map<str
             for ei in 0..evs.len() { enum_vs.push(evs[ei].clone()) }
             orig_size = "enum:${rnorm}"
             ty = "u32"
+        } else if !ref_inner.is_empty() && enums.get_view(ref_inner) is .Some(evs) {
+            for ei in 0..evs.len() { enum_vs.push(evs[ei].clone()) }
+            orig_size = "ref_enum:${ref_inner}"
+            ty = "u32"
         } else if structs.get_view(rnorm) is .Some(sfs) {
             for si in 0..sfs.len() { struct_fs.push(sfs[si].clone()) }
             orig_size = "struct:${rnorm}"
@@ -1923,7 +1927,7 @@ priv fn parse_pub_fn_line_impl(line: str, is_rust: bool, enums: Map<str, Vec<str
         let mn_v: view str = raw_fn_name[(dot_pos + 1)..raw_fn_name.len()]
         let sn = sn_v.trim()
         let mn = mn_v.trim()
-        if mn.contains(".") || !bridge_is_valid_id(mn) || structs.get_view(sn) is .None {
+        if mn.contains(".") || !bridge_is_valid_id(mn) || (structs.get_view(sn) is .None && enums.get_view(sn) is .None) {
             return .None
         }
         impl_struct = sn.clone()
@@ -2180,7 +2184,7 @@ pub fn parse_bridge_signatures(src: str, is_rust: bool) -> Vec<BridgeFn> fails {
         let trimmed = lines[i].trim()
         if depth == 0 && is_rust && trimmed.starts_with("impl ") {
             let sname = bridge_parse_impl_struct(trimmed)
-            if !sname.is_empty() && structs.get_view(sname) is .Some(_) {
+            if !sname.is_empty() && (structs.get_view(sname) is .Some(_) || enums.get_view(sname) is .Some(_)) {
                 let delta = count_line_brace_delta(trimmed)
                 depth += delta
                 if depth < 0 { depth = 0 }
@@ -2530,8 +2534,9 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
                 let off: u64 = if f.args[i].orig_size.starts_with("ref_struct:") { 11 } else { 7 }
                 let sname_v: view str = f.args[i].orig_size[off..f.args[i].orig_size.len()]
                 push_blood_struct_ctor(mut call_buf, sname_v.to_owned(), f.args[i].struct_fields, i, false)
-            } else if f.args[i].orig_size.starts_with("enum:") && f.args[i].enum_variants.len() > 0 {
-                let ename_v: view str = f.args[i].orig_size[5..f.args[i].orig_size.len()]
+            } else if (f.args[i].orig_size.starts_with("enum:") || f.args[i].orig_size.starts_with("ref_enum:")) && f.args[i].enum_variants.len() > 0 {
+                let off: u64 = if f.args[i].orig_size.starts_with("ref_enum:") { 9 } else { 5 }
+                let ename_v: view str = f.args[i].orig_size[off..f.args[i].orig_size.len()]
                 let ename = ename_v.to_owned()
                 let evs = f.args[i].enum_variants
                 call_buf.push_str("(match x")

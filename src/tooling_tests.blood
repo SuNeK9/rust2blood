@@ -4320,3 +4320,97 @@ test "e2e wave 70b bridge verify impl methods Option<(A,B,C)> and Option<[T;N]>"
         assert dts_src.contains("): void;")
     }
 }
+
+test "wave 71b parse unit enum impl methods and multiple impl blocks" {
+    let rs = """
+    pub enum Color { Red, Green, Blue }
+    impl Color {
+        pub fn from_code(c: u32) -> Option<Self> {
+            match c { 0 => Some(Self::Red), 1 => Some(Self::Green), 2 => Some(Self::Blue), _ => None }
+        }
+    }
+    impl Color {
+        pub fn is_warm(&self) -> bool { matches!(self, Self::Red) }
+        pub fn code(self) -> u32 { match self { Self::Red => 0, Self::Green => 1, Self::Blue => 2 } }
+    }
+    """
+    let rfns = parse_bridge_signatures(rs, true) catch { BridgeError { .. } => { assert false; return } }
+    assert rfns.len() == 3
+    assert rfns[0].name == "Color__from_code" && rfns[0].orig_ret == "opt_enum:Color"
+    assert rfns[1].name == "Color__is_warm" && rfns[1].args[0].orig_size == "ref_enum:Color"
+    assert rfns[2].name == "Color__code" && rfns[2].args[0].orig_size == "enum:Color"
+
+    let bl = """
+    pub enum Color { Red, Green, Blue }
+    pub fn Color.from_code(c: u32) -> Option<Color> { .None }
+    pub fn Color.is_warm(val: Color) -> bool { false }
+    pub fn Color.code(val: Color) -> u32 { 0 }
+    """
+    let bfns = parse_bridge_signatures(bl, false) catch { BridgeError { .. } => { assert false; return } }
+    assert bfns.len() == 3
+    assert bfns[0].name == "Color__from_code" && bfns[1].name == "Color__is_warm" && bfns[2].name == "Color__code"
+}
+
+test "e2e wave 71b bridge verify unit enum impl methods and multi-impl" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave71b_enum_impl"
+        let src_path = "${base}/col.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        #[derive(Copy, Clone, PartialEq)]
+        pub enum Color {
+            Red,
+            Green,
+            Blue,
+        }
+        impl Color {
+            pub fn from_code(c: u32) -> Option<Self> {
+                match c {
+                    0 => Some(Self::Red),
+                    1 => Some(Self::Green),
+                    2 => Some(Self::Blue),
+                    _ => None,
+                }
+            }
+        }
+        impl Color {
+            pub fn is_warm(&self) -> bool {
+                matches!(self, Self::Red)
+            }
+            pub fn code(self) -> u32 {
+                match self {
+                    Self::Red => 0,
+                    Self::Green => 1,
+                    Self::Blue => 2,
+                }
+            }
+        }
+        pub struct Pair {
+            pub a: i64,
+            pub b: i64,
+        }
+        impl Pair {
+            pub fn make(a: i64, b: i64) -> Self { Self { a, b } }
+        }
+        impl Pair {
+            pub fn into_sum(self) -> i64 { self.a.wrapping_add(self.b) }
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir.clone(), "--verify", "--count", "8", "--namespace", "colmod"])
+        assert rc == 0
+
+        let rs_src = std.sys.Fs.read_text("${out_dir}/bindings.rs") catch { _ => { assert false; return } }
+        assert rs_src.contains("pub fn Color__from_code(")
+        assert rs_src.contains("pub fn Color__is_warm(")
+        assert rs_src.contains("pub fn Color__code(")
+        assert rs_src.contains("pub fn Pair__make(")
+        assert rs_src.contains("pub fn Pair__into_sum(")
+
+        let h_src = std.sys.Fs.read_text("${out_dir}/bindings.h") catch { _ => { assert false; return } }
+        assert h_src.contains("ba_Color__from_code(")
+        assert h_src.contains("ba_Color__is_warm(")
+        assert h_src.contains("ba_Pair__into_sum(")
+    }
+}
