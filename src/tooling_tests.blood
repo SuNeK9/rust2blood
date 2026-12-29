@@ -2763,3 +2763,27 @@ test "e2e wave 38d bridge verify bool slice vec param char param and nested path
         assert ws_contains(rels, "sub/leaf.rs")
     }
 }
+
+test "wave 39b implicit optional-dep features and cli --features --no-default-features" {
+    let toml = "[package]\nname = \"sha1mini\"\n[features]\nstd = [\"alloc\"]\nalloc = []\n[dependencies]\nserde = { version = \"1.0\", optional = true }\n"
+    let missing = ws_parse_unavailable_features(toml, Set.new<str>())
+    assert missing.contains("serde")
+
+    let parsed = parse_cli_args(["workspace", "in", "out", "--no-default-features", "--features", "alloc,extra"])
+    assert parsed.error.is_empty()
+    assert parsed.no_default_features
+    assert parsed.features == "alloc,extra"
+
+    let defs = Set.new<str>()
+    let _ = defs.insert("std")
+    let _ = defs.insert("cjk")
+    let (en, dis) = ws_apply_user_features(WorkspaceOptions {
+        features: "cjk,small",
+        no_default_features: true,
+    }, defs, missing)
+    assert en.contains("cjk")
+    assert en.contains("small")
+    assert !en.contains("std")
+    assert dis.contains("std")
+    assert dis.contains("serde")
+}

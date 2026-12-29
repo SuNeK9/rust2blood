@@ -18,6 +18,8 @@ pub struct WorkspaceOptions {
     pub strict: bool = false
     pub jobs: u64 = 0
     pub vendor_dir: str = ""
+    pub features: str = ""
+    pub no_default_features: bool = false
 }
 
 pub struct WorkspaceFileReport {
@@ -493,7 +495,52 @@ pub fn ws_parse_unavailable_features(cargo_toml: str, avail_deps: Set<str>) -> S
             i += 1
         }
     }
+    // Cargo implicitly creates a feature for every `optional = true` dependency even when
+    // `[features]` does not declare `feat = ["dep:feat"]` (e.g. `sha1-smol` `serde`).
+    for odep in optional_deps.items_view() {
+        if !avail_deps.contains(odep) && odep != "default" && odep != "std" && odep != "alloc" {
+            let _ = missing.insert(odep.clone())
+        }
+    }
     missing
+}
+
+priv fn ws_apply_user_features(opts: WorkspaceOptions, default_feats: Set<str>, disabled_feats: Set<str>) -> (Set<str>, Set<str>) {
+    if opts.features.is_empty() && !opts.no_default_features {
+        return (default_feats.clone(), disabled_feats.clone())
+    }
+    let enabled = Set.new<str>()
+    if !opts.no_default_features {
+        for df in default_feats.items_view() {
+            let _ = enabled.insert(df.clone())
+        }
+    }
+    if !opts.features.is_empty() {
+        let parts = opts.features.split(",")
+        for p in parts {
+            let ft = p.trim()
+            if !ft.is_empty() {
+                let _ = enabled.insert(ft)
+            }
+        }
+    }
+    let out_dis = Set.new<str>()
+    for df in disabled_feats.items_view() {
+        if !enabled.contains(df) {
+            let _ = out_dis.insert(df.clone())
+        }
+    }
+    if opts.no_default_features {
+        for df in default_feats.items_view() {
+            if !enabled.contains(df) {
+                let _ = out_dis.insert(df.clone())
+            }
+        }
+        if !enabled.contains("std") {
+            let _ = out_dis.insert("std")
+        }
+    }
+    (enabled, out_dis)
 }
 
 pub fn ws_parse_cargo_default_features(cargo_toml: str) -> Set<str> {
@@ -4170,6 +4217,9 @@ priv fn run_single_crate_into(
         let ctxt = std.sys.Fs.read_text(cargo_path)?
         disabled_feats = ws_parse_unavailable_features(ctxt, avail)
         default_feats = ws_parse_cargo_default_features(ctxt)
+        let (ef, df) = ws_apply_user_features(opts, default_feats, disabled_feats)
+        default_feats = ef
+        disabled_feats = df
         let raw_devs = ws_parse_dev_deps(ctxt)
         for dv in raw_devs.items_view() {
             if !avail.contains(dv) {
@@ -4724,6 +4774,9 @@ pub fn run_workspace(
                 let ctxt = std.sys.Fs.read_text(mcargo)?
                 m_disabled_feats = ws_parse_unavailable_features(ctxt, member_set)
                 m_default_feats = ws_parse_cargo_default_features(ctxt)
+                let (mef, mdf) = ws_apply_user_features(opts, m_default_feats, m_disabled_feats)
+                m_default_feats = mef
+                m_disabled_feats = mdf
                 let raw_devs = ws_parse_dev_deps(ctxt)
                 for dv in raw_devs.items_view() {
                     if !member_set.contains(dv) {
