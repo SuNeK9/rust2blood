@@ -562,6 +562,9 @@ priv fn verify_err_enum_map(f: BridgeFn) -> str {
     if !es_m.is_empty() {
         return es_m
     }
+    if f.orig_ret.ends_with("|err_unit") {
+        return ".map_err(|_| 0u8)"
+    }
     let (_, ee_name) = bridge_strip_err_enum(f.orig_ret)
     if ee_name.is_empty() || f.ret_err_enum_variants.is_empty() {
         return ""
@@ -1039,6 +1042,18 @@ priv fn emit_verify_main_body(
                     if s % 3 == 0 {
                         orig_args.push_str("None")
                         bind_args.push_str("None")
+                    } else if is_abi_imm_slice(inner) {
+                        let elem = abi_slice_elem(inner)
+                        let vlit = sample_int_vec_literal(elem, s, mut rng)
+                        let is_vec = osz.starts_with("opt_vec")
+                        if osz.ends_with("_usize") || osz.ends_with("_isize") {
+                            let target = if osz.ends_with("_usize") { "usize" } else { "isize" }
+                            let conv = "(${vlit}).into_iter().map(|v| v as ${target}).collect::<Vec<_>>()"
+                            orig_args.push_str(if is_vec { "Some(${conv})" } else { "Some(&${conv})" })
+                        } else {
+                            orig_args.push_str(if is_vec { "Some(${vlit})" } else { "Some(&${vlit})" })
+                        }
+                        bind_args.push_str("Some(&${vlit})")
                     } else {
                         let iv = sample_literal_for(inner, s, false, mut rng)
                         if osz == "opt_usize" || osz == "opt_isize" {
