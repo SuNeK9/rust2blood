@@ -102,6 +102,84 @@ pub fn try_emit_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id
     try_emit_iter_chain_typed(mut ctx, ast, sema, expr_id, "")
 }
 
+priv fn try_emit_binary_search(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, receiver: u32, args: IdRange, is_by: bool) -> bool {
+    if args.len != 1 || args.start.to_u64() >= ast.id_pool.len() {
+        return false
+    }
+    let arg_id = ast.id_pool[args.start.to_u64()]
+    let src_v = ctx.fresh_tmp("bs_src")
+    let lo_v = ctx.fresh_tmp("bs_lo")
+    let hi_v = ctx.fresh_tmp("bs_hi")
+    let mid_v = ctx.fresh_tmp("bs_mid")
+    let el_v = ctx.fresh_tmp("bs_el")
+    let res_v = ctx.fresh_tmp("bs_res")
+    let found_v = ctx.fresh_tmp("bs_found")
+    ctx.out.push_str("{\n")
+    ctx.indent += 1
+    ctx.write_indent()
+    ctx.out.push_str("let ${src_v} = ")
+    emit_expr(mut ctx, ast, sema, receiver)
+    ctx.out.push_byte('\n')
+    ctx.push_line("let ${lo_v}: u64 = 0")
+    ctx.push_line("let ${hi_v}: u64 = ${src_v}.len()")
+    ctx.push_line("let ${res_v}: Result<u64, u64> = .Err(0)")
+    ctx.push_line("let ${found_v} = false")
+    if !is_by {
+        let tgt_v = ctx.fresh_tmp("bs_tgt")
+        ctx.write_indent()
+        ctx.out.push_str("let ${tgt_v} = ")
+        emit_expr(mut ctx, ast, sema, arg_id)
+        ctx.out.push_byte('\n')
+        ctx.push_line("while ${lo_v} < ${hi_v} {")
+        ctx.indent += 1
+        ctx.push_line("let ${mid_v} = ${lo_v} + (${hi_v} - ${lo_v}) / 2")
+        ctx.push_line("let ${el_v} = ${src_v}[${mid_v}]")
+        ctx.push_line("if ${el_v} < ${tgt_v} { ${lo_v} = ${mid_v} + 1 } else if ${el_v} > ${tgt_v} { ${hi_v} = ${mid_v} } else { ${res_v} = .Ok(${mid_v}); ${found_v} = true; break }")
+        ctx.indent -= 1
+        ctx.push_line("}")
+    } else {
+        let ord_v = ctx.fresh_tmp("bs_ord")
+        let (_, body_id) = unpack_closure1(ast, arg_id)
+        ctx.push_line("while ${lo_v} < ${hi_v} {")
+        ctx.indent += 1
+        ctx.push_line("let ${mid_v} = ${lo_v} + (${hi_v} - ${lo_v}) / 2")
+        ctx.push_line("let ${el_v} = ${src_v}[${mid_v}]")
+        if body_id != NO_ID {
+            emit_closure_param_pat(mut ctx, ast, sema, arg_id, 0, el_v)
+            let bbuf = std.bytes.Bytes.with_capacity(64)
+            let saved_out = std.mem.replace(mut ctx.out, bbuf)
+            emit_closure_body_expr(mut ctx, ast, sema, body_id, false)
+            let body_s = ctx.out.to_str() catch { std.Malformed => "" }
+            ctx.out = saved_out
+            let body_fixed = body_s.replace("std.sync.Ordering.", "Ordering.")
+            ctx.write_indent()
+            ctx.out.push_str("let ${ord_v}: Ordering = ")
+            ctx.out.push_str(body_fixed)
+            ctx.out.push_byte('\n')
+        } else {
+            ctx.write_indent()
+            ctx.out.push_str("let ${ord_v}: Ordering = ")
+            emit_unary_fn_call(mut ctx, ast, sema, arg_id, el_v)
+            ctx.out.push_byte('\n')
+        }
+        ctx.push_line("match ${ord_v} {")
+        ctx.indent += 1
+        ctx.push_line(".Less => ${lo_v} = ${mid_v} + 1")
+        ctx.push_line(".Greater => ${hi_v} = ${mid_v}")
+        ctx.push_line(".Equal => { ${res_v} = .Ok(${mid_v}); ${found_v} = true; break }")
+        ctx.indent -= 1
+        ctx.push_line("}")
+        ctx.indent -= 1
+        ctx.push_line("}")
+    }
+    ctx.push_line("if !${found_v} { ${res_v} = .Err(${lo_v}) }")
+    ctx.push_line(res_v)
+    ctx.indent -= 1
+    ctx.write_indent()
+    ctx.out.push_byte('}')
+    true
+}
+
 pub fn try_emit_iter_chain_typed(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32, target_ty: str) -> bool {
     if expr_id == NO_ID || expr_id.to_u64() >= ast.exprs.len() {
         return false
@@ -111,6 +189,12 @@ pub fn try_emit_iter_chain_typed(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, e
         return false
     }
     let term = span_str(ast.src, method)
+    if term == "binary_search_by" {
+        return try_emit_binary_search(mut ctx, ast, sema, receiver, args, true)
+    }
+    if term == "binary_search" {
+        return try_emit_binary_search(mut ctx, ast, sema, receiver, args, false)
+    }
     if !is_iter_terminal(term) {
         return false
     }
@@ -4475,5 +4559,36 @@ test "iter wave18b for zip enum nested tuple matches guard concat const e2e" {
     assert(out.code.contains("const IS_UNIX: bool = true"))
     provide { std.sys.Host } {
         check_iter_e2e("wave18b_zip_enum_matches_concat", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave19b binary_search_by binary_search macro use alias e2e" {
+    let src = """
+    use core::cmp::Ordering;
+    use core::debug_assert as safety_assert;
+
+    pub fn in_range_table(table: &[(u32, u32)], cp: u32) -> bool {
+        safety_assert!(cp > 0);
+        table.binary_search_by(|&(lo, hi)| {
+            if cp < lo {
+                Ordering::Greater
+            } else if cp > hi {
+                Ordering::Less
+            } else {
+                Ordering::Equal
+            }
+        }).is_ok()
+    }
+
+    pub fn find_sorted(xs: &[i64], target: i64) -> Result<usize, usize> {
+        xs.binary_search(&target)
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(!out.code.contains(".binary_search_by("))
+    assert(!out.code.contains(".binary_search("))
+    assert(!out.code.contains("unsupported macro: safety_assert!"))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave19b_bsearch_and_macro_alias", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }

@@ -1,5 +1,30 @@
 namespace rust2blood
 
+priv fn resolve_macro_use_alias(ast: Ast, name: str) -> str {
+    for ui in 0..ast.uses.len() {
+        let up = span_str(ast.src, ast.uses[ui].path).trim()
+        let as_pos = up.find(" as ") catch { NotFound => up.len() }
+        if as_pos < up.len() {
+            let alias_v: view str = up[(as_pos + 4)..up.len()]
+            let alias = alias_v.trim()
+            if alias == name {
+                let target_v: view str = up[0..as_pos]
+                let t_full = target_v.trim()
+                let t_last = last_path_segment(t_full)
+                let target = if t_full.starts_with("core::") || t_full.starts_with("std::") || t_full.starts_with("alloc::") {
+                    t_last
+                } else {
+                    strip_self_prefix(t_full)
+                }
+                if !target.is_empty() && target != name {
+                    return target
+                }
+            }
+        }
+    }
+    ""
+}
+
 pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, body_start: u32, body_end: u32, args: IdRange) {
     let seg = strip_self_prefix(name)
     match seg {
@@ -172,6 +197,13 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
         }
         _ => {
             if ctx.macro_expand_depth < 4 {
+                let aliased = resolve_macro_use_alias(ast, seg)
+                if !aliased.is_empty() {
+                    ctx.macro_expand_depth += 1
+                    emit_macro_call(mut ctx, ast, sema, aliased, body_start, body_end, args)
+                    ctx.macro_expand_depth -= 1
+                    return
+                }
                 let qname = name.replace("::", ".")
                 let found_def: Option<MacroRuleDef> = if ctx.macro_defs.get_view(qname) is .Some(md0) {
                     .Some(clone_macro_def(md0))
