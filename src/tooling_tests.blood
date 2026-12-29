@@ -1905,3 +1905,29 @@ test "e2e bridge verify &str param usize return and flattened inline mod" {
         assert rc == 0
     }
 }
+
+test "dedup_workspace_code drops duplicate trait methods and renames colliding tests" {
+    let seen_fns = Set.new<str>()
+    let seen_types = Set.new<str>()
+    let seen_consts = Set.new<str>()
+    let code_a = """
+    pub trait HashTable {
+        fn get_hash_at(input: [u8], pos: u64) -> u64;
+        fn get_hash_at(input: [u8], pos: u64) -> u64;
+        fn keep_me() -> u64;
+    }
+    test "same_name" {
+        assert true
+    }
+    """
+    let out_a = dedup_workspace_code(code_a, "unit_a", mut seen_fns, mut seen_types, mut seen_consts)
+    assert out_a.contains("fn get_hash_at(")
+    assert out_a.contains("fn keep_me(")
+    let first_idx = out_a.find("fn get_hash_at(") catch { NotFound { .. } => 0 }
+    let rest_a: view str = out_a[(first_idx + 15)..out_a.len()]
+    assert !rest_a.contains("fn get_hash_at(")
+
+    let code_b = "test \"same_name\" {\n    assert true\n}\n"
+    let out_b = dedup_workspace_code(code_b, "unit_b", mut seen_fns, mut seen_types, mut seen_consts)
+    assert out_b.contains("test \"unit_b__same_name\"")
+}

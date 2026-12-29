@@ -231,14 +231,14 @@ priv fn emit_verify_main_body(
             if is_batch {
                 vectors.push(args_str.clone())
             }
-            out.push_str("    assert_eq!(original::")
+            out.push_str("    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| original::")
             out.push_str(prefix)
             out.push_str(f.name)
             out.push_byte('(')
             out.push_str(args_str)
             out.push_byte(')')
             out.push_str(orig_suffix)
-            out.push_str(", bindings::")
+            out.push_str(")) {\n        Ok(__orig_v) => assert_eq!(__orig_v, bindings::")
             out.push_str(f.name)
             out.push_byte('(')
             out.push_str(args_str)
@@ -248,7 +248,15 @@ priv fn emit_verify_main_body(
             out.push_str(f.name)
             out.push_str(" sample ")
             out.push_u64(s)
-            out.push_str("\");\n")
+            out.push_str("\"),\n        Err(_) => assert!(bindings::")
+            out.push_str(f.name)
+            out.push_byte('(')
+            out.push_str(args_str)
+            out.push_str(").is_err(), \"")
+            out.push_str(f.name)
+            out.push_str(" sample ")
+            out.push_u64(s)
+            out.push_str(" expected trap\"),\n    }\n")
         }
         if is_batch {
             out.push_str("    let src = [")

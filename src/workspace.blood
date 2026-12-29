@@ -443,6 +443,39 @@ priv fn ws_rewrite_renamed_refs(line: str, renames: Map<str, str>) -> str {
     ws_bytes_str(move out)
 }
 
+priv fn ws_brace_delta(line: str) -> i64 {
+    let delta: i64 = 0
+    let n = line.len()
+    let i: u64 = 0
+    let in_str = false
+    let in_char = false
+    while i < n {
+        let ch = line.byte(i)
+        if in_str {
+            if ch == '\\' && i + 1 < n { i += 2; continue }
+            if ch == '"' { in_str = false }
+            i += 1
+            continue
+        }
+        if in_char {
+            if ch == '\\' && i + 1 < n { i += 2; continue }
+            if ch == '\'' { in_char = false }
+            i += 1
+            continue
+        }
+        if ch == '/' && i + 1 < n && line.byte(i + 1) == '/' { break }
+        if ch == '"' { in_str = true }
+        else if ch == '\'' {
+            if i + 2 < n && (line.byte(i + 2) == '\'' || (line.byte(i + 1) == '\\' && i + 3 < n && line.byte(i + 3) == '\'')) {
+                in_char = true
+            }
+        } else if ch == '{' { delta += 1 }
+        else if ch == '}' { delta -= 1 }
+        i += 1
+    }
+    delta
+}
+
 priv fn dedup_workspace_code(
     code: str,
     unit: str,
@@ -454,8 +487,67 @@ priv fn dedup_workspace_code(
     let renamed_types = Map.new<str, str>()
     let renamed_refs = Map.new<str, str>()
     let out_lines: Vec<str> = []
+    let in_trait = false
+    let trait_depth: i64 = 0
+    let trait_methods = Set.new<str>()
+    let skip_dup_method = false
+    let skip_method_depth: i64 = 0
     for line in lines {
         let trim = line.trim()
+        // Inside a `trait { ... }` block, drop duplicate `#[cfg(...)]`-gated method declarations.
+        if skip_dup_method {
+            skip_method_depth += ws_brace_delta(line)
+            if skip_method_depth <= trait_depth {
+                skip_dup_method = false
+            }
+            continue
+        }
+        if in_trait {
+            let delta = ws_brace_delta(line)
+            if trait_depth == 1 && (trim.starts_with("fn ") || trim.starts_with("pub fn ")) {
+                let mprefix = if trim.starts_with("pub fn ") { "pub fn " } else { "fn " }
+                let mafter: view str = trim[mprefix.len()..trim.len()]
+                let mname = extract_decl_name(mafter)
+                if !mname.is_empty() && trait_methods.contains(mname) {
+                    if delta > 0 {
+                        skip_dup_method = true
+                        skip_method_depth = trait_depth + delta
+                    }
+                    continue
+                }
+                if !mname.is_empty() {
+                    let _ = trait_methods.insert(mname)
+                }
+            }
+            trait_depth += delta
+            if trait_depth <= 0 {
+                in_trait = false
+                trait_depth = 0
+                trait_methods.clear()
+            }
+            out_lines.push(line.clone())
+            continue
+        }
+        // Check top-level `test "..."` declarations for cross-file collisions.
+        if trim.starts_with("test \"") && trim.len() > 6 {
+            let rest_t: view str = trim[6..trim.len()]
+            let q2 = rest_t.find("\"") catch { NotFound { .. } => rest_t.len() }
+            if q2 < rest_t.len() {
+                let tname_v: view str = rest_t[0..q2]
+                let tname = tname_v.to_owned()
+                let tkey = "test:${tname}"
+                if seen_fns.contains(tkey) {
+                    let renamed_t = "${unit}__${tname}"
+                    let tail_t: view str = rest_t[(q2 + 1)..rest_t.len()]
+                    out_lines.push("test \"${renamed_t}\"${tail_t}")
+                    let _ = seen_fns.insert("test:${renamed_t}")
+                    continue
+                }
+                let _ = seen_fns.insert(tkey)
+                out_lines.push(line.clone())
+                continue
+            }
+        }
         // Check top-level struct / enum / trait declarations
         let ty_prefix = if trim.starts_with("pub struct ") {
             "pub struct "
@@ -477,6 +569,15 @@ priv fn dedup_workspace_code(
             ""
         }
         if !ty_prefix.is_empty() {
+            let is_trait_decl = ty_prefix == "pub trait " || ty_prefix == "priv trait "
+            if is_trait_decl {
+                let td = ws_brace_delta(line)
+                if td > 0 {
+                    in_trait = true
+                    trait_depth = td
+                    trait_methods.clear()
+                }
+            }
             let after: view str = trim[ty_prefix.len()..trim.len()]
             let tstr = extract_decl_name(after)
             if !tstr.is_empty() && seen_types.contains(tstr) {
