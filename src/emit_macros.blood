@@ -833,59 +833,16 @@ priv fn emit_assert_matches_macro(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
         ctx.out.push_str("assert(false)")
         return
     }
-    let expr_v: view str = raw[0..comma]
     let rest_v: view str = raw[(comma + 1)..raw.len()]
-    let rest = rest_v.trim()
-    // Strip optional trailing message argument after pattern.
-    let msg_comma = find_top_level_comma(rest)
-    let pat_and_guard_v: view str = if msg_comma < rest.len() { rest[0..msg_comma] } else { rest[0..rest.len()] }
-    let pat_and_guard = pat_and_guard_v.trim()
-    let (pat_raw, guard_raw) = split_matches_guard(pat_and_guard)
-    let scrut_src = expr_v.trim()
-    let scrut_wrap = "fn __am() { ${scrut_src} }"
-    let scrut_ast = parse_rust(move scrut_wrap)
-    ctx.out.push_str("match ")
-    if scrut_ast.parse_errors.is_empty() && scrut_ast.fns.len() == 1 {
-        let bid = scrut_ast.fns[0].body
-        if bid != NO_ID && bid.to_u64() < scrut_ast.exprs.len() {
-            if scrut_ast.exprs[bid.to_u64()].kind is .Block { stmts: _, tail, is_unsafe: _ } && tail != NO_ID {
-                let ssema = analyze_ast(scrut_ast)
-                emit_expr(mut ctx, scrut_ast, ssema, tail)
-            } else if args.len >= 1 && args.start.to_u64() < ast.id_pool.len() {
-                emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
-            } else {
-                ctx.out.push_str(scrut_src)
-            }
-        }
-    } else if args.len >= 1 && args.start.to_u64() < ast.id_pool.len() {
-        emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
+    let msg_comma = find_top_level_comma(rest_v.to_owned())
+    let effective_end = if msg_comma < rest_v.len() {
+        body_start + (comma + 1 + msg_comma).to_u32()
     } else {
-        ctx.out.push_str(scrut_src)
+        body_end
     }
-    ctx.out.push_str(" { ")
-    let p_wrap = "fn __p() { match 0 { ${pat_raw} => (), _ => () } }"
-    let p_ast = parse_rust(move p_wrap)
-    if p_ast.parse_errors.is_empty() && p_ast.arms.len() >= 1 {
-        let psema = analyze_ast(p_ast)
-        emit_pat(mut ctx, p_ast, psema, p_ast.arms[0].pat)
-    } else {
-        ctx.out.push_byte('_')
-    }
-    if !guard_raw.is_empty() {
-        let g_wrap = "fn __g() { ${guard_raw} }"
-        let g_ast = parse_rust(move g_wrap)
-        if g_ast.parse_errors.is_empty() && g_ast.fns.len() == 1 {
-            let gbid = g_ast.fns[0].body
-            if gbid != NO_ID && gbid.to_u64() < g_ast.exprs.len() {
-                if g_ast.exprs[gbid.to_u64()].kind is .Block { stmts: _, tail: gt, is_unsafe: _ } && gt != NO_ID {
-                    let gsema = analyze_ast(g_ast)
-                    ctx.out.push_str(" if ")
-                    emit_expr(mut ctx, g_ast, gsema, gt)
-                }
-            }
-        }
-    }
-    ctx.out.push_str(" => {}, _ => { assert(false) } }")
+    ctx.out.push_str("assert(")
+    emit_matches_macro(mut ctx, ast, sema, body_start, effective_end, args)
+    ctx.out.push_byte(')')
 }
 
 priv fn find_top_level_comma(s: str) -> u64 {
