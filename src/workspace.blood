@@ -4137,6 +4137,22 @@ priv fn run_single_crate_into(
         file_local_defs.push(ldefs)
     }
     if !mod_sym_renames.is_empty() {
+        for ki in 0..kept_units.len() {
+            let ku = kept_units[ki]
+            let sema_r = parsed_semas[ki]
+            for (fk, fsig) in sema_r.fn_sigs.entries() {
+                if fsig.is_method || fsig.ret_type.is_empty() || fsig.ret_type == "()" {
+                    continue
+                }
+                if mod_sym_renames.get_view("${ku}.${fk}") is .Some(rnm) {
+                    let rnm_s = rnm.to_owned()
+                    if !sc_fn_ret_seen.contains(rnm_s) {
+                        let _ = sc_fn_ret_seen.insert(rnm_s.clone())
+                        sc_fn_ret_types.push("${rnm_s}=${fsig.ret_type}")
+                    }
+                }
+            }
+        }
         for ki in 0..kept_srcs.len() {
             let rw = ws_rewrite_mod_alias_refs(kept_srcs[ki], unit_set, mod_sym_renames, file_local_defs[ki])
             if rw != kept_srcs[ki] {

@@ -2410,7 +2410,7 @@ test "e2e wave 23b workspace module alias and glob rewrite on colliding consts a
         std.sys.write_text("${in_dir}/src/a_common.rs", "pub const PRIME_1: u32 = 11;\npub fn mix(x: u32) -> u32 { x + PRIME_1 }\n") catch { _ => {} }
         std.sys.write_text("${in_dir}/src/b_common.rs", "pub const PRIME_1: u64 = 1000000007;\npub fn mix(x: u64) -> u64 { x + PRIME_1 }\n") catch { _ => {} }
         std.sys.write_text("${in_dir}/src/c_common.rs", "pub fn mix(x: u64) -> u64 { x * 2 }\n") catch { _ => {} }
-        std.sys.write_text("${in_dir}/src/lib.rs", "pub mod a_common;\npub mod b_common;\npub mod c_common;\nuse crate::a_common as ma;\nuse crate::b_common as mb;\nuse crate::c_common::*;\npub fn run(x: u64) -> u64 { mb::mix(x + mb::PRIME_1) + (ma::mix(ma::PRIME_1) as u64) + mix(3) }\npub fn direct(x: u64) -> u64 { b_common::mix(x) }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/lib.rs", "pub mod a_common;\npub mod b_common;\npub mod c_common;\nuse crate::a_common as ma;\nuse crate::b_common as mb;\nuse crate::c_common::*;\npub fn run(x: u64) -> u64 { mb::mix(x + mb::PRIME_1) + (ma::mix(ma::PRIME_1) as u64) + mix(3) }\npub fn direct(x: u64) -> u64 { b_common::mix(x) as u64 }\n") catch { _ => {} }
         let rep = run_workspace(in_dir, out_dir, WorkspaceOptions {
             namespace_name: "modhash",
             check: true,
