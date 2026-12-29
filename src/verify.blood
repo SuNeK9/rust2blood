@@ -299,13 +299,28 @@ priv fn verify_enum_slice_exprs(arg: BridgeArg, s: u64) -> (str, str) {
 }
 
 priv fn verify_struct_slice_exprs(arg: BridgeArg, s: u64, edges: bool, mut rng: Rng) -> (str, str) {
-    let is_vs = arg.orig_size.starts_with("vec_struct:")
-    let off: u64 = if is_vs { 11 } else { 13 }
-    let sname = arg.orig_size[off..arg.orig_size.len()]
-    let sfs = arg.struct_fields
+    let osz = arg.orig_size
+    let is_vs = osz.starts_with("vec_struct:")
+    let is_arr = osz.starts_with("arr_struct:")
+    let is_ref_arr = osz.starts_with("ref_arr_struct:")
+    let sname: str = ""
     let n = s % 5
+    if is_arr || is_ref_arr {
+        let rest = osz[(if is_ref_arr { 15 } else { 11 })..osz.len()]
+        let cpos = rest.find(":") catch { NotFound { .. } => 0 }
+        let ns = rest[0..cpos]
+        n = 0
+        for i in 0..ns.len() {
+            n = n * 10 + (ns.byte(i) - '0').to_u64()
+        }
+        sname = rest[(cpos + 1)..rest.len()].clone()
+    } else {
+        let off: u64 = if is_vs { 11 } else { 13 }
+        sname = osz[off..osz.len()].clone()
+    }
+    let sfs = arg.struct_fields
     let ob = std.bytes.Bytes.with_capacity(128)
-    ob.push_str(if is_vs { "vec![" } else { "&[" })
+    ob.push_str(if is_vs { "vec![" } else if is_arr { "[" } else { "&[" })
     let field_bufs: Vec<std.bytes.Bytes> = []
     for fi in 0..sfs.len() {
         let b = std.bytes.Bytes.with_capacity(32)
@@ -777,7 +792,7 @@ priv fn emit_verify_main_body(
         let vectors: Vec<str> = []
         let has_mut_slice = false
         for j in 0..f.args.len() {
-            if is_abi_mut_slice(f.args[j].ty) || ((f.args[j].orig_size.starts_with("mut_struct:") || f.args[j].orig_size.starts_with("mut_slice_struct:") || f.args[j].orig_size.starts_with("mut_vec_struct:")) && f.args[j].struct_fields.len() > 0) {
+            if is_abi_mut_slice(f.args[j].ty) || ((f.args[j].orig_size.starts_with("mut_struct:") || f.args[j].orig_size.starts_with("mut_slice_struct:") || f.args[j].orig_size.starts_with("mut_vec_struct:") || f.args[j].orig_size.starts_with("mut_arr_struct:")) && f.args[j].struct_fields.len() > 0) {
                 has_mut_slice = true
                 break
             }
@@ -841,14 +856,25 @@ priv fn emit_verify_main_body(
                         let o1 = if sfs[1].orig_ty == "usize" || sfs[1].orig_ty == "isize" { "(${l1}) as ${sfs[1].orig_ty}" } else { l1.clone() }
                         orig_args.push_str("(${o0}, ${o1})")
                         bind_args.push_str("${l0}, ${l1}")
-                    } else if (f.args[j].orig_size.starts_with("mut_slice_struct:") || f.args[j].orig_size.starts_with("mut_vec_struct:")) && f.args[j].struct_fields.len() > 0 {
+                    } else if (f.args[j].orig_size.starts_with("mut_slice_struct:") || f.args[j].orig_size.starts_with("mut_vec_struct:") || f.args[j].orig_size.starts_with("mut_arr_struct:")) && f.args[j].struct_fields.len() > 0 {
                         let sfs = f.args[j].struct_fields
                         let osz = f.args[j].orig_size
-                        let off: u64 = if osz.starts_with("mut_vec_struct:") { 15 } else { 17 }
-                        let sname = osz[off..osz.len()].clone()
+                        let is_ma = osz.starts_with("mut_arr_struct:")
+                        let sname: str = ""
                         let n = s % 5
+                        if is_ma {
+                            let rest = osz[15..osz.len()]
+                            let cpos = rest.find(":") catch { NotFound { .. } => 0 }
+                            let ns = rest[0..cpos]
+                            n = 0
+                            for i in 0..ns.len() { n = n * 10 + (ns.byte(i) - '0').to_u64() }
+                            sname = rest[(cpos + 1)..rest.len()].clone()
+                        } else {
+                            let off: u64 = if osz.starts_with("mut_vec_struct:") { 15 } else { 17 }
+                            sname = osz[off..osz.len()].clone()
+                        }
                         let ob = std.bytes.Bytes.with_capacity(128)
-                        ob.push_str("vec![")
+                        ob.push_str(if is_ma { "[" } else { "vec![" })
                         let field_bufs: Vec<std.bytes.Bytes> = []
                         for fi in 0..sfs.len() {
                             let b = std.bytes.Bytes.with_capacity(32)
@@ -890,7 +916,7 @@ priv fn emit_verify_main_body(
                             bind_args.push_str("&mut __bind_a${j}_f${fi}")
                         }
                         orig_args.push_str("&mut __orig_a${j}")
-                    } else if (f.args[j].orig_size.starts_with("slice_struct:") || f.args[j].orig_size.starts_with("vec_struct:")) && f.args[j].struct_fields.len() > 0 {
+                    } else if (f.args[j].orig_size.starts_with("slice_struct:") || f.args[j].orig_size.starts_with("vec_struct:") || f.args[j].orig_size.starts_with("arr_struct:") || f.args[j].orig_size.starts_with("ref_arr_struct:")) && f.args[j].struct_fields.len() > 0 {
                         let (oe, be) = verify_struct_slice_exprs(f.args[j], s, opts.edges, mut rng)
                         orig_args.push_str(oe)
                         bind_args.push_str(be)
@@ -1063,7 +1089,7 @@ priv fn emit_verify_main_body(
                 let bind_a_str = verify_bytes_str(move bind_args)
                 let orig_call = "${orig_fn_path}(${orig_a_str})${orig_suffix}"
                 let bind_call = "bindings::${f.name}(${bind_a_str}).unwrap()${bind_suffix}"
-                let (orig_expr, bind_expr) = if f.ret_struct_fields.len() > 0 && (f.orig_ret.starts_with("vec_struct:") || f.orig_ret.starts_with("opt_vec_struct:") || f.orig_ret.starts_with("res_vec_struct:")) {
+                let (orig_expr, bind_expr) = if f.ret_struct_fields.len() > 0 && (f.orig_ret.starts_with("vec_struct:") || f.orig_ret.starts_with("opt_vec_struct:") || f.orig_ret.starts_with("res_vec_struct:") || f.orig_ret.starts_with("arr_struct:")) {
                 let sfs = f.ret_struct_fields
                 let ob = std.bytes.Bytes.with_capacity(64)
                 let bb = std.bytes.Bytes.with_capacity(64)
@@ -1195,7 +1221,7 @@ priv fn emit_verify_main_body(
                             out.push_str("original::${ename}::${evs[ei]} => ${ei}u32")
                         }
                         out.push_str(" }).collect::<Vec<u32>>(), __bind_a${j}, \"${f.name} mut enum slice arg ${j} sample ${s}\");\n")
-                    } else if (f.args[j].orig_size.starts_with("mut_slice_struct:") || f.args[j].orig_size.starts_with("mut_vec_struct:")) && f.args[j].struct_fields.len() > 0 {
+                    } else if (f.args[j].orig_size.starts_with("mut_slice_struct:") || f.args[j].orig_size.starts_with("mut_vec_struct:") || f.args[j].orig_size.starts_with("mut_arr_struct:")) && f.args[j].struct_fields.len() > 0 {
                         let sfs = f.args[j].struct_fields
                         for fi in 0..sfs.len() {
                             let ft = sfs[fi].ty
@@ -1369,7 +1395,67 @@ priv fn emit_verify_main_body(
                     bind_args.push_str("${l0}, ${l1}")
                     continue
                 }
-                if (osz.starts_with("slice_struct:") || osz.starts_with("vec_struct:")) && f.args[j].struct_fields.len() > 0 {
+                if (osz.starts_with("opt_slice_struct:") || osz.starts_with("opt_vec_struct:")) && f.args[j].struct_fields.len() > 0 {
+                    let is_ovs = osz.starts_with("opt_vec_struct:")
+                    let off: u64 = if is_ovs { 15 } else { 17 }
+                    let sname = osz[off..osz.len()].clone()
+                    let sfs = f.args[j].struct_fields
+                    if s % 3 == 0 {
+                        orig_args.push_str("None")
+                        bind_args.push_str("None")
+                    } else {
+                        let n = s % 5
+                        let ob = std.bytes.Bytes.with_capacity(128)
+                        ob.push_str(if is_ovs { "Some(vec![" } else { "Some(&[" })
+                        let field_bufs: Vec<std.bytes.Bytes> = []
+                        for fi in 0..sfs.len() {
+                            let b = std.bytes.Bytes.with_capacity(32)
+                            b.push_str("&[")
+                            field_bufs.push(move b)
+                        }
+                        for k in 0..n {
+                            if k > 0 {
+                                ob.push_str(", ")
+                                for fi in 0..sfs.len() { field_bufs[fi].push_str(", ") }
+                            }
+                            let leaf_exprs: Vec<str> = []
+                            for fi in 0..sfs.len() {
+                                if sfs[fi].orig_ty.starts_with("enum:") && sfs[fi].enum_variants.len() > 0 {
+                                    let evs = sfs[fi].enum_variants
+                                    let ename = sfs[fi].orig_ty[5..sfs[fi].orig_ty.len()]
+                                    let idx = (s + k + fi) % evs.len()
+                                    leaf_exprs.push("original::${ename}::${evs[idx]}")
+                                    field_bufs[fi].push_str("${idx}u32")
+                                } else {
+                                    let lit_f = sample_literal_for(sfs[fi].ty, s + k + fi, opts.edges, mut rng)
+                                    if sfs[fi].orig_ty == "usize" || sfs[fi].orig_ty == "isize" {
+                                        leaf_exprs.push("(${lit_f}) as ${sfs[fi].orig_ty}")
+                                    } else {
+                                        leaf_exprs.push(lit_f.clone())
+                                    }
+                                    field_bufs[fi].push_str(lit_f)
+                                }
+                            }
+                            ob.push_str(verify_rust_struct_ctor(sname.clone(), sfs, leaf_exprs, false, false))
+                        }
+                        ob.push_str("])")
+                        let bb = std.bytes.Bytes.with_capacity(128)
+                        bb.push_str("Some(")
+                        if sfs.len() > 1 { bb.push_byte('(') }
+                        for fi in 0..sfs.len() {
+                            if fi > 0 { bb.push_str(", ") }
+                            let fb = std.mem.take(mut field_bufs[fi])
+                            fb.push_byte(']')
+                            bb.push_str(verify_bytes_str(move fb))
+                        }
+                        if sfs.len() > 1 { bb.push_byte(')') }
+                        bb.push_byte(')')
+                        orig_args.push_str(verify_bytes_str(move ob))
+                        bind_args.push_str(verify_bytes_str(move bb))
+                    }
+                    continue
+                }
+                if (osz.starts_with("slice_struct:") || osz.starts_with("vec_struct:") || osz.starts_with("arr_struct:") || osz.starts_with("ref_arr_struct:")) && f.args[j].struct_fields.len() > 0 {
                     let (oe, be) = verify_struct_slice_exprs(f.args[j], s, opts.edges, mut rng)
                     orig_args.push_str(oe)
                     bind_args.push_str(be)
@@ -1537,7 +1623,7 @@ priv fn emit_verify_main_body(
             if is_batch {
                 vectors.push(args_str.clone())
             }
-            let (orig_expr, bind_expr) = if f.ret_struct_fields.len() > 0 && (f.orig_ret.starts_with("vec_struct:") || f.orig_ret.starts_with("opt_vec_struct:") || f.orig_ret.starts_with("res_vec_struct:")) {
+            let (orig_expr, bind_expr) = if f.ret_struct_fields.len() > 0 && (f.orig_ret.starts_with("vec_struct:") || f.orig_ret.starts_with("opt_vec_struct:") || f.orig_ret.starts_with("res_vec_struct:") || f.orig_ret.starts_with("arr_struct:")) {
                 let sfs = f.ret_struct_fields
                 let ob = std.bytes.Bytes.with_capacity(64)
                 let bb = std.bytes.Bytes.with_capacity(64)

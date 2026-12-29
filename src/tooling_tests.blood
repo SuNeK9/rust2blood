@@ -4677,3 +4677,53 @@ test "e2e wave 76b bridge verify Option/Result<Vec<Struct>> and &mut Vec<Struct>
         assert dts_src.contains("Array<{ x: bigint; y: bigint }> | null")
     }
 }
+
+test "e2e wave 77b bridge verify [Struct;N] and Option<&[Struct]/Vec<Struct>>" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave77b_arr_opt_struct_slice"
+        let src_path = "${base}/as.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        #[derive(Copy, Clone)]
+        pub struct Point {
+            pub x: i64,
+            pub y: i64,
+        }
+        pub fn sum_arr3(pts: [Point; 3]) -> i64 {
+            pts[0].x.wrapping_add(pts[2].y)
+        }
+        pub fn sum_ref_arr3(pts: &[Point; 3]) -> i64 {
+            pts[0].x.wrapping_add(pts[1].y)
+        }
+        pub fn swap_arr2(pts: &mut [Point; 2]) -> u64 {
+            let t = pts[0];
+            pts[0] = pts[1];
+            pts[1] = t;
+            2
+        }
+        pub fn make_arr2(x: i64, y: i64) -> [Point; 2] {
+            [Point { x, y }, Point { x: y, y: x }]
+        }
+        pub fn opt_pts_len(pts: Option<&[Point]>) -> i64 {
+            match pts { Some(s) => s.len() as i64, None => -1 }
+        }
+        pub fn opt_pts_vec_len(pts: Option<Vec<Point>>) -> i64 {
+            match pts { Some(s) => s.len() as i64, None => -1 }
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir.clone(), "--verify", "--count", "8", "--namespace", "asmod"])
+        assert rc == 0
+
+        let rs_src = std.sys.Fs.read_text("${out_dir}/bindings.rs") catch { _ => { assert false; return } }
+        assert rs_src.contains("pub fn sum_arr3(x0_f0: &[i64], x0_f1: &[i64])")
+        assert rs_src.contains("pub fn swap_arr2(x0_f0: &mut [i64], x0_f1: &mut [i64])")
+        assert rs_src.contains("pub fn make_arr2(x0: i64, x1: i64) -> Result<(Vec<i64>, Vec<i64>), i32>")
+        assert rs_src.contains("pub fn opt_pts_len(x0: Option<(&[i64], &[i64])>)")
+        assert rs_src.contains("pub fn opt_pts_vec_len(x0: Option<(&[i64], &[i64])>)")
+
+        let dts_src = std.sys.Fs.read_text("${out_dir}/node/index.d.ts") catch { _ => { assert false; return } }
+        assert dts_src.contains("x0: Array<{ x: bigint; y: bigint }> | null")
+    }
+}

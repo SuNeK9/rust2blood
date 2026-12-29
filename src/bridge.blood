@@ -1598,8 +1598,21 @@ priv fn has_mut_vec_struct_arg(f: BridgeFn) -> bool {
     false
 }
 
+priv fn is_opt_struct_slice_arg(arg: BridgeArg) -> bool {
+    (arg.orig_size.starts_with("opt_slice_struct:") || arg.orig_size.starts_with("opt_vec_struct:")) && arg.struct_fields.len() > 0
+}
+
+priv fn has_opt_struct_slice_arg(f: BridgeFn) -> bool {
+    for j in 0..f.args.len() {
+        if is_opt_struct_slice_arg(f.args[j]) {
+            return true
+        }
+    }
+    false
+}
+
 priv fn is_mut_struct_slice_arg(arg: BridgeArg) -> bool {
-    arg.orig_size.starts_with("mut_slice_struct:") && arg.struct_fields.len() > 0
+    (arg.orig_size.starts_with("mut_slice_struct:") || arg.orig_size.starts_with("mut_arr_struct:")) && arg.struct_fields.len() > 0
 }
 
 priv fn has_mut_struct_slice_arg(f: BridgeFn) -> bool {
@@ -1612,11 +1625,11 @@ priv fn has_mut_struct_slice_arg(f: BridgeFn) -> bool {
 }
 
 priv fn is_struct_slice_arg(arg: BridgeArg) -> bool {
-    (arg.orig_size.starts_with("slice_struct:") || arg.orig_size.starts_with("vec_struct:") || arg.orig_size.starts_with("mut_slice_struct:") || arg.orig_size.starts_with("mut_vec_struct:")) && arg.struct_fields.len() > 0
+    (arg.orig_size.starts_with("slice_struct:") || arg.orig_size.starts_with("vec_struct:") || arg.orig_size.starts_with("mut_slice_struct:") || arg.orig_size.starts_with("mut_vec_struct:") || arg.orig_size.starts_with("arr_struct:") || arg.orig_size.starts_with("ref_arr_struct:") || arg.orig_size.starts_with("mut_arr_struct:")) && arg.struct_fields.len() > 0
 }
 
 priv fn is_vec_struct_ret(f: BridgeFn) -> bool {
-    (f.orig_ret.starts_with("vec_struct:") || f.orig_ret.starts_with("opt_vec_struct:") || f.orig_ret.starts_with("res_vec_struct:")) && f.ret_struct_fields.len() > 0
+    (f.orig_ret.starts_with("vec_struct:") || f.orig_ret.starts_with("opt_vec_struct:") || f.orig_ret.starts_with("res_vec_struct:") || f.orig_ret.starts_with("arr_struct:")) && f.ret_struct_fields.len() > 0
 }
 
 priv fn has_struct_slice_arg(f: BridgeFn) -> bool {
@@ -1629,13 +1642,65 @@ priv fn has_struct_slice_arg(f: BridgeFn) -> bool {
 }
 
 priv fn struct_slice_type_name(osz: str) -> str {
+    let arr_off: u64 = if osz.starts_with("mut_arr_struct:") { 15 }
+        else if osz.starts_with("ref_arr_struct:") { 15 }
+        else if osz.starts_with("arr_struct:") { 11 }
+        else { 0 }
+    if arr_off > 0 && arr_off < osz.len() {
+        let rest_v: view str = osz[arr_off..osz.len()]
+        let rest = rest_v.to_owned()
+        let cpos = rest.find(":") catch { NotFound { .. } => return "" }
+        return rest[(cpos + 1)..rest.len()].clone()
+    }
     let off: u64 = if osz.starts_with("mut_slice_struct:") { 17 }
+        else if osz.starts_with("opt_slice_struct:") { 17 }
+        else if osz.starts_with("opt_vec_struct:") { 15 }
         else if osz.starts_with("mut_vec_struct:") { 15 }
         else if osz.starts_with("slice_struct:") { 13 }
         else if osz.starts_with("vec_struct:") { 11 }
         else { 0 }
     if off == 0 || off >= osz.len() { return "" }
     osz[off..osz.len()].clone()
+}
+
+priv fn parse_fixed_struct_array_ty(raw: str, structs: Map<str, Vec<BridgeStructField>>) -> (str, str, u64) {
+    let r = normalize_spaces(raw)
+    let mode = "val"
+    if r.starts_with("&") {
+        let mut_i = bridge_strip_mut_ref(r)
+        let imm_i = bridge_strip_imm_ref(r)
+        if !mut_i.is_empty() {
+            mode = "mut"
+            r = mut_i
+        } else if !imm_i.is_empty() {
+            mode = "ref"
+            r = imm_i
+        } else {
+            return ("", "", 0)
+        }
+    }
+    if !r.starts_with("[") || !r.ends_with("]") || r.len() < 5 {
+        return ("", "", 0)
+    }
+    let inner = r[1..(r.len() - 1)].trim()
+    let semi = inner.find(";") catch { NotFound { .. } => return ("", "", 0) }
+    let elem_raw = normalize_spaces(inner[0..semi])
+    let len_str = inner[(semi + 1)..inner.len()].trim()
+    if len_str.is_empty() || len_str.len() > 4 {
+        return ("", "", 0)
+    }
+    match structs.get_view(elem_raw) {
+        .Some(sfs) => if sfs.len() > 4 { return ("", "", 0) }
+        .None => return ("", "", 0)
+    }
+    let n: u64 = 0
+    for i in 0..len_str.len() {
+        let ch = len_str.byte(i)
+        if ch < '0' || ch > '9' { return ("", "", 0) }
+        n = n * 10 + (ch - '0').to_u64()
+    }
+    if n == 0 || n > 1024 { return ("", "", 0) }
+    (elem_raw, mode, n)
 }
 
 priv fn parse_fixed_enum_array_ty(raw: str, enums: Map<str, Vec<str>>) -> (str, u64) {
@@ -1795,6 +1860,32 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str, enums: Map<str
             for si in 0..sfs.len() { struct_fs.push(sfs[si].clone()) }
             orig_size = "opt_struct:${sname}"
             ty = "Option<struct:${sname}>"
+        } else if is_abi_option(rnorm) && abi_option_inner(rnorm).starts_with("&[") && abi_option_inner(rnorm).ends_with("]") && abi_option_inner(rnorm).len() > 3 && structs.get_view(normalize_spaces(abi_option_inner(rnorm)[2..(abi_option_inner(rnorm).len() - 1)])) is .Some(sfs) && sfs.len() <= 4 {
+            let sname = normalize_spaces(abi_option_inner(rnorm)[2..(abi_option_inner(rnorm).len() - 1)])
+            for si in 0..sfs.len() { struct_fs.push(sfs[si].clone()) }
+            orig_size = "opt_slice_struct:${sname}"
+            ty = "Option<[struct:${sname}]>"
+        } else if is_abi_option(rnorm) && abi_option_inner(rnorm).starts_with("Vec<") && abi_option_inner(rnorm).ends_with(">") && abi_option_inner(rnorm).len() > 5 && structs.get_view(normalize_spaces(abi_option_inner(rnorm)[4..(abi_option_inner(rnorm).len() - 1)])) is .Some(sfs) && sfs.len() <= 4 {
+            let sname = normalize_spaces(abi_option_inner(rnorm)[4..(abi_option_inner(rnorm).len() - 1)])
+            for si in 0..sfs.len() { struct_fs.push(sfs[si].clone()) }
+            orig_size = "opt_vec_struct:${sname}"
+            ty = "Option<[struct:${sname}]>"
+        } else if parse_fixed_struct_array_ty(rnorm, structs).2 > 0 {
+            let (sa_name, sa_mode, sa_len) = parse_fixed_struct_array_ty(rnorm, structs)
+            if structs.get_view(sa_name) is .Some(sfs) {
+                for si in 0..sfs.len() { struct_fs.push(sfs[si].clone()) }
+                if sa_mode == "mut" {
+                    is_mut = true
+                    orig_size = "mut_arr_struct:${sa_len}:${sa_name}"
+                    ty = "mut [struct:${sa_name}]"
+                } else if sa_mode == "ref" {
+                    orig_size = "ref_arr_struct:${sa_len}:${sa_name}"
+                    ty = "[struct:${sa_name}]"
+                } else {
+                    orig_size = "arr_struct:${sa_len}:${sa_name}"
+                    ty = "[struct:${sa_name}]"
+                }
+            }
         } else {
             let (ae, am, aorig, alen) = parse_fixed_array_ty(rnorm)
             if am.len() > 0 && ae.len() > 0 {
@@ -1989,6 +2080,16 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str, enums: Map<str
             for si in 0..sfs.len() { struct_fs.push(sfs[si].clone()) }
             orig_size = "opt_struct:${sname}"
             ty = "Option<struct:${sname}>"
+        } else if is_abi_option(norm) && abi_option_inner(norm).starts_with("[") && abi_option_inner(norm).ends_with("]") && abi_option_inner(norm).len() > 2 && structs.get_view(normalize_spaces(abi_option_inner(norm)[1..(abi_option_inner(norm).len() - 1)])) is .Some(sfs) && sfs.len() <= 4 {
+            let sname = normalize_spaces(abi_option_inner(norm)[1..(abi_option_inner(norm).len() - 1)])
+            for si in 0..sfs.len() { struct_fs.push(sfs[si].clone()) }
+            orig_size = "opt_slice_struct:${sname}"
+            ty = "Option<[struct:${sname}]>"
+        } else if is_abi_option(norm) && abi_option_inner(norm).starts_with("Vec<") && abi_option_inner(norm).ends_with(">") && abi_option_inner(norm).len() > 5 && structs.get_view(normalize_spaces(abi_option_inner(norm)[4..(abi_option_inner(norm).len() - 1)])) is .Some(sfs) && sfs.len() <= 4 {
+            let sname = normalize_spaces(abi_option_inner(norm)[4..(abi_option_inner(norm).len() - 1)])
+            for si in 0..sfs.len() { struct_fs.push(sfs[si].clone()) }
+            orig_size = "opt_vec_struct:${sname}"
+            ty = "Option<[struct:${sname}]>"
         } else if norm.starts_with("[") && norm.ends_with("]") && norm.len() > 2 && enums.get_view(normalize_spaces(norm[1..(norm.len() - 1)])) is .Some(evs) {
             let elem = normalize_spaces(norm[1..(norm.len() - 1)])
             for ei in 0..evs.len() { enum_vs.push(evs[ei].clone()) }
@@ -2263,6 +2364,13 @@ priv fn parse_pub_fn_line_impl(line: str, is_rust: bool, enums: Map<str, Vec<str
     if ret_norm == "()" {
         orig_ret = "unit"
         ret_ty = "u8"
+    } else if parse_fixed_struct_array_ty(ret_norm, structs).2 > 0 && parse_fixed_struct_array_ty(ret_norm, structs).1 == "val" {
+        let (sa_name, _, sa_len) = parse_fixed_struct_array_ty(ret_norm, structs)
+        if structs.get_view(sa_name) is .Some(sfs) {
+            for si in 0..sfs.len() { ret_struct_fs.push(sfs[si].clone()) }
+            orig_ret = "arr_struct:${sa_len}:${sa_name}"
+            ret_ty = "Vec<struct:${sa_name}>"
+        }
     } else if is_abi_vec_return(ret_norm) && structs.get_view(abi_vec_inner(ret_norm)) is .Some(sfs) && sfs.len() <= 4 {
         let sname = abi_vec_inner(ret_norm)
         for si in 0..sfs.len() { ret_struct_fs.push(sfs[si].clone()) }
@@ -2609,6 +2717,13 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
             out.push_str("x${i}_in: [${elem}], mut x${i}_out: [${elem}], mut x${i}_out_len: [u64]")
             continue
         }
+        if is_export && is_opt_struct_slice_arg(arg) {
+            out.push_str("x${i}_has: u8")
+            for fi in 0..arg.struct_fields.len() {
+                out.push_str(", x${i}_f${fi}: [${arg.struct_fields[fi].ty}]")
+            }
+            continue
+        }
         if is_export && is_opt_struct_arg(arg) {
             out.push_str("x${i}_has: u8")
             for fi in 0..arg.struct_fields.len() {
@@ -2838,7 +2953,7 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
             } else if is_struct_slice_arg(f.args[i]) {
                 if is_mut_struct_slice_arg(f.args[i]) || is_mut_vec_struct_arg(f.args[i]) {
                     call_buf.push_str("mut _sv${i}")
-                } else if f.args[i].orig_size.starts_with("vec_struct:") {
+                } else if f.args[i].orig_size.starts_with("vec_struct:") || f.args[i].orig_size.starts_with("arr_struct:") || f.args[i].orig_size.starts_with("ref_arr_struct:") {
                     call_buf.push_str("_sv${i}")
                 } else {
                     call_buf.push_str("_sv${i}.view_of()")
@@ -2853,6 +2968,12 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
                 call_buf.push_str("(if x${i}_has != 0 { Option.Some((x${i}_f0, x${i}_f1, x${i}_f2)) } else { Option.None })")
             } else if f.args[i].orig_size == "opt_tuple2" && f.args[i].struct_fields.len() == 2 {
                 call_buf.push_str("(if x${i}_has != 0 { Option.Some((x${i}_f0, x${i}_f1)) } else { Option.None })")
+            } else if is_opt_struct_slice_arg(f.args[i]) {
+                if f.args[i].orig_size.starts_with("opt_vec_struct:") {
+                    call_buf.push_str("(if x${i}_has != 0 { Option.Some(_sv${i}) } else { Option.None })")
+                } else {
+                    call_buf.push_str("(if x${i}_has != 0 { Option.Some(_sv${i}.view_of()) } else { Option.None })")
+                }
             } else if is_opt_struct_arg(f.args[i]) {
                 let sname_v: view str = f.args[i].orig_size[11..f.args[i].orig_size.len()]
                 call_buf.push_str("(if x${i}_has != 0 { Option.Some(")
@@ -2918,13 +3039,13 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
         }
         call_buf.push_byte(')')
         let call_str = bridge_bytes_str(move call_buf)
-        let has_ms = has_mut_struct_arg(f) || has_mut_arr_arg(f) || has_mut_vec_arg(f) || has_mut_enum_arg(f) || has_enum_slice_arg(f) || has_struct_slice_arg(f)
+        let has_ms = has_mut_struct_arg(f) || has_mut_arr_arg(f) || has_mut_vec_arg(f) || has_mut_enum_arg(f) || has_enum_slice_arg(f) || has_struct_slice_arg(f) || has_opt_struct_slice_arg(f)
         if f.has_needs {
             out.push_str("provide { BaFfi } {\n        ")
         }
         if has_ms {
             for mi in 0..f.args.len() {
-                if is_struct_slice_arg(f.args[mi]) {
+                if is_struct_slice_arg(f.args[mi]) || is_opt_struct_slice_arg(f.args[mi]) {
                     let sname = struct_slice_type_name(f.args[mi].orig_size)
                     let sfs = f.args[mi].struct_fields
                     let isfx = if is_mut_vec_struct_arg(f.args[mi]) { "_in" } else { "" }
@@ -3369,6 +3490,11 @@ priv fn push_c_proto(mut out: std.bytes.Bytes, f: BridgeFn) {
                 out.push_str("_ptr, size_t x")
                 out.push_u64(j)
                 out.push_str("_len")
+            } else if is_opt_struct_slice_arg(f.args[j]) {
+                out.push_str("uint8_t x${j}_has")
+                for fi in 0..f.args[j].struct_fields.len() {
+                    out.push_str(", const ${abi_to_c_type(f.args[j].struct_fields[fi].ty)} *x${j}_f${fi}_ptr, size_t x${j}_f${fi}_len")
+                }
             } else if is_opt_struct_arg(f.args[j]) {
                 out.push_str("uint8_t x${j}_has")
                 for fi in 0..f.args[j].struct_fields.len() {
@@ -3639,6 +3765,28 @@ priv fn gen_bindings_rs(fns: Vec<BridgeFn>, batch_fns: Vec<str>) -> str {
                 }
                 externs.push_str("x${j}_in: *const ${elem}, x${j}_in_len: usize, x${j}_out: *mut ${elem}, x${j}_out_len: usize, x${j}_out_n: *mut u64, x${j}_out_n_len: usize")
                 call_args.push_str("x${j}.as_ptr(), x${j}.len(), x${j}_out.as_mut_ptr(), x${j}_out.len(), x${j}_out_len.as_mut_ptr(), 1")
+                continue
+            }
+            if is_opt_struct_slice_arg(f.args[j]) {
+                let sfs = f.args[j].struct_fields
+                externs.push_str("x${j}_has: u8")
+                wrappers.push_str("x${j}: Option<")
+                if sfs.len() > 1 { wrappers.push_byte('(') }
+                for fi in 0..sfs.len() {
+                    if fi > 0 { wrappers.push_str(", ") }
+                    wrappers.push_str("&[${sfs[fi].ty}]")
+                    externs.push_str(", x${j}_f${fi}: *const ${sfs[fi].ty}, x${j}_f${fi}_len: usize")
+                }
+                if sfs.len() > 1 { wrappers.push_byte(')') }
+                wrappers.push_byte('>')
+                call_args.push_str("(if x${j}.is_some() { 1u8 } else { 0u8 })")
+                for fi in 0..sfs.len() {
+                    if sfs.len() == 1 {
+                        call_args.push_str(", x${j}.unwrap_or(&[]).as_ptr(), x${j}.unwrap_or(&[]).len()")
+                    } else {
+                        call_args.push_str(", x${j}.map(|_t| _t.${fi}).unwrap_or(&[]).as_ptr(), x${j}.map(|_t| _t.${fi}).unwrap_or(&[]).len()")
+                    }
+                }
                 continue
             }
             if is_opt_struct_arg(f.args[j]) {
@@ -4411,6 +4559,22 @@ priv fn gen_bindings_py(fns: Vec<BridgeFn>) -> str {
                 pcall.push_str("*_bytes(x${j}, False), _mv_out_${j}, 1024, _mv_len_${j}, 1")
                 continue
             }
+            if is_opt_struct_slice_arg(f.args[j]) {
+                let sfs = f.args[j].struct_fields
+                methods.push_str(", x${j}")
+                init.push_str("c.c_uint8")
+                pcall.push_str("0 if x${j} is None else 1")
+                for fi in 0..sfs.len() {
+                    let ct = abi_to_ctypes(sfs[fi].ty)
+                    init.push_str(", c.POINTER(c.${ct}), c.c_size_t")
+                    if sfs.len() == 1 {
+                        pcall.push_str(", *_bytes([] if x${j} is None else x${j}, False)")
+                    } else {
+                        pcall.push_str(", *_bytes([] if x${j} is None else x${j}[${fi}], False)")
+                    }
+                }
+                continue
+            }
             if is_opt_struct_arg(f.args[j]) {
                 let sfs = f.args[j].struct_fields
                 methods.push_str(", x${j}")
@@ -5055,7 +5219,7 @@ priv fn gen_bindings_go(fns: Vec<BridgeFn>) -> str {
             has_res_str = true
         }
         for j in 0..fns[i].args.len() {
-            if is_abi_slice(fns[i].args[j].ty) || is_struct_slice_arg(fns[i].args[j]) {
+            if is_abi_slice(fns[i].args[j].ty) || is_struct_slice_arg(fns[i].args[j]) || is_opt_struct_slice_arg(fns[i].args[j]) {
                 has_slices = true
             }
         }
@@ -5120,6 +5284,19 @@ priv fn gen_bindings_go(fns: Vec<BridgeFn>) -> str {
                 let gty = abi_to_go_type(abi_slice_elem(ty))
                 out.push_str("${x} *[]${gty}")
                 call.push_str("ptr(_mvIn${j}), C.size_t(len(_mvIn${j})), &_mvOut${j}[0], 1024, &_mvLen${j}, 1")
+                continue
+            }
+            if is_opt_struct_slice_arg(f.args[j]) {
+                let sfs = f.args[j].struct_fields
+                out.push_str("${x}_has bool")
+                call.push_str("func() C.uint8_t { if ${x}_has { return 1 }; return 0 }()")
+                for fi in 0..sfs.len() {
+                    let ft = sfs[fi].ty
+                    let gty = abi_to_go_type(ft)
+                    let gcty = abi_to_go_ctype(ft)
+                    out.push_str(", ${x}_f${fi} []${gty}")
+                    call.push_str(", func() *C.${gcty} { if len(${x}_f${fi})==0 { return new(C.${gcty}) }; return (*C.${gcty})(unsafe.Pointer(&${x}_f${fi}[0])) }(), C.size_t(len(${x}_f${fi}))")
+                }
                 continue
             }
             if is_opt_struct_arg(f.args[j]) {
@@ -5722,6 +5899,23 @@ priv fn gen_node_addon_c(fns: Vec<BridgeFn>) -> str {
                 let mcty = abi_to_go_ctype(abi_slice_elem(ty))
                 out.push_str("    void *x${j}_in = NULL; size_t x${j}_in_l = 0; bool _ok${j} = false; uint8_t _dm${j} = 0;\n    CHECK(napi_is_buffer(env,args[${j}],&_ok${j})==napi_ok && _ok${j});\n    CHECK(napi_get_buffer_info(env,args[${j}],&x${j}_in,&x${j}_in_l)==napi_ok);\n    if (!x${j}_in_l) x${j}_in = &_dm${j};\n    ${mcty} x${j}_out[1024]; uint64_t x${j}_out_l = 0;\n")
                 call.push_str("x${j}_in, x${j}_in_l, x${j}_out, 1024, &x${j}_out_l, 1")
+                continue
+            }
+            if is_opt_struct_slice_arg(f.args[j]) {
+                let sfs = f.args[j].struct_fields
+                out.push_str("    uint8_t x${j}_has = 0; uint32_t x${j}_n = 0;\n")
+                call.push_str("x${j}_has")
+                for fi in 0..sfs.len() {
+                    out.push_str("    ${abi_to_go_ctype(sfs[fi].ty)} x${j}_f${fi}[1024];\n")
+                    call.push_str(", x${j}_f${fi}, x${j}_n")
+                }
+                out.push_str("    napi_valuetype vt${j};\n    CHECK(napi_typeof(env,args[${j}],&vt${j})==napi_ok);\n    if (vt${j}!=napi_null && vt${j}!=napi_undefined) {\n        x${j}_has = 1;\n        CHECK(napi_get_array_length(env,args[${j}],&x${j}_n)==napi_ok);\n        if (x${j}_n>1024) x${j}_n=1024;\n        for (uint32_t _si=0;_si<x${j}_n;_si++) {\n            napi_value _el; CHECK(napi_get_element(env,args[${j}],_si,&_el)==napi_ok);\n")
+                for fi in 0..sfs.len() {
+                    out.push_str("            { napi_value _fv; CHECK(napi_get_named_property(env,_el,\"${sfs[fi].name}\",&_fv)==napi_ok);\n")
+                    push_napi_read_scalar(mut out, sfs[fi].ty, "_fv", "x${j}_f${fi}[_si]")
+                    out.push_str("            }\n")
+                }
+                out.push_str("        }\n    }\n")
                 continue
             }
             if is_opt_struct_arg(f.args[j]) {
@@ -6437,7 +6631,11 @@ priv fn gen_node_dts(fns: Vec<BridgeFn>) -> str {
             out.push_byte('x')
             out.push_u64(j)
             out.push_str(": ")
-            if is_opt_struct_arg(f.args[j]) {
+            if is_opt_struct_slice_arg(f.args[j]) {
+                out.push_str("Array<")
+                push_dts_struct_type(mut out, f.args[j].struct_fields)
+                out.push_str("> | null")
+            } else if is_opt_struct_arg(f.args[j]) {
                 push_dts_struct_type(mut out, f.args[j].struct_fields)
                 out.push_str(" | null")
             } else if is_mut_vec_struct_arg(f.args[j]) {
@@ -6734,6 +6932,9 @@ pub fn build_bridge_dir(
             for aj in 0..pf.args.len() {
                 if pf.args[aj].orig_size == "mut_arr:0" && exports_text.contains("x${aj}_out_len:") {
                     pf.args[aj].orig_size = "mut_vec"
+                } else if pf.args[aj].orig_size.starts_with("mut_vec_struct:") && !exports_text.contains("x${aj}_out_len:") {
+                    let sn = struct_slice_type_name(pf.args[aj].orig_size)
+                    pf.args[aj].orig_size = "mut_slice_struct:${sn}"
                 }
             }
             fns.push(move pf)
