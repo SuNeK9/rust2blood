@@ -14,6 +14,7 @@ pub struct WorkspaceOptions {
     pub count: u64 = 32
     pub seed: u64 = 42
     pub emit_tests: bool = true
+    pub lib_only: bool = false
     pub emit_docs: bool = true
     pub strict: bool = false
     pub jobs: u64 = 0
@@ -1432,6 +1433,19 @@ pub fn ws_discover_rs_files_ex(input_path: str, disabled: Set<str>) -> (str, Vec
 pub fn ws_discover_rs_files(input_path: str) -> (str, Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let empty = Set.new<str>()
     ws_discover_rs_files_ex(input_path, empty)?
+}
+
+priv fn is_bin_rs_file(rel: str) -> bool {
+    rel == "main.rs" || rel.starts_with("bin/") || rel.starts_with("src/bin/") || rel.ends_with("/main.rs")
+}
+
+priv fn ws_has_lib_rs(rels: Vec<str>) -> bool {
+    for i in 0..rels.len() {
+        if rels[i] == "lib.rs" || rels[i].ends_with("/lib.rs") {
+            return true
+        }
+    }
+    false
 }
 
 priv fn is_test_rs_file(rel: str) -> bool {
@@ -4568,9 +4582,13 @@ priv fn run_single_crate_into(
     let sc_trait_keys: Vec<str> = []
     let sc_fn_ret_seen = Set.new<str>()
     let sc_fn_ret_types: Vec<str> = []
+    let sc_has_lib = ws_has_lib_rs(rel_files)
     for ri in 0..rel_files.len() {
         let rel = rel_files[ri]
         if !opts.emit_tests && is_test_rs_file(rel) {
+            continue
+        }
+        if opts.lib_only && sc_has_lib && is_bin_rs_file(rel) {
             continue
         }
         let abs = std.path.join(src_root, rel)
@@ -5093,10 +5111,14 @@ pub fn run_workspace(
                     }
                 }
             }
+            let m_has_lib = ws_has_lib_rs(mrels)
             let fcount: u64 = 0
             for fi in 0..mrels.len() {
                 let rel = mrels[fi]
                 if !opts.emit_tests && is_test_rs_file(rel) {
+                    continue
+                }
+                if opts.lib_only && m_has_lib && is_bin_rs_file(rel) {
                     continue
                 }
                 let raw_fsrc = std.sys.Fs.read_text(std.path.join(msrc_root, rel))?

@@ -3144,3 +3144,26 @@ test "wave 47b workspace json check_ok false when --check not run" {
         assert js.contains("\"verify_ok\": false")
     }
 }
+
+test "wave 48b cli --lib flag skips main and bin targets when lib exists" {
+    let parsed = parse_cli_args(["workspace", "in", "out", "--lib", "--no-tests"])
+    assert parsed.error.is_empty()
+    assert parsed.lib_only
+    assert parsed.no_tests
+
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave48b_lib_only"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all("${base}/src/bin") catch { _ => {} }
+        std.sys.write_text("${base}/Cargo.toml", "[package]\nname = \"libbin\"\nedition = \"2021\"\n") catch { _ => {} }
+        std.sys.write_text("${base}/src/lib.rs", "pub fn answer() -> i32 { 42 }\n") catch { _ => {} }
+        std.sys.write_text("${base}/src/main.rs", "fn main() { let _ = missing_bin_helper(); }\n") catch { _ => {} }
+        std.sys.write_text("${base}/src/bin/repl.rs", "fn main() { let _ = missing_repl(); }\n") catch { _ => {} }
+        let rep = run_workspace(base, out_dir.clone(), WorkspaceOptions { lib_only: true, check: true }) catch { _ => { assert false; return } }
+        assert rep.check_ran
+        assert rep.check_ok
+        assert rep.total_files == 1
+        assert !(std.sys.Fs.exists("${out_dir}/src/main.blood") catch { _ => false })
+        assert !(std.sys.Fs.exists("${out_dir}/src/bin_repl.blood") catch { _ => false })
+    }
+}

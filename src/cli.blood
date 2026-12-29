@@ -19,6 +19,7 @@ pub struct CliArgs {
     pub json: bool = false
     pub strict: bool = false
     pub no_tests: bool = false
+    pub lib_only: bool = false
     pub no_docs: bool = false
     pub count: u64 = 32
     pub seed: u64 = 42
@@ -113,6 +114,8 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs {
             parsed.strict = true
         } else if a == "--no-tests" {
             parsed.no_tests = true
+        } else if a == "--lib" {
+            parsed.lib_only = true
         } else if a == "--no-docs" {
             parsed.no_docs = true
         } else if a == "--namespace" {
@@ -469,6 +472,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.sys.Threads } {
             count: cfg.count,
             seed: cfg.seed,
             emit_tests: !cfg.no_tests,
+            lib_only: cfg.lib_only,
             emit_docs: !cfg.no_docs,
             strict: cfg.strict,
             jobs: cfg.jobs,
