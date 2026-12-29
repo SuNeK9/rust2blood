@@ -2369,16 +2369,18 @@ test "wave 19c target_feature cfg gating and sibling path override discovery" {
 
 test "wave 22c cross-file tuple struct constructor rewrite" {
     let tmap = Map.new<str, u64>()
-    let decl_code = "pub struct WidthInfo {\n    priv f0: u16\n}\npub struct Pair {\n    pub f0: u8\n    pub f1: u8\n}\npub struct Named {\n    pub x: u16\n}\n"
+    let decl_code = "pub struct WidthInfo {\n    priv f0: u16\n}\npub struct Pair {\n    pub f0: u8\n    pub f1: u8\n}\npub struct SecretInput<T> {\n    priv f0: T\n}\npub struct Named {\n    pub x: u16\n}\n"
     ws_collect_tuple_structs(decl_code, mut tmap)
     assert tmap.contains("WidthInfo")
     assert tmap.contains("Pair")
+    assert tmap.contains("SecretInput")
     assert !tmap.contains("Named")
-    let use_code = "pub const W: WidthInfo = WidthInfo(0)\npub const P: Pair = Pair(1, 2)\npub fn mk(x: u16) -> WidthInfo { WidthInfo(x | 3) }\n// WidthInfo(99)\n"
+    let use_code = "pub const W: WidthInfo = WidthInfo(0)\npub const P: Pair = Pair(1, 2)\npub fn mk(x: u16) -> WidthInfo { WidthInfo(x | 3) }\npub fn si(v: Vec<u8>) -> SecretInput<Vec<u8>> { SecretInput<Vec<u8>>(v) }\n// WidthInfo(99)\n"
     let rw = ws_rewrite_tuple_struct_ctors(use_code, tmap)
     assert rw.contains("WidthInfo { f0: 0 }")
     assert rw.contains("Pair { f0: 1, f1: 2 }")
     assert rw.contains("WidthInfo { f0: x | 3 }")
+    assert rw.contains("SecretInput<Vec<u8>> { f0: v }")
     assert rw.contains("// WidthInfo(99)")
 
     provide { std.sys.Host, std.sys.Threads.Live } {

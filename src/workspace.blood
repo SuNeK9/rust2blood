@@ -1729,7 +1729,7 @@ pub fn ws_collect_tuple_structs(code: str, mut tuple_map: Map<str, u64>) {
         }
         let after_v: view str = trim[pfx.len()..trim.len()]
         let after = after_v.trim()
-        if !after.ends_with("{") || after.contains("<") {
+        if !after.ends_with("{") {
             i += 1
             continue
         }
@@ -1853,11 +1853,29 @@ pub fn ws_rewrite_tuple_struct_ctors(code: str, tuple_map: Map<str, u64>) -> str
             }
             let tok_v: view str = code[start..i]
             let tok = tok_v.to_owned()
-            if prev_ok && i < n && code.byte(i) == '(' {
+            let targs = ""
+            let paren_pos = i
+            if prev_ok && i < n && code.byte(i) == '<' && tuple_map.contains(tok) {
+                let ad: i64 = 1
+                let ak = i + 1
+                while ak < n && ad > 0 {
+                    let ac = code.byte(ak)
+                    if ac == '<' { ad += 1 }
+                    else if ac == '>' { ad -= 1 }
+                    else if ac == ';' || ac == '\n' { break }
+                    ak += 1
+                }
+                if ad == 0 && ak < n && code.byte(ak) == '(' {
+                    let tv: view str = code[i..ak]
+                    targs = tv.to_owned()
+                    paren_pos = ak
+                }
+            }
+            if prev_ok && paren_pos < n && code.byte(paren_pos) == '(' {
                 if tuple_map.get_view(tok) is .Some(arity) {
                     // Find matching ')' and split top-level args on ','.
                     let depth: i64 = 1
-                    let k = i + 1
+                    let k = paren_pos + 1
                     let arg_start = k
                     let args: Vec<str> = []
                     let s2 = false
@@ -1903,6 +1921,7 @@ pub fn ws_rewrite_tuple_struct_ctors(code: str, tuple_map: Map<str, u64>) -> str
                     }
                     if depth == 0 && args.len() == arity {
                         out.push_str(tok)
+                        out.push_str(targs)
                         out.push_str(" { ")
                         for ai in 0..args.len() {
                             if ai > 0 { out.push_str(", ") }
