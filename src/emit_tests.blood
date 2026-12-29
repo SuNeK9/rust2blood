@@ -4469,3 +4469,34 @@ test "emit and e2e blood check wave 10b size_of_val endian to_le_be ilog10 ilog2
         check_emitted_pkg("wave10b_size_endian_ilog_let_arr", src)?
     }
 }
+
+test "emit and e2e blood check wave 11a cast unsigned_abs wrapping_neg redundant to_u64 and slice assign" {
+    let src = """
+    pub fn ptr_cast(xs: &[u8]) -> &[u8] {
+        xs.as_ptr().cast()
+    }
+
+    pub fn abs_u(a: i8, b: i32, c: i64) -> (u8, u32, u64) {
+        (a.unsigned_abs(), b.unsigned_abs(), c.unsigned_abs())
+    }
+
+    pub fn mask_neg(a: u32, b: u32, i: u32) -> u32 {
+        b & ((a >> (31 - i)) & 1).wrapping_neg()
+    }
+
+    pub fn idx_u64(tbl: &[u32], i: u64) -> u32 {
+        tbl[(i & 0x1F) as usize]
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("std.u8.wrapping_neg(")
+    assert out.code.contains("std.u32.wrapping_neg(")
+    assert out.code.contains("std.u64.wrapping_neg(")
+    assert !out.code.contains("0x1F).to_u64()")
+    assert !out.code.contains("0x1F)).to_u64()")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave11a_cast_uabs_wneg_idx", src)?
+    }
+}

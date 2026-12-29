@@ -1862,6 +1862,28 @@ priv fn place_contains_call(ast: Ast, expr_id: u32) -> bool {
 }
 
 priv fn emit_binary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: BinOp, lhs: u32, rhs: u32) {
+    if op is .Assign && lhs != NO_ID && lhs.to_u64() < ast.exprs.len() && rhs != NO_ID && rhs.to_u64() < ast.exprs.len() {
+        let lty = infer_expr_type(ast, sema, ctx.locals, lhs)
+        if lty.starts_with("[") && !lty.contains(";") {
+            let r_un = unwrap_parens_id(ast, rhs)
+            if r_un != NO_ID && r_un.to_u64() < ast.exprs.len() {
+                let is_ref_slice = match ast.exprs[r_un.to_u64()].kind {
+                    .Unary { op: uop, operand: uo } if uop is .Ref || uop is .RefMut => {
+                        uo != NO_ID && uo.to_u64() < ast.exprs.len() && ast.exprs[uo.to_u64()].kind is .Index { .. }
+                    }
+                    .Index { .. } => true
+                    _ => false
+                }
+                if is_ref_slice {
+                    emit_expr(mut ctx, ast, sema, lhs)
+                    ctx.out.push_str(" = ")
+                    emit_expr(mut ctx, ast, sema, rhs)
+                    ctx.out.push_str(".to_vec()")
+                    return
+                }
+            }
+        }
+    }
     // Lower `_ = expr` to `let _ = expr` (Blood rejects bare `_ = expr`)
     if op is .Assign && lhs != NO_ID && lhs.to_u64() < ast.exprs.len() {
         if ast.exprs[lhs.to_u64()].kind is .Path { path, turbofish: _ } && span_str(ast.src, path) == "_" {
@@ -1981,6 +2003,10 @@ priv fn emit_cast(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32, ty
                 return
             }
         }
+    }
+    if target_ty == "u64" && src_ty == "u64" {
+        emit_expr(mut ctx, ast, sema, expr_id)
+        return
     }
     if src_ty == "bool" && is_numeric_blood_type(target_ty) {
         ctx.out.push_str("(if ")
@@ -4246,9 +4272,62 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                 return
             }
         }
-        "as_mut_ptr" | "as_ptr" => {
+        "as_mut_ptr" | "as_ptr" | "cast" => {
             if args.len == 0 {
                 emit_expr(mut ctx, ast, sema, receiver)
+                return
+            }
+        }
+        "unsigned_abs" => {
+            if args.len == 0 {
+                let rty = infer_expr_type(ast, sema, ctx.locals, receiver)
+                let uty = match rty {
+                    "i8" => "u8"
+                    "i16" => "u16"
+                    "i32" => "u32"
+                    _ => "u64"
+                }
+                let ua = ctx.fresh_tmp("ua")
+                ctx.out.push_str("({ let ")
+                ctx.out.push_str(ua)
+                ctx.out.push_str(" = ")
+                emit_expr(mut ctx, ast, sema, receiver)
+                ctx.out.push_str("; if ")
+                ctx.out.push_str(ua)
+                ctx.out.push_str(" < 0 { std.")
+                ctx.out.push_str(uty)
+                ctx.out.push_str(".wrapping_neg((")
+                ctx.out.push_str(ua)
+                ctx.out.push_str(").to_")
+                ctx.out.push_str(uty)
+                ctx.out.push_str("()) } else { (")
+                ctx.out.push_str(ua)
+                ctx.out.push_str(").to_")
+                ctx.out.push_str(uty)
+                ctx.out.push_str("() } })")
+                return
+            }
+        }
+        "wrapping_neg" => {
+            if args.len == 0 {
+                let recv_ty = infer_expr_type(ast, sema, ctx.locals, receiver)
+                let eff_ty = if recv_ty == "u8" || recv_ty == "u16" || recv_ty == "u32" || recv_ty == "u64" {
+                    recv_ty
+                } else if ctx.current_fn_ret == "u8" || ctx.current_fn_ret == "u16" || ctx.current_fn_ret == "u32" || ctx.current_fn_ret == "u64" {
+                    ctx.current_fn_ret.clone()
+                } else {
+                    "u32"
+                }
+                ctx.out.push_str("std.")
+                ctx.out.push_str(eff_ty)
+                ctx.out.push_str(".wrapping_neg(")
+                emit_expr(mut ctx, ast, sema, receiver)
+                if recv_ty != eff_ty {
+                    ctx.out.push_str(".to_")
+                    ctx.out.push_str(eff_ty)
+                    ctx.out.push_str("()")
+                }
+                ctx.out.push_byte(')')
                 return
             }
         }
