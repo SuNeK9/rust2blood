@@ -2733,11 +2733,36 @@ priv fn emit_path(mut ctx: EmitCtx, sema: SemaResult, raw: str) {
 priv fn emit_unary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: UnOp, operand: u32) {
     match op {
         .Neg => {
-            ctx.out.push_byte('-')
-            emit_expr(mut ctx, ast, sema, operand)
+            let neg_ty = infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, operand)
+            let neg_u = unwrap_parens_id(ast, operand)
+            if neg_ty.is_empty() && neg_u != NO_ID && neg_u.to_u64() < ast.exprs.len() {
+                if ast.exprs[neg_u.to_u64()].kind is .MethodCall { receiver: nr, method: nm, .. } {
+                    let nr_ty = strip_generic_args(infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, nr))
+                    if !nr_ty.is_empty() && sema.method_sigs.get_view("${nr_ty}.${span_str(ast.src, nm)}") is .Some(msig_n) {
+                        neg_ty = msig_n.ret_type.clone()
+                    }
+                }
+            }
+            if neg_ty == "u8" || neg_ty == "u16" || neg_ty == "u32" || neg_ty == "u64" {
+                ctx.out.push_str("std.")
+                ctx.out.push_str(neg_ty)
+                ctx.out.push_str(".wrapping_neg(")
+                emit_expr(mut ctx, ast, sema, operand)
+                ctx.out.push_byte(')')
+            } else {
+                ctx.out.push_byte('-')
+                emit_expr(mut ctx, ast, sema, operand)
+            }
         }
         .Not => {
-            let oty = infer_expr_type(ast, sema, ctx.locals, operand)
+            let oty = infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, operand)
+            let oty_b = strip_generic_args(oty)
+            if !oty_b.is_empty() && oty_b != "bool" && !is_int_blood_type(oty_b) && sema.method_sigs.contains_str("${oty_b}.not") {
+                ctx.out.push_byte('(')
+                emit_expr(mut ctx, ast, sema, operand)
+                ctx.out.push_str(").not()")
+                return
+            }
             if oty.is_empty() && operand != NO_ID && operand.to_u64() < ast.exprs.len() {
                 match ast.exprs[operand.to_u64()].kind {
                     .Call { callee: nc, args: _ } => {
@@ -3076,6 +3101,17 @@ priv fn emit_cast(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32, ty
         let ek = ast.exprs[expr_id.to_u64()].kind
         if (target_ty == "u32" && ek is .CharLit { .. }) || (target_ty == "u8" && ek is .ByteLit { .. }) {
             emit_expr(mut ctx, ast, sema, expr_id)
+            return
+        }
+        if is_int_blood_type(target_ty) && is_untyped_int_expr(ast, expr_id) {
+            emit_expr(mut ctx, ast, sema, expr_id)
+            ctx.out.push_str(target_ty)
+            return
+        }
+        if (src_ty == "Ordering" || src_ty == "std.Ordering") && target_ty == "i8" {
+            ctx.out.push_str("(match ")
+            emit_expr(mut ctx, ast, sema, expr_id)
+            ctx.out.push_str(" { Ordering.Less => -1i8, Ordering.Equal => 0i8, Ordering.Greater => 1i8 })")
             return
         }
     }
@@ -3970,7 +4006,9 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
             return
         }
         "mem::size_of" | "std::mem::size_of" | "core::mem::size_of" | "size_of"
-        | "mem::align_of" | "std::mem::align_of" | "core::mem::align_of" | "align_of" => {
+        | "::core::mem::size_of" | "::std::mem::size_of"
+        | "mem::align_of" | "std::mem::align_of" | "core::mem::align_of" | "align_of"
+        | "::core::mem::align_of" | "::std::mem::align_of" => {
             let is_size = raw_callee.ends_with("size_of")
             let is_bare = raw_callee == "size_of" || raw_callee == "align_of"
             if !is_bare || !sema.fn_sigs.contains_str(raw_callee) {

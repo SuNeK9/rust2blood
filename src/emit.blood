@@ -1933,6 +1933,22 @@ pub fn emit_struct_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, s_id: u32)
             }
         }
     }
+    let has_array_default = false
+    if derive_default {
+        for fi_a in 0..st.fields.len {
+            let fidx_a = (st.fields.start + fi_a).to_u64()
+            if fidx_a < ast.id_pool.len() {
+                let fid_a = ast.id_pool[fidx_a]
+                if fid_a.to_u64() < ast.fields.len() && ast.fields[fid_a.to_u64()].ty != NO_ID && ast.fields[fid_a.to_u64()].ty.to_u64() < ast.tys.len() {
+                    if ast.tys[ast.fields[fid_a.to_u64()].ty.to_u64()].kind is .Array { .. } {
+                        has_array_default = true
+                        derive_default = false
+                        break
+                    }
+                }
+            }
+        }
+    }
     emit_derive_attr(mut ctx, derive_copy, derive_eq, derive_hash, derive_default, derive_ord, derive_show)
     ctx.write_indent()
     emit_vis(mut ctx, st.vis)
@@ -1997,6 +2013,51 @@ pub fn emit_struct_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, s_id: u32)
     }
     ctx.indent -= 1
     ctx.out.push_str("}\n\n")
+    if has_array_default && st.generics.len == 0 {
+        ctx.write_indent()
+        ctx.out.push_str("impl std.Default for ")
+        ctx.out.push_str(bname)
+        ctx.out.push_str(" {\n")
+        ctx.indent += 1
+        ctx.write_indent()
+        ctx.out.push_str("fn default() -> ")
+        ctx.out.push_str(bname)
+        ctx.out.push_str(" {\n")
+        ctx.indent += 1
+        ctx.write_indent()
+        ctx.out.push_str(bname)
+        ctx.out.push_str(" { ")
+        for fi_d in 0..st.fields.len {
+            if fi_d > 0 { ctx.out.push_str(", ") }
+            let fidx_d = (st.fields.start + fi_d).to_u64()
+            if fidx_d >= ast.id_pool.len() { continue }
+            let fid_d = ast.id_pool[fidx_d]
+            if fid_d.to_u64() >= ast.fields.len() { continue }
+            let fd = ast.fields[fid_d.to_u64()]
+            let fnm_d = if !st.is_tuple { escape_blood_ident(span_str(ast.src, fd.name)) } else { "f${fi_d}" }
+            ctx.out.push_str(fnm_d)
+            ctx.out.push_str(": ")
+            if fd.ty != NO_ID && fd.ty.to_u64() < ast.tys.len() && ast.tys[fd.ty.to_u64()].kind is .Array { elem: ae_d, len_expr: al_d } {
+                let aet_d = map_rust_type(ast, sema, ae_d)
+                let al_s = if al_d != NO_ID && al_d.to_u64() < ast.exprs.len() { span_str(ast.src, ast.exprs[al_d.to_u64()].span).trim() } else { "0" }
+                ctx.out.push_str("Vec.filled(")
+                ctx.out.push_str(al_s)
+                ctx.out.push_str(", ")
+                ctx.out.push_str(default_expr_for_blood_type(aet_d))
+                ctx.out.push_byte(')')
+            } else {
+                let ft_d = map_rust_type(ast, sema, fd.ty)
+                ctx.out.push_str(default_expr_for_blood_type(ft_d))
+            }
+        }
+        ctx.out.push_str(" }\n")
+        ctx.indent -= 1
+        ctx.write_indent()
+        ctx.out.push_str("}\n")
+        ctx.indent -= 1
+        ctx.write_indent()
+        ctx.out.push_str("}\n\n")
+    }
 }
 
 pub fn emit_enum_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, e_id: u32) {

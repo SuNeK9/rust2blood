@@ -6678,3 +6678,57 @@ test "emit and e2e blood test wave 54a from_str_radix try map_err write mut fiel
         check_emitted_pkg("wave54a_radix_try_wb_multibound", src)?
     }
 }
+
+test "emit and e2e blood test wave 55a array default wrapping_neg ordering cast and choice not" {
+    let src = """
+    use std::cmp;
+
+    #[derive(Default, Clone, PartialEq, Eq)]
+    pub struct State5 {
+        pub words: [u32; 5],
+    }
+
+    #[derive(Copy, Clone)]
+    pub struct Flag(u8);
+    impl Flag {
+        pub fn unwrap_u8(&self) -> u8 { self.0 }
+        pub fn not_flag(self) -> Flag { Flag(1 - self.0) }
+    }
+
+    pub fn mask_of(c: Flag) -> u8 {
+        -(c.unwrap_u8())
+    }
+
+    pub fn ord_i8(o: cmp::Ordering) -> i8 {
+        o as i8
+    }
+
+    pub fn lit_cast() -> u8 {
+        1 as u8
+    }
+
+    #[test]
+    fn t_wave55a() {
+        let mut st: State5 = Default::default();
+        st.words[0] = 42;
+        assert_eq!(st.words.len(), 5);
+        assert_eq!(st.words[0], 42);
+        assert_eq!(mask_of(Flag(1)), 0xFF);
+        assert_eq!(mask_of(Flag(0)), 0x00);
+        assert_eq!(ord_i8(cmp::Ordering::Less), -1i8);
+        assert_eq!(ord_i8(cmp::Ordering::Equal), 0i8);
+        assert_eq!(ord_i8(cmp::Ordering::Greater), 1i8);
+        assert_eq!(lit_cast(), 1u8);
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("impl std.Default for State5")
+    assert out.code.contains("Vec.filled(5, 0)")
+    assert out.code.contains("std.u8.wrapping_neg(")
+    assert out.code.contains("Ordering.Less => -1i8")
+    assert out.code.contains("1u8")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave55a_array_default_subtle", src)?
+    }
+}
