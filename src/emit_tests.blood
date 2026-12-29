@@ -6406,3 +6406,48 @@ test "emit wave 50a find map option insert some none and where default bound" {
     assert out.code.contains("d.insert(0, Option.None)")
     assert out.code.contains("d.insert(1, Option.Some((0, 2)))")
 }
+
+test "emit wave 51a ord eq hash impl fn where merge pop_first and map index for" {
+    let src = """
+    use std::collections::{BTreeMap, BTreeSet};
+
+    pub struct T<K, V> {
+        pub m: BTreeMap<K, V>,
+    }
+
+    impl<K, V> T<K, V>
+    where
+        K: Default + Eq + Hash,
+        V: Default,
+    {
+        pub fn ins(&mut self, k: K, v: V)
+        where
+            K: Eq + Hash,
+        {
+            self.m.insert(k, v);
+        }
+    }
+
+    pub fn add_edge<V: Ord + Copy, E: Ord>(g: &mut BTreeMap<V, BTreeMap<V, E>>, u: V, v: V, w: E) {
+        g.entry(u).or_default().insert(v, w);
+    }
+
+    pub fn pop_min(s: &mut BTreeSet<u64>) -> Option<u64> {
+        s.pop_first()
+    }
+
+    pub fn iter_adj(g: &BTreeMap<u64, BTreeMap<u64, u64>>, u: u64) -> u64 {
+        let mut sum = 0u64;
+        for (k, w) in &g[&u] {
+            sum += k + w;
+        }
+        sum
+    }
+    """
+    let out = transpile_source(src, TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("T.ins<K: Default + Eq + Hash, V: Default>")
+    assert out.code.contains("add_edge<V: Ord + Eq + Hash + Copy")
+    assert out.code.contains(".items_view()")
+    assert out.code.contains(".get_view(")
+}

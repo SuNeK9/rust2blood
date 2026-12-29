@@ -3793,6 +3793,16 @@ priv fn emit_merged_generics(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, owner
                 if (bt == "Default" || is_clean_blood_trait_bound(bt)) && !seen_vp.contains(bt) {
                     let _ = seen_vp.insert(bt.clone())
                     valid_parts.push(bt.clone())
+                    if bt == "Ord" && ctx.current_fn_body != NO_ID && expr_uses_ordered_map(ast, ctx.current_fn_body) {
+                        if !seen_vp.contains("Eq") {
+                            let _ = seen_vp.insert("Eq")
+                            valid_parts.push("Eq")
+                        }
+                        if !seen_vp.contains("Hash") {
+                            let _ = seen_vp.insert("Hash")
+                            valid_parts.push("Hash")
+                        }
+                    }
                     let bbase = strip_generic_args(bt)
                     if ctx.trait_supers_map.get_view(bbase) is .Some(slist) {
                         for si in 0..slist.len() {
@@ -4128,6 +4138,11 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     for (wk, wv) in ctx.impl_where_bounds.entries() {
         if !pre_where.contains_str(wk) {
             pre_where.insert(wk.clone(), wv.clone())
+        } else if pre_where.get_view(wk) is .Some(cur_w) {
+            let merged_w = clean_blood_where_bounds("${wv} + ${cur_w}")
+            if !merged_w.is_empty() {
+                pre_where.insert(wk.clone(), merged_w)
+            }
         }
     }
     let granges: Vec<IdRange> = [owner_generics, fn_d.generics]
@@ -4290,6 +4305,11 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
         for (wk, wv) in ctx.impl_where_bounds.entries() {
             if !where_bounds.contains_str(wk) {
                 where_bounds.insert(wk.clone(), wv.clone())
+            } else if where_bounds.get_view(wk) is .Some(cur_w) {
+                let merged_w = clean_blood_where_bounds("${wv} + ${cur_w}")
+                if !merged_w.is_empty() {
+                    where_bounds.insert(wk.clone(), merged_w)
+                }
             }
         }
         emit_merged_generics(mut ctx, ast, sema, owner_ty, owner_generics, fn_d.generics, where_bounds)

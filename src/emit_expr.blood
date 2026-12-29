@@ -4791,6 +4791,16 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                                     if !pr.is_empty() { pname = pr }
                                 }
                             }
+                            let pr_clean = pname.trim()
+                            while pr_clean.starts_with("&") {
+                                let pv: view str = pr_clean[1..pr_clean.len()]
+                                pr_clean = pv.trim()
+                            }
+                            if pr_clean.starts_with("mut ") {
+                                let pv2: view str = pr_clean[4..pr_clean.len()]
+                                pr_clean = pv2.trim()
+                            }
+                            if !pr_clean.is_empty() { pname = pr_clean }
                             let saved_locals = clone_locals_map(ctx.locals)
                             if pname != "_" {
                                 if extract_generic_arg(rty, "Option<") is .Some(it) {
@@ -4844,6 +4854,16 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                                 }
                             }
                             let rm_e = ctx.fresh_tmp("rme")
+                            let pr_clean = pname.trim()
+                            while pr_clean.starts_with("&") {
+                                let pv: view str = pr_clean[1..pr_clean.len()]
+                                pr_clean = pv.trim()
+                            }
+                            if pr_clean.starts_with("mut ") {
+                                let pv2: view str = pr_clean[4..pr_clean.len()]
+                                pr_clean = pv2.trim()
+                            }
+                            if !pr_clean.is_empty() { pname = pr_clean }
                             let saved_locals = clone_locals_map(ctx.locals)
                             let rm_err_clone = false
                             if extract_two_generic_args(rty, "Result<") is .Some((ok_t, err_t)) {
@@ -5602,6 +5622,48 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
         "shrink_to_fit" => {
             if args.len == 0 {
                 ctx.out.push_str("()")
+                return
+            }
+        }
+        "pop_first" => {
+            if args.len == 0 {
+                let pfs = ctx.fresh_tmp("pf")
+                let pfv = ctx.fresh_tmp("pfv")
+                let pfm = ctx.fresh_tmp("pfm")
+                let pfx = ctx.fresh_tmp("pfx")
+                ctx.out.push_str("({ let ")
+                ctx.out.push_str(pfv)
+                ctx.out.push_str(" = ")
+                emit_expr(mut ctx, ast, sema, receiver)
+                ctx.out.push_str(".items_view(); if ")
+                ctx.out.push_str(pfv)
+                ctx.out.push_str(".len() > 0 { let ")
+                ctx.out.push_str(pfm)
+                ctx.out.push_str(" = ")
+                ctx.out.push_str(pfv)
+                ctx.out.push_str("[0]; for ")
+                ctx.out.push_str(pfx)
+                ctx.out.push_str(" in ")
+                ctx.out.push_str(pfv)
+                ctx.out.push_str(" { if ")
+                ctx.out.push_str(pfx)
+                ctx.out.push_str(" < ")
+                ctx.out.push_str(pfm)
+                ctx.out.push_str(" { ")
+                ctx.out.push_str(pfm)
+                ctx.out.push_str(" = ")
+                ctx.out.push_str(pfx)
+                ctx.out.push_str(" } }; let ")
+                ctx.out.push_str(pfs)
+                ctx.out.push_str(" = ")
+                ctx.out.push_str(pfm)
+                ctx.out.push_str("; ")
+                emit_expr(mut ctx, ast, sema, receiver)
+                ctx.out.push_str(".remove(")
+                ctx.out.push_str(pfs)
+                ctx.out.push_str("); Option.Some(")
+                ctx.out.push_str(pfs)
+                ctx.out.push_str(") } else { Option.None } })")
                 return
             }
         }
@@ -7929,6 +7991,26 @@ priv fn emit_for(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat: u32, iter: u
     }
     if iter.to_u64() < ast.exprs.len() {
         let ie = ast.exprs[iter.to_u64()]
+        let ie_u = unwrap_ref_and_parens(ast, iter)
+        if ie_u != NO_ID && ie_u.to_u64() < ast.exprs.len() && ast.exprs[ie_u.to_u64()].kind is .Index { target: fi_t, index: fi_i } {
+            let fity = infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, fi_t)
+            if fity.starts_with("Map<") || fity.starts_with("std.OrderedMap<") {
+                emit_expr(mut ctx, ast, sema, fi_t)
+                ctx.out.push_str(".get_view(")
+                emit_expr(mut ctx, ast, sema, fi_i)
+                ctx.out.push_str(") ?? ")
+                ctx.out.push_str(if fity.starts_with("std.OrderedMap<") { "std.OrderedMap.new()" } else { "Map.new()" })
+                ctx.out.push_str(" {\n")
+                ctx.indent += 1
+                let saved_l_fi = clone_locals_map(ctx.locals)
+                emit_block_contents(mut ctx, ast, sema, body)
+                ctx.locals = saved_l_fi
+                ctx.indent -= 1
+                ctx.write_indent()
+                ctx.out.push_byte('}')
+                return
+            }
+        }
         if ie.kind is .MethodCall { receiver, method, turbofish: _, args: _ } {
             let m = span_text(ast.src, method)
             if m == "iter" || m == "into_iter" || m == "iter_mut" {
@@ -9716,6 +9798,14 @@ pub fn infer_fn_local_numeric_types(mut ctx: EmitCtx, ast: Ast, sema: SemaResult
             ctx.inferred_local_types.insert(v.clone(), "f64")
         }
     }
+}
+
+pub fn expr_uses_ordered_map(ast: Ast, expr_id: u32) -> bool {
+    if expr_id == NO_ID || expr_id.to_u64() >= ast.exprs.len() { return false }
+    let sp = ast.exprs[expr_id.to_u64()].span
+    if sp.end <= sp.start { return false }
+    let txt = span_str(ast.src, sp)
+    txt.contains("entry(") || txt.contains("BTreeMap") || txt.contains("HashMap")
 }
 
 pub fn expr_moves_param_into_insert(ast: Ast, expr_id: u32, pname: str) -> bool {
