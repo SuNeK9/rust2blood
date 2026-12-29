@@ -1000,7 +1000,14 @@ priv fn emit_matches_macro(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, body_st
         }
         let parsed_pat = pat_parser.parse_pat()
         if pat_parser.ast.parse_errors.is_empty() && parsed_pat != NO_ID {
-            emit_pat(mut ctx, pat_parser.ast, sema, parsed_pat)
+            if pat_has_const(ctx, pat_parser.ast, sema, parsed_pat) {
+                let tmp = ctx.fresh_tmp("m")
+                ctx.out.push_str(tmp)
+                ctx.out.push_str(" if ")
+                emit_pat_guard_cond(mut ctx, pat_parser.ast, sema, tmp, parsed_pat, false)
+            } else {
+                emit_pat(mut ctx, pat_parser.ast, sema, parsed_pat)
+            }
         } else {
             let alts = split_top_level_or(pat_only)
             for i in 0..alts.len() {

@@ -2582,9 +2582,24 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         }
         "position" | "rposition" => ctx.push_line("let ${acc}: Option<u64> = .None")
         "fold" | "rfold" => {
+            let fold_ty = ""
+            if chain.term_args.len >= 2 && (chain.term_args.start + 1).to_u64() < ast.id_pool.len() {
+                let cb = ast.id_pool[(chain.term_args.start + 1).to_u64()]
+                if cb != NO_ID && cb.to_u64() < ast.exprs.len() {
+                    if ast.exprs[cb.to_u64()].kind is .Closure { is_move: _, params: _, ret_ty, body: _ } && ret_ty != NO_ID {
+                        let mapped = map_rust_type(ast, sema, ret_ty)
+                        if !mapped.is_empty() && !has_infer_placeholder(mapped) {
+                            fold_ty = mapped
+                        }
+                    }
+                }
+            }
             ctx.write_indent()
             ctx.out.push_str("let ")
             ctx.out.push_str(acc)
+            if !fold_ty.is_empty() {
+                ctx.out.push_str(": ${fold_ty}")
+            }
             ctx.out.push_str(" = ")
             if chain.term_args.len >= 1 && chain.term_args.start.to_u64() < ast.id_pool.len() {
                 emit_expr(mut ctx, ast, sema, ast.id_pool[chain.term_args.start.to_u64()])
@@ -4923,5 +4938,34 @@ test "iter wave23c rfold chars slice rev e2e" {
     assert(!out.code.contains(".rfold("))
     provide { std.sys.Host } {
         check_iter_e2e("wave23c_rfold", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave24 matches const pattern and rfold closure ret_ty e2e" {
+    let src = """
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    pub struct Info { pub v: u16 }
+    impl Info {
+        pub const A: Info = Info { v: 1 };
+        pub const B: Info = Info { v: 2 };
+    }
+
+    pub fn is_special(info: Info) -> bool {
+        matches!(info, Info::A | Info::B)
+    }
+
+    pub fn rfold_typed_tuple(s: &str, init: i64) -> i64 {
+        let (sum, _) = s.chars().rfold((0, init), |(acc, prev), c| -> (i64, i64) {
+            (acc + prev + c as i64, c as i64)
+        });
+        sum
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(!out.code.contains(".A |"))
+    assert(!out.code.contains(".B =>"))
+    assert(out.code.contains(": (i64, i64) = (0, init)"))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave24_matches_const_rfold_ty", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }
