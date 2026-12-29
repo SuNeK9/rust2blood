@@ -518,7 +518,7 @@ pub fn try_emit_iter_chain_typed(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, e
     if term == "collect" && term_turbofish.len == 1 && term_turbofish.start.to_u64() < ast.id_pool.len() {
         let tid = ast.id_pool[term_turbofish.start.to_u64()]
         let mapped = map_rust_type(ast, sema, tid)
-        if !mapped.is_empty() && mapped != "_" && !mapped.starts_with("Vec<") && !mapped.starts_with("Set<") && !mapped.starts_with("Map<") && mapped != "str" && mapped != "Vec" && mapped != "Set" && mapped != "Map" {
+        if !mapped.is_empty() && mapped != "_" && !mapped.starts_with("Vec<") && !mapped.starts_with("Set<") && !mapped.starts_with("Map<") && !mapped.starts_with("Option<Vec<") && !mapped.starts_with("Result<Vec<") && mapped != "str" && mapped != "Vec" && mapped != "Set" && mapped != "Map" {
             return false
         }
     }
@@ -4520,8 +4520,10 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
     let has_enum = false
     let enum_before_rev = false
     let has_take = false
+    let take_before_rev = false
     let take_expr = NO_ID
     let has_skip = false
+    let skip_before_rev = false
     let skip_expr = NO_ID
     let has_step = false
     let step_expr = NO_ID
@@ -4602,6 +4604,12 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                 if has_enum {
                     enum_before_rev = true
                 }
+                if has_take {
+                    take_before_rev = true
+                }
+                if has_skip {
+                    skip_before_rev = true
+                }
                 has_rev = true
             }
         }
@@ -4666,7 +4674,42 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
     let collect_is_str = chain.terminal == "collect" && collect_ty == "str"
     let collect_is_set = chain.terminal == "collect" && collect_ty.starts_with("Set<")
     let collect_is_map = chain.terminal == "collect" && is_collect_map_ty(collect_ty)
-    let collect_elem_ty = if chain.terminal == "collect" { vec_elem_ty(collect_ty) } else { "" }
+    let collect_is_opt_vec = chain.terminal == "collect" && collect_ty.starts_with("Option<Vec<") && collect_ty.ends_with(">>")
+    let collect_is_res_vec = chain.terminal == "collect" && collect_ty.starts_with("Result<Vec<") && collect_ty.ends_with(">")
+    let collect_inner_vec_ty = ""
+    let collect_map_item_ty = ""
+    if collect_is_opt_vec {
+        let iv: view str = collect_ty[7..(collect_ty.len() - 1)]
+        collect_inner_vec_ty = iv.to_owned().trim()
+        let inner_el = vec_elem_ty(collect_inner_vec_ty)
+        if !inner_el.is_empty() && !has_infer_placeholder(inner_el) {
+            collect_map_item_ty = "Option<${inner_el}>"
+        }
+    } else if collect_is_res_vec {
+        let err_ty = ""
+        let depth: u64 = 0
+        for ci in 7..collect_ty.len() {
+            let b = collect_ty.byte(ci)
+            if b == '<' { depth += 1 }
+            else if b == '>' && depth > 0 { depth -= 1 }
+            else if b == ',' && depth == 0 {
+                let iv: view str = collect_ty[7..ci]
+                collect_inner_vec_ty = iv.to_owned().trim()
+                let ev: view str = collect_ty[(ci + 1)..(collect_ty.len() - 1)]
+                err_ty = ev.to_owned().trim()
+                break
+            }
+        }
+        if collect_inner_vec_ty.is_empty() {
+            collect_is_res_vec = false
+        } else {
+            let inner_el = vec_elem_ty(collect_inner_vec_ty)
+            if !inner_el.is_empty() && !err_ty.is_empty() && !has_infer_placeholder(inner_el) {
+                collect_map_item_ty = "Result<${inner_el}, ${err_ty}>"
+            }
+        }
+    }
+    let collect_elem_ty = if chain.terminal == "collect" && !collect_is_opt_vec && !collect_is_res_vec { vec_elem_ty(collect_ty) } else { "" }
 
     let src_unwrap = unwrap_parens_id(ast, chain.source)
     let src_is_range = (chain.src_kind is .Normal) && src_unwrap != NO_ID && src_unwrap.to_u64() < ast.exprs.len() && ast.exprs[src_unwrap.to_u64()].kind is .Range { .. }
@@ -4696,6 +4739,9 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         if !mapped.is_empty() && !has_infer_placeholder(mapped) {
             acc_ty = mapped
         }
+    }
+    if acc_ty.is_empty() && (chain.terminal == "sum" || chain.terminal == "product") && !chain.target_ty.is_empty() && !has_infer_placeholder(chain.target_ty) {
+        acc_ty = chain.target_ty.clone()
     }
     let acc_is_float = acc_ty == "f32" || acc_ty == "f64"
     if !acc_is_float && (chain.terminal == "sum" || chain.terminal == "product") {
@@ -4748,7 +4794,14 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             }
         }
         "collect" => {
-            if collect_is_str {
+            if collect_is_opt_vec {
+                ctx.push_line("let ${acc}: ${collect_inner_vec_ty} = []")
+                ctx.push_line("let ${try_fold_ok_var} = true")
+            } else if collect_is_res_vec {
+                ctx.push_line("let ${acc}: ${collect_inner_vec_ty} = []")
+                ctx.push_line("let ${try_fold_ok_var} = true")
+                ctx.push_line("let ${try_fold_res_var}: ${collect_ty} = .Ok([])")
+            } else if collect_is_str {
                 ctx.push_line("let ${acc} = \"\"")
             } else if collect_is_set {
                 ctx.push_line("let ${acc}: ${collect_ty} = Set.new()")
@@ -4963,7 +5016,13 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             } else {
                 ctx.push_line("if ${try_fold_ok_var} { .Some(()) } else { .None }")
             }
-        } else if chain.terminal == "partition" || chain.terminal == "unzip" {
+        } else if collect_is_opt_vec {
+        ctx.push_line("let ${try_fold_res_var}: ${collect_ty} = if ${try_fold_ok_var} { .Some(${acc}) } else { .None }")
+        ctx.push_line(try_fold_res_var)
+    } else if collect_is_res_vec {
+        ctx.push_line("if ${try_fold_ok_var} { ${try_fold_res_var} = .Ok(${acc}) }")
+        ctx.push_line(try_fold_res_var)
+    } else if chain.terminal == "partition" || chain.terminal == "unzip" {
             ctx.push_line("(${acc}_a, ${acc}_b)")
         } else if chain.terminal != "for_each" {
             ctx.push_line(acc)
@@ -5048,7 +5107,9 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
 
     let needs_idx = has_skip || (has_step && !direct_range_step)
     let needs_pos = chain.terminal == "position" || chain.terminal == "rposition"
-    let nested_short_circuit = has_nested_loop && (has_take || chain.terminal == "any" || chain.terminal == "all" || chain.terminal == "find" || chain.terminal == "rfind" || chain.terminal == "position" || chain.terminal == "nth" || chain.terminal == "nth_back" || chain.terminal == "try_fold" || chain.terminal == "try_rfold" || chain.terminal == "try_reduce" || chain.terminal == "try_for_each" || chain.terminal == "find_map" || chain.terminal == "eq" || chain.terminal == "eq_by" || chain.terminal == "ne" || chain.terminal == "cmp" || chain.terminal == "cmp_by" || chain.terminal == "lt" || chain.terminal == "le" || chain.terminal == "gt" || chain.terminal == "ge" || chain.terminal == "partial_cmp" || chain.terminal == "is_sorted" || chain.terminal == "is_sorted_by" || chain.terminal == "is_sorted_by_key")
+    let nested_short_circuit = has_nested_loop && (has_take || collect_is_opt_vec || collect_is_res_vec || chain.terminal == "any" || chain.terminal == "all" || chain.terminal == "find" || chain.terminal == "rfind" || chain.terminal == "position" || chain.terminal == "nth" || chain.terminal == "nth_back" || chain.terminal == "try_fold" || chain.terminal == "try_rfold" || chain.terminal == "try_reduce" || chain.terminal == "try_for_each" || chain.terminal == "find_map" || chain.terminal == "eq" || chain.terminal == "eq_by" || chain.terminal == "ne" || chain.terminal == "cmp" || chain.terminal == "cmp_by" || chain.terminal == "lt" || chain.terminal == "le" || chain.terminal == "gt" || chain.terminal == "ge" || chain.terminal == "partial_cmp" || chain.terminal == "is_sorted" || chain.terminal == "is_sorted_by" || chain.terminal == "is_sorted_by_key")
+    let handled_take_rev = has_rev && take_before_rev && !has_skip && !has_filter_like && !has_step && !has_chain && zip_count == 0
+    let handled_skip_rev = has_rev && skip_before_rev && !has_take && !has_filter_like && !has_step && !has_chain && zip_count == 0
     let zip_rev_mode = has_rev && zip_count == 1 && zip_vars.len() == 1 && !zip_is_range[0] && !has_filter_like && !has_skip && !has_take && !has_step && !has_chain && !src_is_range && (chain.src_kind is .Normal)
     let nested_done_var = ctx.fresh_tmp("ndone")
     let brk_stmt = if nested_short_circuit { "${nested_done_var} = true; break" } else { "break" }
@@ -5065,7 +5126,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         let eiv = en_idx_vars[ei]
         ctx.push_line("let ${eiv}: u64 = 0")
     }
-    if has_take {
+    if has_take && !handled_take_rev {
         ctx.push_line("let ${taken_var}: u64 = 0")
         if has_cycle {
             ctx.write_indent()
@@ -5535,15 +5596,37 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             let r_annot = range_elem_ty_annot(ast, ctx, lo, hi, chain, collect_ty, collect_elem_ty)
             let lo_var = ctx.fresh_tmp("rlo")
             ctx.write_indent()
-            ctx.out.push_str("let ${lo_var} = ")
+            let lo_annot = if !r_annot.is_empty() {
+                r_annot.clone()
+            } else if (handled_skip_rev || handled_take_rev) && hi != NO_ID {
+                let ht = infer_expr_type(ast, sema, ctx.locals, hi)
+                if !ht.is_empty() && !has_infer_placeholder(ht) { ": ${ht}" } else { "" }
+            } else {
+                ""
+            }
+            ctx.out.push_str("let ${lo_var}${lo_annot} = ")
             if lo != NO_ID { emit_expr(mut ctx, ast, sema, lo) } else { ctx.out.push_byte('0') }
             ctx.out.push_byte('\n')
+            if handled_skip_rev {
+                ctx.write_indent()
+                ctx.out.push_str("${lo_var} += ")
+                emit_expr(mut ctx, ast, sema, skip_expr)
+                ctx.out.push_byte('\n')
+            }
             ctx.write_indent()
             ctx.out.push_str("let ${elem}${r_annot} = ")
             if hi != NO_ID { emit_expr(mut ctx, ast, sema, hi) } else { ctx.out.push_byte('0') }
             ctx.out.push_byte('\n')
             if inclusive {
                 ctx.push_line("${elem} += 1")
+            }
+            if handled_take_rev {
+                let rtk_var = ctx.fresh_tmp("rtk")
+                ctx.write_indent()
+                ctx.out.push_str("let ${rtk_var} = ${lo_var} + ")
+                emit_expr(mut ctx, ast, sema, take_expr)
+                ctx.out.push_byte('\n')
+                ctx.push_line("if ${rtk_var} < ${elem} { ${elem} = ${rtk_var} }")
             }
             ctx.push_line("while ${elem} > ${lo_var} {")
             ctx.indent += 1
@@ -5575,10 +5658,29 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         ctx.out.push_byte('\n')
         if zip_rev_mode {
             ctx.push_line("let _ri = if ${src_var}.len() < ${zip_vars[0]}.len() { ${src_var}.len() } else { ${zip_vars[0]}.len() }")
+            ctx.push_line("while _ri > 0 {")
+        } else if handled_take_rev {
+            let rtk_var = ctx.fresh_tmp("rtk")
+            ctx.write_indent()
+            ctx.out.push_str("let ${rtk_var}: u64 = ")
+            emit_expr(mut ctx, ast, sema, take_expr)
+            ctx.out.push_byte('\n')
+            ctx.push_line("let _ri = if ${rtk_var} < ${src_var}.len() { ${rtk_var} } else { ${src_var}.len() }")
+            ctx.push_line("while _ri > 0 {")
+        } else if handled_skip_rev {
+            let rsk_var = ctx.fresh_tmp("rsk")
+            let rlo_var = ctx.fresh_tmp("rlo")
+            ctx.write_indent()
+            ctx.out.push_str("let ${rsk_var}: u64 = ")
+            emit_expr(mut ctx, ast, sema, skip_expr)
+            ctx.out.push_byte('\n')
+            ctx.push_line("let ${rlo_var} = if ${rsk_var} < ${src_var}.len() { ${rsk_var} } else { ${src_var}.len() }")
+            ctx.push_line("let _ri = ${src_var}.len()")
+            ctx.push_line("while _ri > ${rlo_var} {")
         } else {
             ctx.push_line("let _ri = ${src_var}.len()")
+            ctx.push_line("while _ri > 0 {")
         }
-        ctx.push_line("while _ri > 0 {")
         ctx.indent += 1
         ctx.push_line("_ri -= 1")
         ctx.push_line("let ${elem} = ${src_var}[_ri]")
@@ -5644,7 +5746,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         ctx.indent += 1
     }
 
-    if has_skip {
+    if has_skip && !handled_skip_rev {
         ctx.write_indent()
         ctx.out.push_str("if ")
         ctx.out.push_str(idx_var)
@@ -5831,11 +5933,17 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             .Map { closure } => {
                 let (_, body_id) = unpack_closure1(ast, closure)
                 let next_el = ctx.fresh_tmp("mapped")
+                let map_annot = if si.to_i64() == last_transform_idx && !collect_map_item_ty.is_empty() {
+                    ": ${collect_map_item_ty}"
+                } else {
+                    ""
+                }
                 if body_id != NO_ID {
                     emit_closure_param_pat(mut ctx, ast, sema, closure, 0, cur_elem)
                     ctx.write_indent()
                     ctx.out.push_str("let ")
                     ctx.out.push_str(next_el)
+                    ctx.out.push_str(map_annot)
                     ctx.out.push_str(" = ")
                     emit_closure_body_expr(mut ctx, ast, sema, body_id, false)
                     ctx.out.push_byte('\n')
@@ -5844,6 +5952,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                     ctx.write_indent()
                     ctx.out.push_str("let ")
                     ctx.out.push_str(next_el)
+                    ctx.out.push_str(map_annot)
                     ctx.out.push_str(" = ")
                     emit_unary_fn_call(mut ctx, ast, sema, closure, cur_elem)
                     ctx.out.push_byte('\n')
@@ -5931,7 +6040,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         }
     }
 
-    if has_take {
+    if has_take && !handled_take_rev {
         ctx.write_indent()
         ctx.out.push_str("if ")
         ctx.out.push_str(taken_var)
@@ -5950,7 +6059,14 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         "product" => ctx.push_line("${acc} *= ${cur_elem}")
         "count" => ctx.push_line("${acc} += 1")
         "collect" => {
-            if collect_is_str {
+            if collect_is_opt_vec {
+                let cv = ctx.fresh_tmp("cv")
+                ctx.push_line("if ${cur_elem} is .Some(${cv}) { ${acc}.push(${cv}) } else { ${try_fold_ok_var} = false; ${brk_stmt} }")
+            } else if collect_is_res_vec {
+                let cv = ctx.fresh_tmp("cv")
+                let ce = ctx.fresh_tmp("ce")
+                ctx.push_line("match ${cur_elem} { .Ok(${cv}) => ${acc}.push(${cv}), .Err(${ce}) => { ${try_fold_res_var} = .Err(${ce}); ${try_fold_ok_var} = false; ${brk_stmt} } }")
+            } else if collect_is_str {
                 if source_is_bytes && last_transform_idx < 0 {
                     ctx.push_line("std.text.push_scalar(mut ${acc}, (${cur_elem}).to_u32())")
                 } else {
@@ -6569,6 +6685,12 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         ctx.push_line("${acc} is .Greater")
     } else if chain.terminal == "ge" {
         ctx.push_line("!(${acc} is .Less)")
+    } else if collect_is_opt_vec {
+        ctx.push_line("let ${try_fold_res_var}: ${collect_ty} = if ${try_fold_ok_var} { .Some(${acc}) } else { .None }")
+        ctx.push_line(try_fold_res_var)
+    } else if collect_is_res_vec {
+        ctx.push_line("if ${try_fold_ok_var} { ${try_fold_res_var} = .Ok(${acc}) }")
+        ctx.push_line(try_fold_res_var)
     } else if chain.terminal == "partition" || chain.terminal == "unzip" {
         ctx.push_line("(${acc}_a, ${acc}_b)")
     } else if chain.terminal != "for_each" {
@@ -9671,5 +9793,60 @@ test "iter wave57d try_reduce eq_by cmp_by map set for loops concat option_env e
     assert(out.code.contains("\"0.1.0\""))
     provide { std.sys.Host } {
         check_iter_e2e("wave57d_try_red_eq_cmp_macros", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave58d fallible collect take skip rev float sum product alt0 fmt and cargo env e2e" {
+    let src = """
+    pub fn collect_opt_res(xs: &[i64]) -> (Option<Vec<i64>>, Result<Vec<i64>, &'static str>) {
+        let ov = xs.iter().map(|x| if *x > 0 { Some(*x * 10) } else { None }).collect::<Option<Vec<i64>>>();
+        let rv = xs.iter().map(|x| if *x > 0 { Ok(*x + 1) } else { Err("neg") }).collect::<Result<Vec<i64>, &'static str>>();
+        (ov, rv)
+    }
+
+    pub fn de_take_skip_rev_and_float(xs: &[i64], fs: &[f64]) -> (Vec<i64>, Vec<i64>, Vec<i64>, Vec<i64>, f64, f64) {
+        let rt: Vec<i64> = (0..10i64).take(4).rev().collect();
+        let rs: Vec<i64> = (0..10i64).skip(7).rev().collect();
+        let st: Vec<i64> = xs.iter().take(3).rev().copied().collect();
+        let ss: Vec<i64> = xs.iter().skip(2).rev().copied().collect();
+        let fsum: f64 = fs.iter().copied().sum();
+        let fprod: f64 = fs.iter().copied().product();
+        (rt, rs, st, ss, fsum, fprod)
+    }
+
+    pub fn fmt_alt0_and_env() -> (String, &'static str, &'static str, &'static str) {
+        let f = format!("{:#06x}|{:#06X}|{:#08b}|{:#06o}|{:#06x}", 26u64, 26u64, 5u64, 8u64, 0u64);
+        (f, env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION_MAJOR"), env!("CARGO_PKG_VERSION_MINOR"))
+    }
+
+    #[test]
+    fn test_wave58d_runtime() {
+        let pos = [1i64, 2, 3];
+        let (ov, rv) = collect_opt_res(&pos);
+        assert_eq!(ov, Some(vec![10, 20, 30]));
+        assert_eq!(rv, Ok(vec![2, 3, 4]));
+        let neg = [1i64, -2, 3];
+        let (ov2, rv2) = collect_opt_res(&neg);
+        assert_eq!(ov2, None);
+        assert_eq!(rv2, Err("neg"));
+        let xs = [10i64, 20, 30, 40, 50];
+        let fs = [1.5f64, 2.0, 3.0];
+        let r = de_take_skip_rev_and_float(&xs, &fs);
+        assert_eq!(r.0, vec![3, 2, 1, 0]);
+        assert_eq!(r.1, vec![9, 8, 7]);
+        assert_eq!(r.2, vec![30, 20, 10]);
+        assert_eq!(r.3, vec![50, 40, 30]);
+        assert_eq!((r.4, r.5), (6.5, 9.0));
+        assert_eq!(fmt_alt0_and_env(), ("0x001a|0X001A|0b000101|0o0010|0x0000".to_string(), "app", "0", "1"));
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(!out.code.contains(".take("))
+    assert(!out.code.contains(".skip("))
+    assert(!out.code.contains(".rev("))
+    assert(!out.code.contains(".sum("))
+    assert(!out.code.contains(".product("))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave58d_fallible_collect_de_env", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }

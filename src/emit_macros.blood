@@ -83,10 +83,14 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
         }
         "env" => {
             let inner_raw = span_str(ast.src, Span { start: body_start, end: body_end }).trim()
-            if inner_raw == "\"CARGO_PKG_VERSION\"" {
-                ctx.out.push_str("\"0.1.0\"")
-            } else {
-                ctx.out.push_str("\"\"")
+            match inner_raw {
+                "\"CARGO_PKG_VERSION\"" => ctx.out.push_str("\"0.1.0\"")
+                "\"CARGO_PKG_NAME\"" => ctx.out.push_str("\"app\"")
+                "\"CARGO_PKG_VERSION_MAJOR\"" => ctx.out.push_str("\"0\"")
+                "\"CARGO_PKG_VERSION_MINOR\"" => ctx.out.push_str("\"1\"")
+                "\"CARGO_PKG_VERSION_PATCH\"" => ctx.out.push_str("\"0\"")
+                "\"CARGO_MANIFEST_DIR\"" => ctx.out.push_str("\".\"")
+                _ => ctx.out.push_str("\"\"")
             }
             return
         }
