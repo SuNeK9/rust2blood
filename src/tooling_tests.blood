@@ -1969,12 +1969,19 @@ test "workspace strips #[cfg(feature = \"std\")] io adapters on no_std crates" {
         let _ = reader;
         Ok(0)
     }
+    #[cfg(feature = "std")]
+    #[test]
+    fn bufread_test() {
+        use std::io::BufReader;
+        let _b = BufReader::new(&[]);
+    }
     """
     assert ws_is_no_std_crate(src)
     let stripped = ws_strip_no_std_cfg_std_io(src, true)
     assert stripped.contains("pub fn core_fn(")
     assert !stripped.contains("use std::io")
     assert !stripped.contains("pub fn read_all")
+    assert !stripped.contains("fn bufread_test")
     let kept = ws_strip_no_std_cfg_std_io(src, false)
     assert kept.contains("pub fn read_all")
 }

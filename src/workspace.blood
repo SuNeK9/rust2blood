@@ -164,8 +164,6 @@ priv fn ws_strip_no_std_cfg_std_io(src: str, is_no_std: bool) -> str {
             if j < lines.len() {
                 let head = lines[j].trim()
                 let is_io_use = head.starts_with("use std::io") || head.starts_with("use core::io") || head.starts_with("pub use std::io")
-                let is_io_fn = (head.contains("fn ") || head.contains("impl"))
-                    && (head.contains("BufRead") || head.contains("BufReader") || head.contains("io::Read") || head.contains("io::Write") || head.contains("std::io::"))
                 if is_io_use {
                     i = j + 1
                     while i - 1 < lines.len() && !lines[i - 1].contains(";") {
@@ -174,21 +172,29 @@ priv fn ws_strip_no_std_cfg_std_io(src: str, is_no_std: bool) -> str {
                     }
                     continue
                 }
-                if is_io_fn {
-                    // Skip the entire braced item block (or semicolon-terminated item).
+                if head.contains("fn ") || head.contains("impl") {
+                    // Find end of the braced item block (or semicolon-terminated item)
+                    // and skip if its signature or body references `std::io` / `BufRead` / `BufReader`.
                     let depth: i64 = 0
                     let saw_brace = false
+                    let refs_io = false
                     let k = j
                     while k < lines.len() {
-                        let d = ws_brace_delta(lines[k])
-                        if lines[k].contains("{") { saw_brace = true }
+                        let lk = lines[k]
+                        if lk.contains("BufRead") || lk.contains("BufReader") || lk.contains("io::Read") || lk.contains("io::Write") || lk.contains("std::io::") {
+                            refs_io = true
+                        }
+                        let d = ws_brace_delta(lk)
+                        if lk.contains("{") { saw_brace = true }
                         depth += d
                         k += 1
                         if saw_brace && depth <= 0 { break }
                         if !saw_brace && lines[k - 1].contains(";") { break }
                     }
-                    i = k
-                    continue
+                    if refs_io {
+                        i = k
+                        continue
+                    }
                 }
             }
         }
