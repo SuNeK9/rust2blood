@@ -3549,3 +3549,81 @@ test "e2e wave 56b bridge verify &mut Struct and Option/Result<UnitEnum>" {
         assert dts_src.contains("number | null")
     }
 }
+
+test "wave 57b ws_collect exports @unit_enum metadata" {
+    let rs = """
+    pub enum Color { Red, Green, Blue }
+    pub enum Msg { Data(u32), Quit }
+    pub enum Wrap<T> { A, B }
+    """
+    let ast = parse_rust(rs)
+    let sema = analyze_ast(ast)
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    ws_collect_fn_ret_types(sema, mut seen, mut out)
+
+    assert ws_contains(out, "@unit_enum:Color=1")
+    assert !ws_contains(out, "@unit_enum:Msg=1")
+    assert !ws_contains(out, "@unit_enum:Wrap=1")
+}
+
+test "e2e wave 57b bridge verify 8-field struct and unit-enum struct fields" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave57b_struct8_enum"
+        let src_path = "${base}/evt.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        pub enum Kind { Ping, Pong, Stop }
+        pub struct Event {
+            pub kind: Kind,
+            pub val: i64,
+        }
+        pub struct Vec8 {
+            pub a: i32,
+            pub b: i32,
+            pub c: i32,
+            pub d: i32,
+            pub e: i32,
+            pub f: i32,
+            pub g: i32,
+            pub h: i32,
+        }
+        pub fn next_event(ev: Event) -> Event {
+            let next_k = match ev.kind {
+                Kind::Ping => Kind::Pong,
+                Kind::Pong => Kind::Stop,
+                Kind::Stop => Kind::Ping,
+            };
+            Event { kind: next_k, val: ev.val.wrapping_add(1) }
+        }
+        pub fn flip_event(ev: &mut Event, delta: i64) -> i64 {
+            ev.kind = match ev.kind {
+                Kind::Ping => Kind::Pong,
+                Kind::Pong => Kind::Ping,
+                Kind::Stop => Kind::Stop,
+            };
+            ev.val = ev.val.wrapping_add(delta);
+            ev.val
+        }
+        pub fn sum8(v: Vec8) -> i32 {
+            v.a.wrapping_add(v.b).wrapping_add(v.c).wrapping_add(v.d)
+                .wrapping_add(v.e).wrapping_add(v.f).wrapping_add(v.g).wrapping_add(v.h)
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir.clone(), "--verify", "--count", "8", "--namespace", "evtmod"])
+        assert rc == 0
+
+        let h_src = std.sys.Fs.read_text("${out_dir}/bindings.h") catch { _ => { assert false; return } }
+        assert h_src.contains("uint32_t x0_f0, int64_t x0_f1")
+        assert h_src.contains("int32_t x0_f7")
+
+        let rs_src = std.sys.Fs.read_text("${out_dir}/bindings.rs") catch { _ => { assert false; return } }
+        assert rs_src.contains("-> Result<(u32, i64), i32>")
+        assert rs_src.contains("x0_f0: &mut u32, x0_f1: &mut i64")
+
+        let dts_src = std.sys.Fs.read_text("${out_dir}/node/index.d.ts") catch { _ => { assert false; return } }
+        assert dts_src.contains("{ kind: number; val: bigint }")
+    }
+}

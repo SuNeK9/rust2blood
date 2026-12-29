@@ -1819,6 +1819,16 @@ priv fn ws_collect_fn_ret_types(sema: SemaResult, mut seen: Set<str>, mut out: V
             out.push("${ckey}=${cinfo.blood_ty}")
         }
     }
+    for (ek, einfo) in sema.enums.entries() {
+        if ek.is_empty() || !einfo.is_fieldless || einfo.has_generics {
+            continue
+        }
+        let ekey = "@unit_enum:${ek}"
+        if !seen.contains(ekey) {
+            let _ = seen.insert(ekey.clone())
+            out.push("${ekey}=1")
+        }
+    }
     for (sk, sinfo) in sema.structs.entries() {
         if sk.is_empty() {
             continue
