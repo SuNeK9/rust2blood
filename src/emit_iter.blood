@@ -42,6 +42,7 @@ priv enum IterSrcKind {
     MapKeys { ordered: bool }
     MapValues { ordered: bool }
     MapEntries
+    SetItems
     Once { val: u32 }
     Empty
     Repeat { val: u32 }
@@ -1189,6 +1190,28 @@ priv fn expr_map_kind(ast: Ast, sema: SemaResult, locals: Map<str, str>, expr_id
     0
 }
 
+priv fn is_set_ty_str(ty: str) -> bool {
+    let t = ty.trim()
+    t.starts_with("Set<") || t.starts_with("std.Set<") || t == "Set" || t == "std.Set"
+}
+
+priv fn expr_is_set(ast: Ast, sema: SemaResult, locals: Map<str, str>, expr_id: u32) -> bool {
+    let ty = infer_expr_type(ast, sema, locals, expr_id)
+    if is_set_ty_str(ty) {
+        return true
+    }
+    let e = unwrap_parens_id(ast, expr_id)
+    if e != NO_ID && e.to_u64() < ast.exprs.len() {
+        if ast.exprs[e.to_u64()].kind is .Path { path, turbofish: _ } {
+            let name = span_str(ast.src, path)
+            if locals.get_view(name) is .Some(lty) {
+                return is_set_ty_str(lty.to_owned())
+            }
+        }
+    }
+    false
+}
+
 priv fn parse_pair_vec_tys(ty: str) -> (str, str) {
     let t = ty.trim()
     if !t.starts_with("(") || !t.ends_with(")") || t.len() < 4 {
@@ -1216,11 +1239,11 @@ priv fn parse_pair_vec_tys(ty: str) -> (str, str) {
 
 priv fn is_iter_terminal(m: str) -> bool {
     match m {
-        "sum" | "product" | "count" | "fold" | "rfold" | "try_fold" | "try_rfold" | "try_for_each" | "reduce"
+        "sum" | "product" | "count" | "fold" | "rfold" | "try_fold" | "try_rfold" | "try_for_each" | "reduce" | "try_reduce"
         | "any" | "all" | "find" | "rfind" | "find_map" | "position" | "rposition"
         | "min" | "max" | "min_by" | "max_by" | "min_by_key" | "max_by_key"
         | "nth" | "nth_back" | "last" | "collect" | "partition" | "unzip" | "for_each"
-        | "eq" | "ne" | "cmp" | "lt" | "le" | "gt" | "ge" | "partial_cmp"
+        | "eq" | "eq_by" | "ne" | "cmp" | "cmp_by" | "lt" | "le" | "gt" | "ge" | "partial_cmp"
         | "is_sorted" | "is_sorted_by" | "is_sorted_by_key" => true
         _ => false
     }
@@ -1635,6 +1658,13 @@ priv fn emit_for_chain_push(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chv: s
             ctx.out.push_str("for ${fx} in ")
             emit_expr(mut ctx, ast, sema, ex)
             ctx.out.push_str(".entries() { ${chv}.push(${fx}) }\n")
+            return
+        }
+        .SetItems => {
+            ctx.write_indent()
+            ctx.out.push_str("for ${fx} in ")
+            emit_expr(mut ctx, ast, sema, ex)
+            ctx.out.push_str(".items_view() { ${chv}.push(${fx}) }\n")
             return
         }
         _ => {}
@@ -2067,6 +2097,12 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                     matched_any = true
                     break
                 }
+                if expr_is_set(ast, sema, ctx.locals, receiver) {
+                    src_kind = .SetItems
+                    src_expr = receiver
+                    matched_any = true
+                    break
+                }
                 let (inner_src, is_bytes) = unwrap_as_bytes_receiver(ast, receiver)
                 src_kind = if is_bytes { .Bytes } else { .Normal }
                 src_expr = inner_src
@@ -2093,6 +2129,10 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                 matched_any = true
             } else if expr_map_kind(ast, sema, ctx.locals, cur) != 0 {
                 src_kind = .MapEntries
+                src_expr = cur
+                matched_any = true
+            } else if expr_is_set(ast, sema, ctx.locals, cur) {
+                src_kind = .SetItems
                 src_expr = cur
                 matched_any = true
             }
@@ -3256,6 +3296,13 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
             ctx.out.push_str(".entries() {\n")
             ctx.indent += 1
         }
+        .SetItems => {
+            if wrap_block { ctx.write_indent() }
+            ctx.out.push_str("for ${elem} in ")
+            emit_expr(mut ctx, ast, sema, src_expr)
+            ctx.out.push_str(".items_view() {\n")
+            ctx.indent += 1
+        }
         .Once { val } => {
             let ov = ctx.fresh_tmp("fonce")
             let od = ctx.fresh_tmp("fonced")
@@ -4010,6 +4057,10 @@ priv fn infer_chain_elem_ty(ast: Ast, sema: SemaResult, locals: Map<str, str>, c
             let gb = unpack_closure0(ast, gen_fn)
             if gb != NO_ID { unwrap_result_or_option_inner(infer_expr_type(ast, sema, locals, gb)) } else { "" }
         }
+        .SetItems => {
+            let sty = infer_expr_type(ast, sema, locals, chain.source)
+            seq_elem_ty(sty)
+        }
         .MapKeys { ordered: _ } | .MapValues { ordered: _ } | .MapEntries => {
             let mty = infer_expr_type(ast, sema, locals, chain.source)
             let pfx = if mty.starts_with("std.OrderedMap<") {
@@ -4570,7 +4621,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         if b != NO_ID {
             try_fold_is_result = expr_mentions_result_ctor(ast, b)
         }
-    } else if chain.terminal == "try_for_each" && chain.term_args.len == 1 && chain.term_args.start.to_u64() < ast.id_pool.len() {
+    } else if (chain.terminal == "try_for_each" || chain.terminal == "try_reduce") && chain.term_args.len == 1 && chain.term_args.start.to_u64() < ast.id_pool.len() {
         let cb = ast.id_pool[chain.term_args.start.to_u64()]
         let (_, b) = unpack_closure1(ast, cb)
         if b != NO_ID {
@@ -4740,8 +4791,8 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                 ctx.push_line("let ${acc}_prev = Option.None")
             }
         }
-        "eq" | "ne" | "cmp" | "lt" | "le" | "gt" | "ge" | "partial_cmp" => {
-            if chain.terminal == "eq" {
+        "eq" | "eq_by" | "ne" | "cmp" | "cmp_by" | "lt" | "le" | "gt" | "ge" | "partial_cmp" => {
+            if chain.terminal == "eq" || chain.terminal == "eq_by" {
                 ctx.push_line("let ${acc} = true")
             } else if chain.terminal == "ne" {
                 ctx.push_line("let ${acc} = false")
@@ -4857,6 +4908,22 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                 ctx.push_line("let ${try_fold_ok_var} = true")
             }
         }
+        "try_reduce" => {
+            let el_ty = infer_chain_elem_ty(ast, sema, ctx.locals, chain)
+            if !el_ty.is_empty() {
+                ctx.push_line("let ${acc}: Option<${el_ty}> = .None")
+            } else {
+                ctx.push_line("let ${acc} = Option.None")
+            }
+            if try_fold_is_result {
+                if ctx.current_fn_ret.starts_with("Result<") {
+                    ctx.push_line("let ${try_fold_res_var}: ${ctx.current_fn_ret} = .Ok(${acc})")
+                } else {
+                    ctx.push_line("let ${try_fold_res_var} = Result.Ok(${acc})")
+                }
+            }
+            ctx.push_line("let ${try_fold_ok_var} = true")
+        }
         "try_for_each" => {
             if try_fold_is_result {
                 if ctx.current_fn_ret.starts_with("Result<") {
@@ -4878,7 +4945,19 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             } else {
                 ctx.push_line("if ${try_fold_ok_var} { Option.Some(${acc}) } else { Option.None }")
             }
-        } else if chain.terminal == "try_for_each" {
+        } else if chain.terminal == "try_reduce" {
+        if try_fold_is_result {
+            ctx.push_line("if ${try_fold_ok_var} { .Ok(${acc}) } else { ${try_fold_res_var} }")
+        } else {
+            let el_ty = infer_chain_elem_ty(ast, sema, ctx.locals, chain)
+            if !el_ty.is_empty() {
+                ctx.push_line("let ${try_fold_res_var}: Option<Option<${el_ty}>> = if ${try_fold_ok_var} { .Some(${acc}) } else { .None }")
+                ctx.push_line(try_fold_res_var)
+            } else {
+                ctx.push_line("if ${try_fold_ok_var} { Option.Some(${acc}) } else { Option.None }")
+            }
+        }
+    } else if chain.terminal == "try_for_each" {
             if try_fold_is_result {
                 ctx.push_line(try_fold_res_var)
             } else {
@@ -4969,7 +5048,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
 
     let needs_idx = has_skip || (has_step && !direct_range_step)
     let needs_pos = chain.terminal == "position" || chain.terminal == "rposition"
-    let nested_short_circuit = has_nested_loop && (has_take || chain.terminal == "any" || chain.terminal == "all" || chain.terminal == "find" || chain.terminal == "rfind" || chain.terminal == "position" || chain.terminal == "nth" || chain.terminal == "nth_back" || chain.terminal == "try_fold" || chain.terminal == "try_rfold" || chain.terminal == "try_for_each" || chain.terminal == "find_map" || chain.terminal == "eq" || chain.terminal == "ne" || chain.terminal == "cmp" || chain.terminal == "lt" || chain.terminal == "le" || chain.terminal == "gt" || chain.terminal == "ge" || chain.terminal == "partial_cmp" || chain.terminal == "is_sorted" || chain.terminal == "is_sorted_by" || chain.terminal == "is_sorted_by_key")
+    let nested_short_circuit = has_nested_loop && (has_take || chain.terminal == "any" || chain.terminal == "all" || chain.terminal == "find" || chain.terminal == "rfind" || chain.terminal == "position" || chain.terminal == "nth" || chain.terminal == "nth_back" || chain.terminal == "try_fold" || chain.terminal == "try_rfold" || chain.terminal == "try_reduce" || chain.terminal == "try_for_each" || chain.terminal == "find_map" || chain.terminal == "eq" || chain.terminal == "eq_by" || chain.terminal == "ne" || chain.terminal == "cmp" || chain.terminal == "cmp_by" || chain.terminal == "lt" || chain.terminal == "le" || chain.terminal == "gt" || chain.terminal == "ge" || chain.terminal == "partial_cmp" || chain.terminal == "is_sorted" || chain.terminal == "is_sorted_by" || chain.terminal == "is_sorted_by_key")
     let zip_rev_mode = has_rev && zip_count == 1 && zip_vars.len() == 1 && !zip_is_range[0] && !has_filter_like && !has_skip && !has_take && !has_step && !has_chain && !src_is_range && (chain.src_kind is .Normal)
     let nested_done_var = ctx.fresh_tmp("ndone")
     let brk_stmt = if nested_short_circuit { "${nested_done_var} = true; break" } else { "break" }
@@ -5444,6 +5523,12 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         ctx.out.push_str("for ${elem} in ")
         emit_expr(mut ctx, ast, sema, chain.source)
         ctx.out.push_str(".entries() {\n")
+        ctx.indent += 1
+    } else if (chain.src_kind is .SetItems) || ((chain.src_kind is .Normal) && expr_is_set(ast, sema, ctx.locals, chain.source)) {
+        ctx.write_indent()
+        ctx.out.push_str("for ${elem} in ")
+        emit_expr(mut ctx, ast, sema, chain.source)
+        ctx.out.push_str(".items_view() {\n")
         ctx.indent += 1
     } else if has_rev && src_is_range {
         if ast.exprs[src_unwrap.to_u64()].kind is .Range { lo, hi, inclusive } {
@@ -6125,6 +6210,95 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                 ctx.push_line("if ${fmv} is .Some(${fmv_val}) { ${acc} = .Some(${fmv_val}); ${brk_stmt} }")
             }
         }
+        "try_reduce" => {
+            if chain.term_args.len == 1 && chain.term_args.start.to_u64() < ast.id_pool.len() {
+                let cb = ast.id_pool[chain.term_args.start.to_u64()]
+                let (_, _, b) = unpack_closure2(ast, cb)
+                let rp = ctx.fresh_tmp("trp")
+                let trv = ctx.fresh_tmp("trv")
+                let tv = ctx.fresh_tmp("trtv")
+                let el_ty = infer_chain_elem_ty(ast, sema, ctx.locals, chain)
+                let tr_ty = if try_fold_is_result && ctx.current_fn_ret.starts_with("Result<") {
+                    ": ${ctx.current_fn_ret}"
+                } else if !try_fold_is_result && !el_ty.is_empty() {
+                    ": Option<${el_ty}>"
+                } else {
+                    ""
+                }
+                ctx.push_line("if ${acc} is .Some(${rp}) {")
+                ctx.indent += 1
+                if b != NO_ID {
+                    emit_closure_param_pat(mut ctx, ast, sema, cb, 0, rp)
+                    emit_closure_param_pat(mut ctx, ast, sema, cb, 1, cur_elem)
+                    ctx.write_indent()
+                    ctx.out.push_str("let ${trv}${tr_ty} = ")
+                    emit_closure_body_expr(mut ctx, ast, sema, b, false)
+                    ctx.out.push_byte('\n')
+                } else {
+                    ctx.write_indent()
+                    ctx.out.push_str("let ${trv}${tr_ty} = ")
+                    emit_binary_fn_call(mut ctx, ast, sema, cb, rp, cur_elem)
+                    ctx.out.push_byte('\n')
+                }
+                if try_fold_is_result {
+                    ctx.push_line("match ${trv} { .Ok(${tv}) => { ${acc} = .Some(${tv}) }, .Err(_te) => { ${try_fold_res_var} = .Err(_te); ${try_fold_ok_var} = false; ${brk_stmt} } }")
+                } else {
+                    ctx.push_line("if ${trv} is .Some(${tv}) { ${acc} = .Some(${tv}) } else { ${try_fold_ok_var} = false; ${brk_stmt} }")
+                }
+                ctx.indent -= 1
+                ctx.push_line("} else { ${acc} = .Some(${cur_elem}) }")
+            }
+        }
+        "eq_by" => {
+            if chain.term_args.len >= 2 && (chain.term_args.start + 1).to_u64() < ast.id_pool.len() {
+                let cb = ast.id_pool[(chain.term_args.start + 1).to_u64()]
+                let (_, _, b) = unpack_closure2(ast, cb)
+                let oel = ctx.fresh_tmp("eqbo")
+                let okv = ctx.fresh_tmp("eqbk")
+                ctx.push_line("if ${acc}_idx >= ${acc}_other.len() { ${acc} = false; ${brk_stmt} }")
+                ctx.push_line("let ${oel} = ${acc}_other[${acc}_idx]")
+                ctx.push_line("${acc}_idx += 1")
+                if b != NO_ID {
+                    emit_closure_param_pat(mut ctx, ast, sema, cb, 0, cur_elem)
+                    emit_closure_param_pat(mut ctx, ast, sema, cb, 1, oel)
+                    ctx.write_indent()
+                    ctx.out.push_str("let ${okv}: bool = ")
+                    emit_closure_body_expr(mut ctx, ast, sema, b, false)
+                    ctx.out.push_byte('\n')
+                } else {
+                    ctx.write_indent()
+                    ctx.out.push_str("let ${okv}: bool = ")
+                    emit_binary_fn_call(mut ctx, ast, sema, cb, cur_elem, oel)
+                    ctx.out.push_byte('\n')
+                }
+                ctx.push_line("if !${okv} { ${acc} = false; ${brk_stmt} }")
+            }
+        }
+        "cmp_by" => {
+            if chain.term_args.len >= 2 && (chain.term_args.start + 1).to_u64() < ast.id_pool.len() {
+                let cb = ast.id_pool[(chain.term_args.start + 1).to_u64()]
+                let (_, _, b) = unpack_closure2(ast, cb)
+                let oel = ctx.fresh_tmp("cmbo")
+                let ord = ctx.fresh_tmp("cmbv")
+                ctx.push_line("if ${acc}_idx >= ${acc}_other.len() { ${acc} = Ordering.Greater; ${brk_stmt} }")
+                ctx.push_line("let ${oel} = ${acc}_other[${acc}_idx]")
+                ctx.push_line("${acc}_idx += 1")
+                if b != NO_ID {
+                    emit_closure_param_pat(mut ctx, ast, sema, cb, 0, cur_elem)
+                    emit_closure_param_pat(mut ctx, ast, sema, cb, 1, oel)
+                    ctx.write_indent()
+                    ctx.out.push_str("let ${ord}: Ordering = ")
+                    emit_closure_body_expr(mut ctx, ast, sema, b, false)
+                    ctx.out.push_byte('\n')
+                } else {
+                    ctx.write_indent()
+                    ctx.out.push_str("let ${ord}: Ordering = ")
+                    emit_binary_fn_call(mut ctx, ast, sema, cb, cur_elem, oel)
+                    ctx.out.push_byte('\n')
+                }
+                ctx.push_line("if !(${ord} is .Equal) { ${acc} = ${ord}; ${brk_stmt} }")
+            }
+        }
         "eq" => {
             ctx.push_line("if ${acc}_idx >= ${acc}_other.len() || ${cur_elem} != ${acc}_other[${acc}_idx] { ${acc} = false; ${brk_stmt} }")
             ctx.push_line("${acc}_idx += 1")
@@ -6342,11 +6516,11 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         ctx.push_line("}")
     }
 
-    if chain.terminal == "eq" {
+    if chain.terminal == "eq" || chain.terminal == "eq_by" {
         ctx.push_line("if ${acc}_idx != ${acc}_other.len() { ${acc} = false }")
     } else if chain.terminal == "ne" {
         ctx.push_line("if ${acc}_idx != ${acc}_other.len() { ${acc} = true }")
-    } else if chain.terminal == "cmp" || chain.terminal == "lt" || chain.terminal == "le" || chain.terminal == "gt" || chain.terminal == "ge" || chain.terminal == "partial_cmp" {
+    } else if chain.terminal == "cmp" || chain.terminal == "cmp_by" || chain.terminal == "lt" || chain.terminal == "le" || chain.terminal == "gt" || chain.terminal == "ge" || chain.terminal == "partial_cmp" {
         ctx.push_line("if ${acc} is .Equal && ${acc}_idx < ${acc}_other.len() { ${acc} = Ordering.Less }")
     }
 
@@ -6362,6 +6536,18 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             }
             if !tf_out_ty.is_empty() {
                 ctx.push_line("let ${try_fold_res_var}${tf_out_ty} = if ${try_fold_ok_var} { .Some(${acc}) } else { .None }")
+                ctx.push_line(try_fold_res_var)
+            } else {
+                ctx.push_line("if ${try_fold_ok_var} { Option.Some(${acc}) } else { Option.None }")
+            }
+        }
+    } else if chain.terminal == "try_reduce" {
+        if try_fold_is_result {
+            ctx.push_line("if ${try_fold_ok_var} { .Ok(${acc}) } else { ${try_fold_res_var} }")
+        } else {
+            let el_ty = infer_chain_elem_ty(ast, sema, ctx.locals, chain)
+            if !el_ty.is_empty() {
+                ctx.push_line("let ${try_fold_res_var}: Option<Option<${el_ty}>> = if ${try_fold_ok_var} { .Some(${acc}) } else { .None }")
                 ctx.push_line(try_fold_res_var)
             } else {
                 ctx.push_line("if ${try_fold_ok_var} { Option.Some(${acc}) } else { Option.None }")
@@ -9425,5 +9611,65 @@ test "iter wave56d double ended rfind nth_back try_rfold rev step_by and write d
     assert(!out.code.contains(".rev("))
     provide { std.sys.Host } {
         check_iter_e2e("wave56d_de_step_write_dynwp", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave57d try_reduce eq_by cmp_by map set for loops concat option_env env e2e" {
+    let src = """
+    use std::collections::{HashMap, HashSet};
+
+    pub fn try_red_eq_cmp(a: &[i64], b: &[i64]) -> (Option<Option<i64>>, bool, i64) {
+        let tr = a.iter().copied().try_reduce(|acc, x| if x > 0 { Some(acc + x) } else { None });
+        let eb = a.iter().eq_by(b.iter(), |x, y| *x * 10 == *y);
+        let cb: i64 = match a.iter().cmp_by(b.iter(), |x, y| (*x * 10).cmp(y)) {
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1,
+        };
+        (tr, eb, cb)
+    }
+
+    pub fn map_set_consume() -> (i64, i64) {
+        let mut m: HashMap<i64, i64> = HashMap::new();
+        m.insert(2, 20);
+        m.insert(3, 30);
+        let mut ms: i64 = 0;
+        for (k, v) in m { ms += k + v; }
+        let mut s: HashSet<i64> = HashSet::new();
+        s.insert(5);
+        s.insert(7);
+        let mut ss: i64 = 0;
+        for x in s { ss += x; }
+        (ms, ss)
+    }
+
+    pub fn macro_consts() -> (&'static str, &'static str, &'static str) {
+        let v = concat!("v", 1u8, '.', 0, '_', 1_000i64, true);
+        let oe = option_env!("NO_SUCH_VAR").unwrap_or("fallback");
+        let ev = env!("CARGO_PKG_VERSION");
+        (v, oe, ev)
+    }
+
+    #[test]
+    fn test_wave57d_runtime() {
+        let a = [1i64, 2, 3];
+        let b = [10i64, 20, 30];
+        let r1 = try_red_eq_cmp(&a, &b);
+        assert_eq!(r1.0, Some(Some(6)));
+        assert_eq!((r1.1, r1.2), (true, 0));
+        let neg = [1i64, -2, 3];
+        assert_eq!(try_red_eq_cmp(&neg, &b).0, None);
+        assert_eq!(map_set_consume(), (55, 12));
+        assert_eq!(macro_consts(), ("v1.0_1000true", "fallback", "0.1.0"));
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(!out.code.contains(".try_reduce("))
+    assert(!out.code.contains(".eq_by("))
+    assert(!out.code.contains(".cmp_by("))
+    assert(out.code.contains("\"v1.0_1000true\""))
+    assert(out.code.contains("\"0.1.0\""))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave57d_try_red_eq_cmp_macros", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }

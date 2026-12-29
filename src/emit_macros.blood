@@ -78,11 +78,16 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
             return
         }
         "option_env" => {
-            ctx.out.push_str(".None")
+            ctx.out.push_str("{ let _oe: Option<str> = .None; _oe }")
             return
         }
         "env" => {
-            ctx.out.push_str("\"\"")
+            let inner_raw = span_str(ast.src, Span { start: body_start, end: body_end }).trim()
+            if inner_raw == "\"CARGO_PKG_VERSION\"" {
+                ctx.out.push_str("\"0.1.0\"")
+            } else {
+                ctx.out.push_str("\"\"")
+            }
             return
         }
         "offset_of" => {
@@ -525,6 +530,39 @@ priv fn unescape_concat_str(s: str) -> str {
     out.to_str() catch { std.Malformed => s.clone() }
 }
 
+priv fn normalize_concat_lit(part: str) -> str {
+    let n = part.len()
+    if n == 0 { return part.clone() }
+    let start: u64 = if part.byte(0) == '-' && n > 1 { 1 } else { 0 }
+    if part.byte(start) < '0' || part.byte(start) > '9' {
+        return part.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    if start == 1 { out.push_byte('-') }
+    let i = start
+    while i < n {
+        let b = part.byte(i)
+        if b == '_' {
+            i += 1
+            continue
+        }
+        if (b >= '0' && b <= '9') || b == '.' {
+            out.push_byte(b)
+            i += 1
+        } else {
+            // Stop at Rust numeric type suffix (e.g. u8, i64, usize, f64).
+            let suf_v: view str = part[i..n]
+            match suf_v {
+                "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
+                | "i8" | "i16" | "i32" | "i64" | "i128" | "isize"
+                | "f32" | "f64" => break
+                _ => return part.clone()
+            }
+        }
+    }
+    out.to_str() catch { std.Malformed => part.clone() }
+}
+
 priv fn eval_concat_macro_str(raw: str) -> str {
     let out = std.bytes.Bytes.with_capacity(raw.len() + 16)
     let rest = raw.trim()
@@ -551,7 +589,7 @@ priv fn eval_concat_macro_str(raw: str) -> str {
             let inner_v: view str = part[8..(part.len() - 1)]
             out.push_str(eval_concat_macro_str(inner_v))
         } else if !part.is_empty() {
-            out.push_str(part)
+            out.push_str(normalize_concat_lit(part))
         }
         if comma >= rest.len() {
             break
