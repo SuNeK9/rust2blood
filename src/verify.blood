@@ -263,6 +263,71 @@ pub fn sample_literal_for(ty: str, index: u64, edges: bool, mut rng: Rng) -> str
     "${n}${ty}"
 }
 
+priv fn verify_str_set_arg_exprs(arg: BridgeArg, s: u64) -> (str, str) {
+    let osz = arg.orig_size
+    let is_bset = osz.starts_with("str_set:bset:")
+    let is_owned = osz.ends_with(":string")
+    let rsty = if is_bset { "std::collections::BTreeSet" } else { "std::collections::HashSet" }
+    let n = s % 5
+    let words = ["k0", "k1", "k2", "k3", "k4"]
+    let ob = std.bytes.Bytes.with_capacity(64)
+    let bb = std.bytes.Bytes.with_capacity(64)
+    ob.push_str("&${rsty}::from([")
+    bb.push_str("&${rsty}::from([")
+    for k in 0..n {
+        if k > 0 { ob.push_str(", "); bb.push_str(", ") }
+        let w = words[k]
+        ob.push_str(if is_owned { "\"${w}\".to_string()" } else { "\"${w}\"" })
+        bb.push_str("\"${w}\".to_string()")
+    }
+    ob.push_str("])")
+    bb.push_str("])")
+    (verify_bytes_str(move ob), verify_bytes_str(move bb))
+}
+
+priv fn verify_str_map_meta(s: str, prefix_len: u64) -> (str, str, str, str) {
+    if s.len() <= prefix_len { return ("", "", "", "") }
+    let rest_v: view str = s[prefix_len..s.len()]
+    let rest = rest_v.to_owned()
+    let c1 = rest.find(":") catch { NotFound { .. } => return ("", "", "", "") }
+    let kind_v: view str = rest[0..c1]
+    let r2_v: view str = rest[(c1 + 1)..rest.len()]
+    let r2 = r2_v.to_owned()
+    let c2 = r2.find(":") catch { NotFound { .. } => return ("", "", "", "") }
+    let ko_v: view str = r2[0..c2]
+    let vo_v: view str = r2[(c2 + 1)..r2.len()]
+    let vo = vo_v.to_owned()
+    let va = if vo == "str" || vo == "string" { "str" } else { normalize_abi_scalar_or_size(vo) }
+    (kind_v.to_owned(), ko_v.to_owned(), va, vo)
+}
+
+priv fn verify_str_map_arg_exprs(arg: BridgeArg, s: u64, edges: bool, mut rng: Rng) -> (str, str) {
+    let (mk, ko, va, vo) = verify_str_map_meta(arg.orig_size, 8)
+    let rmty = if mk == "btree" { "std::collections::BTreeMap" } else { "std::collections::HashMap" }
+    let n = s % 5
+    let ob = std.bytes.Bytes.with_capacity(96)
+    let bb = std.bytes.Bytes.with_capacity(96)
+    ob.push_str("&${rmty}::from([")
+    bb.push_str("&${rmty}::from([")
+    for k in 0..n {
+        if k > 0 { ob.push_str(", "); bb.push_str(", ") }
+        let ok = if ko == "string" { "\"k${k}\".to_string()" } else { "\"k${k}\"" }
+        if va == "str" {
+            let ov = if vo == "string" { "\"v${k}\".to_string()" } else { "\"v${k}\"" }
+            ob.push_str("(${ok}, ${ov})")
+            bb.push_str("(\"k${k}\".to_string(), \"v${k}\".to_string())")
+        } else {
+            let vl = sample_literal_for(va, k + s + 1, edges, mut rng)
+            let ov = if vo == "usize" || vo == "isize" { "(${vl}) as ${vo}" } else { vl.clone() }
+            ob.push_str("(${ok}, ${ov})")
+            bb.push_str("(\"k${k}\".to_string(), ${vl})")
+        }
+    }
+    ob.push_str("])")
+    bb.push_str("])")
+    (verify_bytes_str(move ob), verify_bytes_str(move bb))
+}
+
 priv fn verify_set_arg_exprs(arg: BridgeArg, s: u64, mut rng: Rng) -> (str, str) {
     let osz = arg.orig_size
     let rest_v: view str = osz[4..osz.len()]
@@ -1007,6 +1072,14 @@ priv fn emit_verify_main_body(
                             bind_args.push_str("&mut __bind_a${j}_f${fi}")
                         }
                         orig_args.push_str("&mut __orig_a${j}")
+                    } else if f.args[j].orig_size.starts_with("str_set:") {
+                        let (oe, be) = verify_str_set_arg_exprs(f.args[j], s)
+                        orig_args.push_str(oe)
+                        bind_args.push_str(be)
+                    } else if f.args[j].orig_size.starts_with("str_map:") {
+                        let (oe, be) = verify_str_map_arg_exprs(f.args[j], s, opts.edges, mut rng)
+                        orig_args.push_str(oe)
+                        bind_args.push_str(be)
                     } else if f.args[j].orig_size.starts_with("set:") {
                         let (oe, be) = verify_set_arg_exprs(f.args[j], s, mut rng)
                         orig_args.push_str(oe)
@@ -1255,6 +1328,19 @@ priv fn emit_verify_main_body(
                         "{ let __t = bindings::${f.name}(${bind_a_str}).unwrap(); ${bb_s} }",
                     )
                 }
+            } else if f.orig_ret.starts_with("str_set_ret:") {
+                (
+                    "{ let mut __sv: Vec<String> = (${orig_fn_path}(${orig_a_str})).into_iter().map(|s| s.to_string()).collect(); __sv.sort(); __sv }",
+                    "{ let mut __sv: Vec<String> = (bindings::${f.name}(${bind_a_str}).unwrap()).into_iter().collect(); __sv.sort(); __sv }",
+                )
+            } else if f.orig_ret.starts_with("str_map_ret:") {
+                let (_, _, va, vo) = verify_str_map_meta(f.orig_ret, 12)
+                let v_map_o = if va == "str" { "v.to_string()" } else if va.starts_with("f") { "v.to_bits()" } else if vo == "usize" || vo == "isize" { "v as ${va}" } else { "v" }
+                let v_map_b = if va.starts_with("f") { "v.to_bits()" } else { "v" }
+                (
+                    "{ let mut __mv: Vec<_> = (${orig_fn_path}(${orig_a_str})).into_iter().map(|(k, v)| (k.to_string(), ${v_map_o})).collect(); __mv.sort_by(|a, b| a.0.cmp(&b.0)); __mv }",
+                    "{ let mut __mv: Vec<_> = (bindings::${f.name}(${bind_a_str}).unwrap()).into_iter().map(|(k, v)| (k, ${v_map_b})).collect(); __mv.sort_by(|a, b| a.0.cmp(&b.0)); __mv }",
+                )
             } else if f.orig_ret.starts_with("set_ret:") {
                 let eo_off = if f.orig_ret.starts_with("set_ret:bset:") { 13 } else { 12 }
                 let eo_v: view str = f.orig_ret[eo_off..f.orig_ret.len()]
@@ -1556,6 +1642,18 @@ priv fn emit_verify_main_body(
                     let o1 = if sfs[1].orig_ty == "usize" || sfs[1].orig_ty == "isize" { "(${l1}) as ${sfs[1].orig_ty}" } else { l1.clone() }
                     orig_args.push_str("(${o0}, ${o1})")
                     bind_args.push_str("${l0}, ${l1}")
+                    continue
+                }
+                if osz.starts_with("str_set:") {
+                    let (oe, be) = verify_str_set_arg_exprs(f.args[j], s)
+                    orig_args.push_str(oe)
+                    bind_args.push_str(be)
+                    continue
+                }
+                if osz.starts_with("str_map:") {
+                    let (oe, be) = verify_str_map_arg_exprs(f.args[j], s, opts.edges, mut rng)
+                    orig_args.push_str(oe)
+                    bind_args.push_str(be)
                     continue
                 }
                 if osz.starts_with("set:") {
@@ -1864,6 +1962,19 @@ priv fn emit_verify_main_body(
                         "{ let __t = bindings::${f.name}(${args_str}).unwrap(); ${bb_s} }",
                     )
                 }
+            } else if f.orig_ret.starts_with("str_set_ret:") {
+                (
+                    "{ let mut __sv: Vec<String> = (${orig_fn_path}(${orig_args_str})).into_iter().map(|s| s.to_string()).collect(); __sv.sort(); __sv }",
+                    "{ let mut __sv: Vec<String> = (bindings::${f.name}(${args_str}).unwrap()).into_iter().collect(); __sv.sort(); __sv }",
+                )
+            } else if f.orig_ret.starts_with("str_map_ret:") {
+                let (_, _, va, vo) = verify_str_map_meta(f.orig_ret, 12)
+                let v_map_o = if va == "str" { "v.to_string()" } else if va.starts_with("f") { "v.to_bits()" } else if vo == "usize" || vo == "isize" { "v as ${va}" } else { "v" }
+                let v_map_b = if va.starts_with("f") { "v.to_bits()" } else { "v" }
+                (
+                    "{ let mut __mv: Vec<_> = (${orig_fn_path}(${orig_args_str})).into_iter().map(|(k, v)| (k.to_string(), ${v_map_o})).collect(); __mv.sort_by(|a, b| a.0.cmp(&b.0)); __mv }",
+                    "{ let mut __mv: Vec<_> = (bindings::${f.name}(${args_str}).unwrap()).into_iter().map(|(k, v)| (k, ${v_map_b})).collect(); __mv.sort_by(|a, b| a.0.cmp(&b.0)); __mv }",
+                )
             } else if f.orig_ret.starts_with("set_ret:") {
                 let eo_off = if f.orig_ret.starts_with("set_ret:bset:") { 13 } else { 12 }
                 let eo_v: view str = f.orig_ret[eo_off..f.orig_ret.len()]

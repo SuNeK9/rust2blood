@@ -1720,6 +1720,103 @@ priv fn is_set_ret(f: BridgeFn) -> bool {
     f.orig_ret.starts_with("set_ret:")
 }
 
+priv fn parse_str_set_ty(raw: str) -> (str, str) {
+    let r = normalize_spaces(raw)
+    if r.starts_with("&") && !r.starts_with("&mut") {
+        let imm = bridge_strip_imm_ref(r)
+        if !imm.is_empty() { r = imm }
+    }
+    let kind = ""
+    let inner = ""
+    if r.starts_with("HashSet<") && r.ends_with(">") && r.len() > 9 {
+        kind = "set"
+        inner = r[8..(r.len() - 1)].trim()
+    } else if r.starts_with("BTreeSet<") && r.ends_with(">") && r.len() > 10 {
+        kind = "bset"
+        inner = r[9..(r.len() - 1)].trim()
+    } else if r.starts_with("Set<") && r.ends_with(">") && r.len() > 5 {
+        kind = "set"
+        inner = r[4..(r.len() - 1)].trim()
+    } else if r.starts_with("std.OrderedSet<") && r.ends_with(">") && r.len() > 16 {
+        kind = "bset"
+        inner = r[15..(r.len() - 1)].trim()
+    } else {
+        return ("", "")
+    }
+    let e = normalize_spaces(inner)
+    if e == "String" { (kind, "string") }
+    else if e == "str" || e == "&str" || e == "&'static str" { (kind, "str") }
+    else { ("", "") }
+}
+
+priv fn is_str_set_arg(arg: BridgeArg) -> bool {
+    arg.orig_size.starts_with("str_set:")
+}
+
+priv fn is_str_set_ret(f: BridgeFn) -> bool {
+    f.orig_ret.starts_with("str_set_ret:")
+}
+
+priv fn parse_str_map_ty(raw: str) -> (str, str, str, str) {
+    let r = normalize_spaces(raw)
+    if r.starts_with("&") && !r.starts_with("&mut") {
+        let imm = bridge_strip_imm_ref(r)
+        if !imm.is_empty() { r = imm }
+    }
+    let kind = ""
+    let inner = ""
+    if r.starts_with("HashMap<") && r.ends_with(">") && r.len() > 9 {
+        kind = "map"
+        inner = r[8..(r.len() - 1)].trim()
+    } else if r.starts_with("BTreeMap<") && r.ends_with(">") && r.len() > 10 {
+        kind = "btree"
+        inner = r[9..(r.len() - 1)].trim()
+    } else if r.starts_with("Map<") && r.ends_with(">") && r.len() > 5 {
+        kind = "map"
+        inner = r[4..(r.len() - 1)].trim()
+    } else if r.starts_with("std.OrderedMap<") && r.ends_with(">") && r.len() > 16 {
+        kind = "btree"
+        inner = r[15..(r.len() - 1)].trim()
+    } else {
+        return ("", "", "", "")
+    }
+    let parts = split_bridge_params(inner)
+    if parts.len() != 2 { return ("", "", "", "") }
+    let k_raw = normalize_spaces(parts[0])
+    let v_raw = normalize_spaces(parts[1])
+    let k_orig = if k_raw == "String" { "string" } else if k_raw == "str" || k_raw == "&str" || k_raw == "&'static str" { "str" } else { "" }
+    if k_orig.is_empty() { return ("", "", "", "") }
+    if v_raw == "String" { return (kind, k_orig, "str", "string") }
+    if v_raw == "str" || v_raw == "&str" || v_raw == "&'static str" { return (kind, k_orig, "str", "str") }
+    let v_abi = normalize_abi_scalar_or_size(v_raw)
+    if v_abi.is_empty() { return ("", "", "", "") }
+    (kind, k_orig, v_abi, v_raw)
+}
+
+priv fn parse_str_map_meta(s: str, prefix_len: u64) -> (str, str, str, str) {
+    if s.len() <= prefix_len { return ("", "", "", "") }
+    let rest_v: view str = s[prefix_len..s.len()]
+    let rest = rest_v.to_owned()
+    let c1 = rest.find(":") catch { NotFound { .. } => return ("", "", "", "") }
+    let kind_v: view str = rest[0..c1]
+    let r2_v: view str = rest[(c1 + 1)..rest.len()]
+    let r2 = r2_v.to_owned()
+    let c2 = r2.find(":") catch { NotFound { .. } => return ("", "", "", "") }
+    let ko_v: view str = r2[0..c2]
+    let vo_v: view str = r2[(c2 + 1)..r2.len()]
+    let vo = vo_v.to_owned()
+    let va = if vo == "str" || vo == "string" { "str" } else { normalize_abi_scalar_or_size(vo) }
+    (kind_v.to_owned(), ko_v.to_owned(), va, vo)
+}
+
+priv fn is_str_map_arg(arg: BridgeArg) -> bool {
+    arg.orig_size.starts_with("str_map:")
+}
+
+priv fn is_str_map_ret(f: BridgeFn) -> bool {
+    f.orig_ret.starts_with("str_map_ret:")
+}
+
 priv fn is_opt_str_slice_arg(arg: BridgeArg) -> bool {
     arg.orig_size == "opt_slice_str" || arg.orig_size == "opt_slice_string" || arg.orig_size == "opt_vec_str" || arg.orig_size == "opt_vec_string"
 }
@@ -1744,7 +1841,7 @@ priv fn has_mut_vec_str_arg(f: BridgeFn) -> bool {
 
 priv fn has_str_slice_arg(f: BridgeFn) -> bool {
     for j in 0..f.args.len() {
-        if is_str_slice_arg(f.args[j]) || is_opt_str_slice_arg(f.args[j]) || is_mut_vec_str_arg(f.args[j]) || is_map_arg(f.args[j]) || is_set_arg(f.args[j]) {
+        if is_str_slice_arg(f.args[j]) || is_opt_str_slice_arg(f.args[j]) || is_mut_vec_str_arg(f.args[j]) || is_map_arg(f.args[j]) || is_set_arg(f.args[j]) || is_str_set_arg(f.args[j]) || is_str_map_arg(f.args[j]) {
             return true
         }
     }
@@ -1753,7 +1850,16 @@ priv fn has_str_slice_arg(f: BridgeFn) -> bool {
 
 priv fn push_rs_str_slice_pack(mut wrappers: std.bytes.Bytes, f: BridgeFn) {
     for mj in 0..f.args.len() {
-        if is_set_arg(f.args[mj]) {
+        if is_str_set_arg(f.args[mj]) {
+            wrappers.push_str("        let mut x${mj}_data: Vec<u8> = Vec::new();\n        let mut x${mj}_lens: Vec<u64> = Vec::new();\n        for _s in x${mj}.iter() { let _b = _s.as_bytes(); x${mj}_data.extend_from_slice(_b); x${mj}_lens.push(_b.len() as u64); }\n")
+        } else if is_str_map_arg(f.args[mj]) {
+            let (_, _, va, _) = parse_str_map_meta(f.args[mj].orig_size, 8)
+            if va == "str" {
+                wrappers.push_str("        let mut x${mj}_kdata: Vec<u8> = Vec::new();\n        let mut x${mj}_klens: Vec<u64> = Vec::new();\n        let mut x${mj}_vdata: Vec<u8> = Vec::new();\n        let mut x${mj}_vlens: Vec<u64> = Vec::new();\n        for (_k, _v) in x${mj}.iter() { let _kb = _k.as_bytes(); let _vb = _v.as_bytes(); x${mj}_kdata.extend_from_slice(_kb); x${mj}_klens.push(_kb.len() as u64); x${mj}_vdata.extend_from_slice(_vb); x${mj}_vlens.push(_vb.len() as u64); }\n")
+            } else {
+                wrappers.push_str("        let mut x${mj}_kdata: Vec<u8> = Vec::new();\n        let mut x${mj}_klens: Vec<u64> = Vec::new();\n        let mut x${mj}_vals: Vec<${va}> = Vec::with_capacity(x${mj}.len());\n        for (_k, &_v) in x${mj}.iter() { let _kb = _k.as_bytes(); x${mj}_kdata.extend_from_slice(_kb); x${mj}_klens.push(_kb.len() as u64); x${mj}_vals.push(_v); }\n")
+            }
+        } else if is_set_arg(f.args[mj]) {
             let (_, e_abi, _) = parse_set_meta(f.args[mj].orig_size, 4)
             wrappers.push_str("        let x${mj}_sv: Vec<${e_abi}> = x${mj}.iter().copied().collect();\n")
         } else if is_map_arg(f.args[mj]) {
@@ -2076,6 +2182,14 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str, enums: Map<str
             for si in 0..sfs.len() { struct_fs.push(sfs[si].clone()) }
             orig_size = "opt_vec_struct:${sname}"
             ty = "Option<[struct:${sname}]>"
+        } else if parse_str_set_ty(rnorm).0.len() > 0 {
+            let (sk, eo) = parse_str_set_ty(rnorm)
+            orig_size = "str_set:${sk}:${eo}"
+            ty = "[str]"
+        } else if parse_str_map_ty(rnorm).0.len() > 0 {
+            let (mk, ko, va, vo) = parse_str_map_ty(rnorm)
+            orig_size = "str_map:${mk}:${ko}:${vo}"
+            ty = "str_map:${va}"
         } else if parse_numeric_set_ty(rnorm).0.len() > 0 {
             let (sk, ea, eo) = parse_numeric_set_ty(rnorm)
             orig_size = "set:${sk}:${eo}"
@@ -2332,6 +2446,14 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str, enums: Map<str
             for si in 0..sfs.len() { struct_fs.push(sfs[si].clone()) }
             orig_size = "opt_vec_struct:${sname}"
             ty = "Option<[struct:${sname}]>"
+        } else if !is_mut && parse_str_set_ty(norm).0.len() > 0 {
+            let (sk, eo) = parse_str_set_ty(norm)
+            orig_size = "str_set:${sk}:${eo}"
+            ty = "[str]"
+        } else if !is_mut && parse_str_map_ty(norm).0.len() > 0 {
+            let (mk, ko, va, vo) = parse_str_map_ty(norm)
+            orig_size = "str_map:${mk}:${ko}:${vo}"
+            ty = "str_map:${va}"
         } else if !is_mut && parse_numeric_set_ty(norm).0.len() > 0 {
             let (sk, ea, eo) = parse_numeric_set_ty(norm)
             orig_size = "set:${sk}:${eo}"
@@ -2429,7 +2551,7 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str, enums: Map<str
             ty = norm
         }
     }
-    if struct_fs.is_empty() && !is_abi_scalar(ty) && !is_abi_slice(ty) && ty != "[str]" && ty != "mut [str]" && !ty.starts_with("map:") && !(is_abi_option(ty) && (is_abi_scalar(abi_option_inner(ty)) || abi_option_inner(ty) == "str" || abi_option_inner(ty) == "[str]" || is_abi_imm_slice(abi_option_inner(ty)))) {
+    if struct_fs.is_empty() && !is_abi_scalar(ty) && !is_abi_slice(ty) && ty != "[str]" && ty != "mut [str]" && !ty.starts_with("map:") && !ty.starts_with("str_map:") && !(is_abi_option(ty) && (is_abi_scalar(abi_option_inner(ty)) || abi_option_inner(ty) == "str" || abi_option_inner(ty) == "[str]" || is_abi_imm_slice(abi_option_inner(ty)))) {
         fail BridgeError { message: "${fn_name}.${field}: unsupported ABI type" }
     }
     BridgeArg { name: field, ty: ty, is_mut: is_mut, orig_size: orig_size, enum_variants: move enum_vs, struct_fields: move struct_fs }
@@ -2629,6 +2751,14 @@ priv fn parse_pub_fn_line_impl(line: str, is_rust: bool, enums: Map<str, Vec<str
     if ret_norm == "()" {
         orig_ret = "unit"
         ret_ty = "u8"
+    } else if parse_str_set_ty(ret_norm).0.len() > 0 {
+        let (sk, eo) = parse_str_set_ty(ret_norm)
+        orig_ret = "str_set_ret:${sk}:${eo}"
+        ret_ty = "Vec<str>"
+    } else if parse_str_map_ty(ret_norm).0.len() > 0 {
+        let (mk, ko, va, vo) = parse_str_map_ty(ret_norm)
+        orig_ret = "str_map_ret:${mk}:${ko}:${vo}"
+        ret_ty = "Map<str, ${va}>"
     } else if parse_numeric_set_ty(ret_norm).0.len() > 0 {
         let (sk, ea, eo) = parse_numeric_set_ty(ret_norm)
         orig_ret = "set_ret:${sk}:${eo}"
@@ -3008,6 +3138,19 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
             out.push_str("x${i}_in: [${elem}], mut x${i}_out: [${elem}], mut x${i}_out_len: [u64]")
             continue
         }
+        if is_export && is_str_map_arg(arg) {
+            let (_, _, va, _) = parse_str_map_meta(arg.orig_size, 8)
+            if va == "str" {
+                out.push_str("x${i}_kdata: [u8], x${i}_klens: [u64], x${i}_vdata: [u8], x${i}_vlens: [u64]")
+            } else {
+                out.push_str("x${i}_kdata: [u8], x${i}_klens: [u64], x${i}_vals: [${va}]")
+            }
+            continue
+        }
+        if is_export && is_str_set_arg(arg) {
+            out.push_str("x${i}_data: [u8], x${i}_lens: [u64]")
+            continue
+        }
         if is_export && is_map_arg(arg) {
             let (_, ka, va, _, _) = parse_map_meta(arg.orig_size, 4)
             out.push_str("x${i}_keys: [${ka}], x${i}_vals: [${va}]")
@@ -3148,6 +3291,17 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
         let (_, ka, va, _, _) = parse_map_meta(f.orig_ret, 8)
         if f.args.len() > 0 { out.push_str(", ") }
         out.push_str("mut out_keys: [${ka}], mut out_vals: [${va}], mut out_len: [u64]) -> u8 {\n    ")
+    } else if is_export && is_str_map_ret(f) {
+        let (_, _, va, _) = parse_str_map_meta(f.orig_ret, 12)
+        if f.args.len() > 0 { out.push_str(", ") }
+        if va == "str" {
+            out.push_str("mut out_kdata: [u8], mut out_kdata_n: [u64], mut out_klens: [u64], mut out_vdata: [u8], mut out_vdata_n: [u64], mut out_vlens: [u64], mut out_count: [u64]) -> u8 {\n    ")
+        } else {
+            out.push_str("mut out_kdata: [u8], mut out_kdata_n: [u64], mut out_klens: [u64], mut out_vals: [${va}], mut out_count: [u64]) -> u8 {\n    ")
+        }
+    } else if is_export && is_str_set_ret(f) {
+        if f.args.len() > 0 { out.push_str(", ") }
+        out.push_str("mut out_data: [u8], mut out_data_n: [u64], mut out_lens: [u64], mut out_count: [u64]) -> u8 {\n    ")
     } else if is_export && is_vec_str_ret(f) {
         if f.args.len() > 0 { out.push_str(", ") }
         out.push_str("mut out_data: [u8], mut out_data_n: [u64], mut out_lens: [u64], mut out_count: [u64]")
@@ -3298,6 +3452,10 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
                 call_buf.push_str("(if x${i}_has != 0 { Option.Some((x${i}_f0, x${i}_f1, x${i}_f2)) } else { Option.None })")
             } else if f.args[i].orig_size == "opt_tuple2" && f.args[i].struct_fields.len() == 2 {
                 call_buf.push_str("(if x${i}_has != 0 { Option.Some((x${i}_f0, x${i}_f1)) } else { Option.None })")
+            } else if is_str_set_arg(f.args[i]) {
+                call_buf.push_str("_st${i}")
+            } else if is_str_map_arg(f.args[i]) {
+                call_buf.push_str("_mp${i}")
             } else if is_set_arg(f.args[i]) {
                 call_buf.push_str("_st${i}")
             } else if is_map_arg(f.args[i]) {
@@ -3393,7 +3551,17 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
         }
         if has_ms {
             for mi in 0..f.args.len() {
-                if is_set_arg(f.args[mi]) {
+                if is_str_set_arg(f.args[mi]) {
+                    out.push_str("let _st${mi}: Set<str> = Set.new()\n    let _sso${mi}: u64 = 0\n    for _ssi${mi} in 0..x${mi}_lens.len() {\n        let _ssl${mi} = x${mi}_lens[_ssi${mi}]\n        let _sse${mi} = if _sso${mi} + _ssl${mi} <= x${mi}_data.len() { _sso${mi} + _ssl${mi} } else { x${mi}_data.len() }\n        let _ssb${mi} = if _sso${mi} < _sse${mi} { std.text.from_utf8_slice(x${mi}_data[_sso${mi}.._sse${mi}]) catch { std.Malformed { .. } => \"\" } } else { \"\" }\n        let _ = _st${mi}.insert(_ssb${mi})\n        _sso${mi} = _sse${mi}\n    }\n    ")
+                } else if is_str_map_arg(f.args[mi]) {
+                    let (mk, _, va, _) = parse_str_map_meta(f.args[mi].orig_size, 8)
+                    let mty = if mk == "btree" { "std.OrderedMap" } else { "Map" }
+                    if va == "str" {
+                        out.push_str("let _mp${mi}: ${mty}<str, str> = ${mty}.new()\n    let _ko${mi}: u64 = 0\n    let _vo${mi}: u64 = 0\n    let _mn${mi} = if x${mi}_klens.len() < x${mi}_vlens.len() { x${mi}_klens.len() } else { x${mi}_vlens.len() }\n    for _mi${mi} in 0.._mn${mi} {\n        let _ke${mi} = if _ko${mi} + x${mi}_klens[_mi${mi}] <= x${mi}_kdata.len() { _ko${mi} + x${mi}_klens[_mi${mi}] } else { x${mi}_kdata.len() }\n        let _ve${mi} = if _vo${mi} + x${mi}_vlens[_mi${mi}] <= x${mi}_vdata.len() { _vo${mi} + x${mi}_vlens[_mi${mi}] } else { x${mi}_vdata.len() }\n        let _ks${mi} = if _ko${mi} < _ke${mi} { std.text.from_utf8_slice(x${mi}_kdata[_ko${mi}.._ke${mi}]) catch { std.Malformed { .. } => \"\" } } else { \"\" }\n        let _vs${mi} = if _vo${mi} < _ve${mi} { std.text.from_utf8_slice(x${mi}_vdata[_vo${mi}.._ve${mi}]) catch { std.Malformed { .. } => \"\" } } else { \"\" }\n        _mp${mi}.insert(_ks${mi}, _vs${mi})\n        _ko${mi} = _ke${mi}\n        _vo${mi} = _ve${mi}\n    }\n    ")
+                    } else {
+                        out.push_str("let _mp${mi}: ${mty}<str, ${va}> = ${mty}.new()\n    let _ko${mi}: u64 = 0\n    let _mn${mi} = if x${mi}_klens.len() < x${mi}_vals.len() { x${mi}_klens.len() } else { x${mi}_vals.len() }\n    for _mi${mi} in 0.._mn${mi} {\n        let _ke${mi} = if _ko${mi} + x${mi}_klens[_mi${mi}] <= x${mi}_kdata.len() { _ko${mi} + x${mi}_klens[_mi${mi}] } else { x${mi}_kdata.len() }\n        let _ks${mi} = if _ko${mi} < _ke${mi} { std.text.from_utf8_slice(x${mi}_kdata[_ko${mi}.._ke${mi}]) catch { std.Malformed { .. } => \"\" } } else { \"\" }\n        _mp${mi}.insert(_ks${mi}, x${mi}_vals[_mi${mi}])\n        _ko${mi} = _ke${mi}\n    }\n    ")
+                    }
+                } else if is_set_arg(f.args[mi]) {
                     let (_, ea, _) = parse_set_meta(f.args[mi].orig_size, 4)
                     out.push_str("let _st${mi}: Set<${ea}> = Set.new()\n    for _si${mi} in 0..x${mi}.len() { let _ = _st${mi}.insert(x${mi}[_si${mi}]) }\n    ")
                 } else if is_map_arg(f.args[mi]) {
@@ -3577,6 +3745,15 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
             out.push_str("let _st = ${call_str}\n    let _n: u64 = 0\n    for _sv in _st.items() {\n        if _n >= out_vec.len() { break }\n        out_vec[_n] = _sv\n        _n += 1\n    }\n    if out_vec_len.len() > 0 { out_vec_len[0] = _n }\n    1")
         } else if is_map_ret(f) {
             out.push_str("let _mp = ${call_str}\n    let _n: u64 = 0\n    for _me in _mp.entries() {\n        let (_mk, _mv) = _me\n        if _n >= out_keys.len() || _n >= out_vals.len() { break }\n        out_keys[_n] = _mk\n        out_vals[_n] = _mv\n        _n += 1\n    }\n    if out_len.len() > 0 { out_len[0] = _n }\n    1")
+        } else if is_str_map_ret(f) {
+            let (_, _, va, _) = parse_str_map_meta(f.orig_ret, 12)
+            if va == "str" {
+                out.push_str("let _mp = ${call_str}\n    let _koff: u64 = 0\n    let _voff: u64 = 0\n    let _n: u64 = 0\n    for _me in _mp.entries() {\n        let (_mk, _mv) = _me\n        if _n >= out_klens.len() || _n >= out_vlens.len() { break }\n        if _koff + _mk.len() > out_kdata.len() || _voff + _mv.len() > out_vdata.len() { break }\n        for _bi in 0.._mk.len() { out_kdata[_koff + _bi] = _mk.byte(_bi) }\n        for _bi in 0.._mv.len() { out_vdata[_voff + _bi] = _mv.byte(_bi) }\n        out_klens[_n] = _mk.len()\n        out_vlens[_n] = _mv.len()\n        _koff += _mk.len()\n        _voff += _mv.len()\n        _n += 1\n    }\n    if out_kdata_n.len() > 0 { out_kdata_n[0] = _koff }\n    if out_vdata_n.len() > 0 { out_vdata_n[0] = _voff }\n    if out_count.len() > 0 { out_count[0] = _n }\n    1")
+            } else {
+                out.push_str("let _mp = ${call_str}\n    let _koff: u64 = 0\n    let _n: u64 = 0\n    for _me in _mp.entries() {\n        let (_mk, _mv) = _me\n        if _n >= out_klens.len() || _n >= out_vals.len() { break }\n        if _koff + _mk.len() > out_kdata.len() { break }\n        for _bi in 0.._mk.len() { out_kdata[_koff + _bi] = _mk.byte(_bi) }\n        out_klens[_n] = _mk.len()\n        out_vals[_n] = _mv\n        _koff += _mk.len()\n        _n += 1\n    }\n    if out_kdata_n.len() > 0 { out_kdata_n[0] = _koff }\n    if out_count.len() > 0 { out_count[0] = _n }\n    1")
+            }
+        } else if is_str_set_ret(f) {
+            out.push_str("let _st = ${call_str}\n    let _doff: u64 = 0\n    let _packed: u64 = 0\n    for _sw in _st.items() {\n        if _packed >= out_lens.len() || _doff + _sw.len() > out_data.len() { break }\n        for _bi in 0.._sw.len() { out_data[_doff + _bi] = _sw.byte(_bi) }\n        out_lens[_packed] = _sw.len()\n        _doff += _sw.len()\n        _packed += 1\n    }\n    if out_data_n.len() > 0 { out_data_n[0] = _doff }\n    if out_count.len() > 0 { out_count[0] = _packed }\n    1")
         } else if is_vec_str_ret(f) {
             if is_abi_option(f.result) {
                 out.push_str("match ${call_str} {\n        .Some(_sv) => {\n")
@@ -3861,7 +4038,7 @@ priv fn gen_port_stub(ns: str, fns: Vec<BridgeFn>) -> str {
 
 priv fn push_c_proto(mut out: std.bytes.Bytes, f: BridgeFn) {
     out.push_str("extern ")
-    if is_abi_option(f.result) || is_abi_result(f.result) || f.result == "str" || is_abi_vec_return(f.result) || is_abi_tuple2(f.result) || is_abi_tuple3(f.result) || f.ret_struct_fields.len() > 0 || is_vec_str_ret(f) || is_map_ret(f) {
+    if is_abi_option(f.result) || is_abi_result(f.result) || f.result == "str" || is_abi_vec_return(f.result) || is_abi_tuple2(f.result) || is_abi_tuple3(f.result) || f.ret_struct_fields.len() > 0 || is_vec_str_ret(f) || is_map_ret(f) || is_str_set_ret(f) || is_str_map_ret(f) {
         out.push_str("uint8_t")
     } else {
         out.push_str(abi_to_c_type(f.result))
@@ -3869,7 +4046,7 @@ priv fn push_c_proto(mut out: std.bytes.Bytes, f: BridgeFn) {
     out.push_str(" ba_")
     out.push_str(f.name)
     out.push_byte('(')
-    let has_params = f.args.len() > 0 || is_abi_option(f.result) || is_abi_result(f.result) || f.result == "str" || is_abi_vec_return(f.result) || is_abi_tuple2(f.result) || is_abi_tuple3(f.result) || f.ret_struct_fields.len() > 0 || is_vec_str_ret(f) || is_map_ret(f)
+    let has_params = f.args.len() > 0 || is_abi_option(f.result) || is_abi_result(f.result) || f.result == "str" || is_abi_vec_return(f.result) || is_abi_tuple2(f.result) || is_abi_tuple3(f.result) || f.ret_struct_fields.len() > 0 || is_vec_str_ret(f) || is_map_ret(f) || is_str_set_ret(f) || is_str_map_ret(f)
     if !has_params {
         out.push_str("void")
     } else {
@@ -3895,7 +4072,14 @@ priv fn push_c_proto(mut out: std.bytes.Bytes, f: BridgeFn) {
                 out.push_str("const uint8_t *x${j}_data_in_ptr, size_t x${j}_data_in_len, const uint64_t *x${j}_lens_in_ptr, size_t x${j}_lens_in_len, uint8_t *x${j}_out_data_ptr, size_t x${j}_out_data_len, uint64_t *x${j}_out_data_n_ptr, size_t x${j}_out_data_n_len, uint64_t *x${j}_out_lens_ptr, size_t x${j}_out_lens_len, uint64_t *x${j}_out_count_ptr, size_t x${j}_out_count_len")
             } else if is_opt_str_slice_arg(f.args[j]) {
                 out.push_str("uint8_t x${j}_has, const uint8_t *x${j}_data_ptr, size_t x${j}_data_len, const uint64_t *x${j}_lens_ptr, size_t x${j}_lens_len")
-            } else if is_str_slice_arg(f.args[j]) {
+            } else if is_str_map_arg(f.args[j]) {
+                let (_, _, va, _) = parse_str_map_meta(f.args[j].orig_size, 8)
+                if va == "str" {
+                    out.push_str("const uint8_t *x${j}_kdata_ptr, size_t x${j}_kdata_len, const uint64_t *x${j}_klens_ptr, size_t x${j}_klens_len, const uint8_t *x${j}_vdata_ptr, size_t x${j}_vdata_len, const uint64_t *x${j}_vlens_ptr, size_t x${j}_vlens_len")
+                } else {
+                    out.push_str("const uint8_t *x${j}_kdata_ptr, size_t x${j}_kdata_len, const uint64_t *x${j}_klens_ptr, size_t x${j}_klens_len, const ${abi_to_c_type(va)} *x${j}_vals_ptr, size_t x${j}_vals_len")
+                }
+            } else if is_str_slice_arg(f.args[j]) || is_str_set_arg(f.args[j]) {
                 out.push_str("const uint8_t *x${j}_data_ptr, size_t x${j}_data_len, const uint64_t *x${j}_lens_ptr, size_t x${j}_lens_len")
             } else if is_opt_struct_slice_arg(f.args[j]) {
                 out.push_str("uint8_t x${j}_has")
@@ -3992,7 +4176,15 @@ priv fn push_c_proto(mut out: std.bytes.Bytes, f: BridgeFn) {
             let (_, ka, va, _, _) = parse_map_meta(f.orig_ret, 8)
             if f.args.len() > 0 { out.push_str(", ") }
             out.push_str("${abi_to_c_type(ka)} *out_keys_ptr, size_t out_keys_len, ${abi_to_c_type(va)} *out_vals_ptr, size_t out_vals_len, uint64_t *out_len_ptr, size_t out_len_len")
-        } else if is_vec_str_ret(f) {
+        } else if is_str_map_ret(f) {
+            let (_, _, va, _) = parse_str_map_meta(f.orig_ret, 12)
+            if f.args.len() > 0 { out.push_str(", ") }
+            if va == "str" {
+                out.push_str("uint8_t *out_kdata_ptr, size_t out_kdata_len, uint64_t *out_kdata_n_ptr, size_t out_kdata_n_len, uint64_t *out_klens_ptr, size_t out_klens_len, uint8_t *out_vdata_ptr, size_t out_vdata_len, uint64_t *out_vdata_n_ptr, size_t out_vdata_n_len, uint64_t *out_vlens_ptr, size_t out_vlens_len, uint64_t *out_count_ptr, size_t out_count_len")
+            } else {
+                out.push_str("uint8_t *out_kdata_ptr, size_t out_kdata_len, uint64_t *out_kdata_n_ptr, size_t out_kdata_n_len, uint64_t *out_klens_ptr, size_t out_klens_len, ${abi_to_c_type(va)} *out_vals_ptr, size_t out_vals_len, uint64_t *out_count_ptr, size_t out_count_len")
+            }
+        } else if is_vec_str_ret(f) || is_str_set_ret(f) {
             if f.args.len() > 0 { out.push_str(", ") }
             out.push_str("uint8_t *out_data_ptr, size_t out_data_len, uint64_t *out_data_n_ptr, size_t out_data_n_len, uint64_t *out_lens_ptr, size_t out_lens_len, uint64_t *out_count_ptr, size_t out_count_len")
             if is_abi_result(f.result) {
@@ -4223,6 +4415,28 @@ priv fn gen_bindings_rs(fns: Vec<BridgeFn>, batch_fns: Vec<str>) -> str {
                 externs.push_str("x${j}_has: u8, x${j}_data: *const u8, x${j}_data_len: usize, x${j}_lens: *const u64, x${j}_lens_len: usize")
                 wrappers.push_str(if is_owned_s { "x${j}: Option<&[String]>" } else { "x${j}: Option<&[&str]>" })
                 call_args.push_str("x${j}_has, x${j}_data.as_ptr(), x${j}_data.len(), x${j}_lens.as_ptr(), x${j}_lens.len()")
+                continue
+            }
+            if is_str_set_arg(f.args[j]) {
+                let sk_b = f.args[j].orig_size.starts_with("str_set:bset:")
+                let rsty = if sk_b { "std::collections::BTreeSet" } else { "std::collections::HashSet" }
+                externs.push_str("x${j}_data: *const u8, x${j}_data_len: usize, x${j}_lens: *const u64, x${j}_lens_len: usize")
+                wrappers.push_str("x${j}: &${rsty}<String>")
+                call_args.push_str("x${j}_data.as_ptr(), x${j}_data.len(), x${j}_lens.as_ptr(), x${j}_lens.len()")
+                continue
+            }
+            if is_str_map_arg(f.args[j]) {
+                let (mk, _, va, _) = parse_str_map_meta(f.args[j].orig_size, 8)
+                let rmty = if mk == "btree" { "std::collections::BTreeMap" } else { "std::collections::HashMap" }
+                if va == "str" {
+                    externs.push_str("x${j}_kdata: *const u8, x${j}_kdata_len: usize, x${j}_klens: *const u64, x${j}_klens_len: usize, x${j}_vdata: *const u8, x${j}_vdata_len: usize, x${j}_vlens: *const u64, x${j}_vlens_len: usize")
+                    wrappers.push_str("x${j}: &${rmty}<String, String>")
+                    call_args.push_str("x${j}_kdata.as_ptr(), x${j}_kdata.len(), x${j}_klens.as_ptr(), x${j}_klens.len(), x${j}_vdata.as_ptr(), x${j}_vdata.len(), x${j}_vlens.as_ptr(), x${j}_vlens.len()")
+                } else {
+                    externs.push_str("x${j}_kdata: *const u8, x${j}_kdata_len: usize, x${j}_klens: *const u64, x${j}_klens_len: usize, x${j}_vals: *const ${va}, x${j}_vals_len: usize")
+                    wrappers.push_str("x${j}: &${rmty}<String, ${va}>")
+                    call_args.push_str("x${j}_kdata.as_ptr(), x${j}_kdata.len(), x${j}_klens.as_ptr(), x${j}_klens.len(), x${j}_vals.as_ptr(), x${j}_vals.len()")
+                }
                 continue
             }
             if is_str_slice_arg(f.args[j]) {
@@ -4569,6 +4783,37 @@ priv fn gen_bindings_rs(fns: Vec<BridgeFn>, batch_fns: Vec<str>) -> str {
             wrappers.push_str(") -> Result<${rmty}<${ka}, ${va}>, i32> {\n    // SAFETY: out buffers live through the synchronous call.\n    unsafe {\n        let status = blood_thread_enter();\n        if status != 0 { return Err(status); }\n")
             if has_str_slice_arg(f) { push_rs_str_slice_pack(mut wrappers, f) }
             wrappers.push_str("        let mut out_keys = vec![<${ka} as Default>::default(); 1024];\n        let mut out_vals = vec![<${va} as Default>::default(); 1024];\n        let mut out_len = [0u64; 1];\n        let _tag = ba_${f.name}(${call_str});\n        let trap = blood_last_trap_code();\n        blood_thread_leave();\n        if trap != 0 { return Err(trap); }\n        let _n = (out_len[0] as usize).min(1024);\n        let mut _pairs: Vec<(${ka}, ${va})> = (0.._n).map(|_i| (out_keys[_i], out_vals[_i])).collect();\n        _pairs.sort_by_key(|_p| _p.0);\n        Ok(_pairs.into_iter().collect())\n    }\n}\n")
+        } else if is_str_map_ret(f) {
+            let (mk, _, va, _) = parse_str_map_meta(f.orig_ret, 12)
+            let rmty = if mk == "btree" { "std::collections::BTreeMap" } else { "std::collections::HashMap" }
+            let vrty = if va == "str" { "String" } else { va.clone() }
+            if f.args.len() > 0 { externs.push_str(", "); call_args.push_str(", ") }
+            if va == "str" {
+                externs.push_str("out_kdata: *mut u8, out_kdata_len: usize, out_kdata_n: *mut u64, out_kdata_n_len: usize, out_klens: *mut u64, out_klens_len: usize, out_vdata: *mut u8, out_vdata_len: usize, out_vdata_n: *mut u64, out_vdata_n_len: usize, out_vlens: *mut u64, out_vlens_len: usize, out_count: *mut u64, out_count_len: usize")
+                call_args.push_str("out_kdata.as_mut_ptr(), out_kdata.len(), out_kdata_n.as_mut_ptr(), 1, out_klens.as_mut_ptr(), out_klens.len(), out_vdata.as_mut_ptr(), out_vdata.len(), out_vdata_n.as_mut_ptr(), 1, out_vlens.as_mut_ptr(), out_vlens.len(), out_count.as_mut_ptr(), 1")
+            } else {
+                externs.push_str("out_kdata: *mut u8, out_kdata_len: usize, out_kdata_n: *mut u64, out_kdata_n_len: usize, out_klens: *mut u64, out_klens_len: usize, out_vals: *mut ${va}, out_vals_len: usize, out_count: *mut u64, out_count_len: usize")
+                call_args.push_str("out_kdata.as_mut_ptr(), out_kdata.len(), out_kdata_n.as_mut_ptr(), 1, out_klens.as_mut_ptr(), out_klens.len(), out_vals.as_mut_ptr(), out_vals.len(), out_count.as_mut_ptr(), 1")
+            }
+            externs.push_str(") -> u8;\n")
+            let call_str = bridge_bytes_str(move call_args)
+            wrappers.push_str(") -> Result<${rmty}<String, ${vrty}>, i32> {\n    // SAFETY: out buffers live through the synchronous call.\n    unsafe {\n        let status = blood_thread_enter();\n        if status != 0 { return Err(status); }\n")
+            if has_str_slice_arg(f) { push_rs_str_slice_pack(mut wrappers, f) }
+            if va == "str" {
+                wrappers.push_str("        let mut out_kdata = vec![0u8; 16384];\n        let mut out_kdata_n = [0u64; 1];\n        let mut out_klens = vec![0u64; 1024];\n        let mut out_vdata = vec![0u8; 16384];\n        let mut out_vdata_n = [0u64; 1];\n        let mut out_vlens = vec![0u64; 1024];\n        let mut out_count = [0u64; 1];\n        let _tag = ba_${f.name}(${call_str});\n        let trap = blood_last_trap_code();\n        blood_thread_leave();\n        if trap != 0 { return Err(trap); }\n        let _kdn = (out_kdata_n[0] as usize).min(16384);\n        let _vdn = (out_vdata_n[0] as usize).min(16384);\n        let _cnt = (out_count[0] as usize).min(1024);\n        let mut _ko = 0usize; let mut _vo = 0usize;\n        let mut _pairs: Vec<(String, String)> = Vec::with_capacity(_cnt);\n        for _si in 0.._cnt {\n            let _ke = _ko.saturating_add(out_klens[_si] as usize).min(_kdn);\n            let _ve = _vo.saturating_add(out_vlens[_si] as usize).min(_vdn);\n            _pairs.push((String::from_utf8_lossy(&out_kdata[_ko.._ke]).into_owned(), String::from_utf8_lossy(&out_vdata[_vo.._ve]).into_owned()));\n            _ko = _ke; _vo = _ve;\n        }\n        _pairs.sort_by(|a, b| a.0.cmp(&b.0));\n        Ok(_pairs.into_iter().collect())\n    }\n}\n")
+            } else {
+                wrappers.push_str("        let mut out_kdata = vec![0u8; 16384];\n        let mut out_kdata_n = [0u64; 1];\n        let mut out_klens = vec![0u64; 1024];\n        let mut out_vals = vec![<${va} as Default>::default(); 1024];\n        let mut out_count = [0u64; 1];\n        let _tag = ba_${f.name}(${call_str});\n        let trap = blood_last_trap_code();\n        blood_thread_leave();\n        if trap != 0 { return Err(trap); }\n        let _kdn = (out_kdata_n[0] as usize).min(16384);\n        let _cnt = (out_count[0] as usize).min(1024);\n        let mut _ko = 0usize;\n        let mut _pairs: Vec<(String, ${va})> = Vec::with_capacity(_cnt);\n        for _si in 0.._cnt {\n            let _ke = _ko.saturating_add(out_klens[_si] as usize).min(_kdn);\n            _pairs.push((String::from_utf8_lossy(&out_kdata[_ko.._ke]).into_owned(), out_vals[_si]));\n            _ko = _ke;\n        }\n        _pairs.sort_by(|a, b| a.0.cmp(&b.0));\n        Ok(_pairs.into_iter().collect())\n    }\n}\n")
+            }
+        } else if is_str_set_ret(f) {
+            let sk_b = f.orig_ret.starts_with("str_set_ret:bset:")
+            let rsty = if sk_b { "std::collections::BTreeSet" } else { "std::collections::HashSet" }
+            if f.args.len() > 0 { externs.push_str(", "); call_args.push_str(", ") }
+            externs.push_str("out_data: *mut u8, out_data_len: usize, out_data_n: *mut u64, out_data_n_len: usize, out_lens: *mut u64, out_lens_len: usize, out_count: *mut u64, out_count_len: usize) -> u8;\n")
+            call_args.push_str("out_data.as_mut_ptr(), out_data.len(), out_data_n.as_mut_ptr(), 1, out_lens.as_mut_ptr(), out_lens.len(), out_count.as_mut_ptr(), 1")
+            let call_str = bridge_bytes_str(move call_args)
+            wrappers.push_str(") -> Result<${rsty}<String>, i32> {\n    // SAFETY: out buffers live through the synchronous call.\n    unsafe {\n        let status = blood_thread_enter();\n        if status != 0 { return Err(status); }\n")
+            if has_str_slice_arg(f) { push_rs_str_slice_pack(mut wrappers, f) }
+            wrappers.push_str("        let mut out_data = vec![0u8; 16384];\n        let mut out_data_n = [0u64; 1];\n        let mut out_lens = vec![0u64; 1024];\n        let mut out_count = [0u64; 1];\n        let _tag = ba_${f.name}(${call_str});\n        let trap = blood_last_trap_code();\n        blood_thread_leave();\n        if trap != 0 { return Err(trap); }\n        let _dn = (out_data_n[0] as usize).min(16384);\n        let _cnt = (out_count[0] as usize).min(1024);\n        let mut _off = 0usize;\n        let mut _strs: Vec<String> = Vec::with_capacity(_cnt);\n        for _si in 0.._cnt {\n            let _end = _off.saturating_add(out_lens[_si] as usize).min(_dn);\n            _strs.push(String::from_utf8_lossy(&out_data[_off.._end]).into_owned());\n            _off = _end;\n        }\n        _strs.sort();\n        Ok(_strs.into_iter().collect())\n    }\n}\n")
         } else if is_vec_str_ret(f) {
             let is_os = is_abi_option(f.result)
             let is_rs = is_abi_result(f.result)
@@ -5153,7 +5398,20 @@ priv fn gen_bindings_py(fns: Vec<BridgeFn>) -> str {
                 pcall.push_str("0 if x${j} is None else 1, *_bytes(_sd_${j}, False), *_bytes(_sl_${j}, False)")
                 continue
             }
-            if is_str_slice_arg(f.args[j]) {
+            if is_str_map_arg(f.args[j]) {
+                let (_, _, va, _) = parse_str_map_meta(f.args[j].orig_size, 8)
+                methods.push_str(", x${j}")
+                if va == "str" {
+                    init.push_str("c.POINTER(c.c_uint8), c.c_size_t, c.POINTER(c.c_uint64), c.c_size_t, c.POINTER(c.c_uint8), c.c_size_t, c.POINTER(c.c_uint64), c.c_size_t")
+                    pcall.push_str("*_bytes(_skd_${j}, False), *_bytes(_skl_${j}, False), *_bytes(_svd_${j}, False), *_bytes(_svl_${j}, False)")
+                } else {
+                    let cv = abi_to_ctypes(va)
+                    init.push_str("c.POINTER(c.c_uint8), c.c_size_t, c.POINTER(c.c_uint64), c.c_size_t, c.POINTER(c.${cv}), c.c_size_t")
+                    pcall.push_str("*_bytes(_skd_${j}, False), *_bytes(_skl_${j}, False), *_bytes(_sv_${j}, False)")
+                }
+                continue
+            }
+            if is_str_slice_arg(f.args[j]) || is_str_set_arg(f.args[j]) {
                 methods.push_str(", x${j}")
                 init.push_str("c.POINTER(c.c_uint8), c.c_size_t, c.POINTER(c.c_uint64), c.c_size_t")
                 pcall.push_str("*_bytes(_sd_${j}, False), *_bytes(_sl_${j}, False)")
@@ -5299,7 +5557,15 @@ priv fn gen_bindings_py(fns: Vec<BridgeFn>) -> str {
                 methods.push_str("        _sb_${mj} = [s.encode(\"utf-8\") if isinstance(s, str) else bytes(s) for s in x${mj}]\n        _sd_${mj} = b\"\".join(_sb_${mj})\n        _sl_${mj} = (c.c_uint64 * len(_sb_${mj}))(*[len(b) for b in _sb_${mj}])\n        _mvs_d_${mj} = (c.c_uint8 * 16384)()\n        _mvs_dn_${mj} = (c.c_uint64 * 1)()\n        _mvs_l_${mj} = (c.c_uint64 * 1024)()\n        _mvs_c_${mj} = (c.c_uint64 * 1)()\n")
             } else if is_opt_str_slice_arg(f.args[mj]) {
                 methods.push_str("        _sb_${mj} = [] if x${mj} is None else [s.encode(\"utf-8\") if isinstance(s, str) else bytes(s) for s in x${mj}]\n        _sd_${mj} = b\"\".join(_sb_${mj})\n        _sl_${mj} = (c.c_uint64 * len(_sb_${mj}))(*[len(b) for b in _sb_${mj}])\n")
-            } else if is_str_slice_arg(f.args[mj]) {
+            } else if is_str_map_arg(f.args[mj]) {
+                let (_, _, va, _) = parse_str_map_meta(f.args[mj].orig_size, 8)
+                if va == "str" {
+                    methods.push_str("        _smit_${mj} = list(x${mj}.items())\n        _skb_${mj} = [k.encode(\"utf-8\") if isinstance(k, str) else bytes(k) for k, _ in _smit_${mj}]\n        _svb_${mj} = [v.encode(\"utf-8\") if isinstance(v, str) else bytes(v) for _, v in _smit_${mj}]\n        _skd_${mj} = b\"\".join(_skb_${mj})\n        _skl_${mj} = (c.c_uint64 * len(_skb_${mj}))(*[len(b) for b in _skb_${mj}])\n        _svd_${mj} = b\"\".join(_svb_${mj})\n        _svl_${mj} = (c.c_uint64 * len(_svb_${mj}))(*[len(b) for b in _svb_${mj}])\n")
+                } else {
+                    let cv = abi_to_ctypes(va)
+                    methods.push_str("        _smit_${mj} = list(x${mj}.items())\n        _skb_${mj} = [k.encode(\"utf-8\") if isinstance(k, str) else bytes(k) for k, _ in _smit_${mj}]\n        _skd_${mj} = b\"\".join(_skb_${mj})\n        _skl_${mj} = (c.c_uint64 * len(_skb_${mj}))(*[len(b) for b in _skb_${mj}])\n        _sv_${mj} = (c.${cv} * len(_smit_${mj}))(*[v for _, v in _smit_${mj}])\n")
+                }
+            } else if is_str_slice_arg(f.args[mj]) || is_str_set_arg(f.args[mj]) {
                 methods.push_str("        _sb_${mj} = [s.encode(\"utf-8\") if isinstance(s, str) else bytes(s) for s in x${mj}]\n        _sd_${mj} = b\"\".join(_sb_${mj})\n        _sl_${mj} = (c.c_uint64 * len(_sb_${mj}))(*[len(b) for b in _sb_${mj}])\n")
             }
         }
@@ -5456,7 +5722,20 @@ priv fn gen_bindings_py(fns: Vec<BridgeFn>) -> str {
             init.push_str("c.POINTER(c.${ck}), c.c_size_t, c.POINTER(c.${cv}), c.c_size_t, c.POINTER(c.c_uint64), c.c_size_t]\n        self.lib.ba_${f.name}.restype = c.c_uint8\n")
             pcall.push_str("_out_keys, 1024, _out_vals, 1024, _out_len, 1")
             methods.push_str("        _out_keys = (c.${ck} * 1024)()\n        _out_vals = (c.${cv} * 1024)()\n        _out_len = (c.c_uint64 * 1)()\n        if self.lib.blood_thread_enter() != 0:\n            raise RuntimeError(\"Blood thread entry failed\")\n        try:\n            _ = self.lib.ba_${f.name}(${bridge_bytes_str(move pcall)})\n            trap = self.lib.blood_last_trap_code()\n            if trap:\n                raise RuntimeError(f\"Blood trap {trap}\")\n            _n = min(int(_out_len[0]), 1024)\n            return dict(sorted((_out_keys[i], _out_vals[i]) for i in range(_n)))\n        finally:\n            self.lib.blood_thread_leave()\n")
-        } else if is_vec_str_ret(f) {
+        } else if is_str_map_ret(f) {
+            let (_, _, va, _) = parse_str_map_meta(f.orig_ret, 12)
+            if f.args.len() > 0 { init.push_str(", "); pcall.push_str(", ") }
+            if va == "str" {
+                init.push_str("c.POINTER(c.c_uint8), c.c_size_t, c.POINTER(c.c_uint64), c.c_size_t, c.POINTER(c.c_uint8), c.c_size_t, c.POINTER(c.c_uint64), c.c_size_t, c.POINTER(c.c_uint64), c.c_size_t, c.POINTER(c.c_uint64), c.c_size_t, c.POINTER(c.c_uint64), c.c_size_t]\n        self.lib.ba_${f.name}.restype = c.c_uint8\n")
+                pcall.push_str("_okd, 16384, _okdn, 1, _okl, 1024, _ovd, 16384, _ovdn, 1, _ovl, 1024, _oc, 1")
+                methods.push_str("        _okd = (c.c_uint8 * 16384)()\n        _okdn = (c.c_uint64 * 1)()\n        _okl = (c.c_uint64 * 1024)()\n        _ovd = (c.c_uint8 * 16384)()\n        _ovdn = (c.c_uint64 * 1)()\n        _ovl = (c.c_uint64 * 1024)()\n        _oc = (c.c_uint64 * 1)()\n        if self.lib.blood_thread_enter() != 0:\n            raise RuntimeError(\"Blood thread entry failed\")\n        try:\n            _ = self.lib.ba_${f.name}(${bridge_bytes_str(move pcall)})\n            trap = self.lib.blood_last_trap_code()\n            if trap:\n                raise RuntimeError(f\"Blood trap {trap}\")\n            _kdn = min(int(_okdn[0]), 16384); _vdn = min(int(_ovdn[0]), 16384); _cnt = min(int(_oc[0]), 1024)\n            _kraw = bytes(_okd[:_kdn]); _vraw = bytes(_ovd[:_vdn]); _ko = 0; _vo = 0; _pairs = []\n            for _si in range(_cnt):\n                _ke = min(_ko + int(_okl[_si]), _kdn); _ve = min(_vo + int(_ovl[_si]), _vdn)\n                _pairs.append((_kraw[_ko:_ke].decode(\"utf-8\", errors=\"replace\"), _vraw[_vo:_ve].decode(\"utf-8\", errors=\"replace\")))\n                _ko = _ke; _vo = _ve\n            return dict(sorted(_pairs, key=lambda p: p[0]))\n        finally:\n            self.lib.blood_thread_leave()\n")
+            } else {
+                let cv = abi_to_ctypes(va)
+                init.push_str("c.POINTER(c.c_uint8), c.c_size_t, c.POINTER(c.c_uint64), c.c_size_t, c.POINTER(c.c_uint64), c.c_size_t, c.POINTER(c.${cv}), c.c_size_t, c.POINTER(c.c_uint64), c.c_size_t]\n        self.lib.ba_${f.name}.restype = c.c_uint8\n")
+                pcall.push_str("_okd, 16384, _okdn, 1, _okl, 1024, _ov, 1024, _oc, 1")
+                methods.push_str("        _okd = (c.c_uint8 * 16384)()\n        _okdn = (c.c_uint64 * 1)()\n        _okl = (c.c_uint64 * 1024)()\n        _ov = (c.${cv} * 1024)()\n        _oc = (c.c_uint64 * 1)()\n        if self.lib.blood_thread_enter() != 0:\n            raise RuntimeError(\"Blood thread entry failed\")\n        try:\n            _ = self.lib.ba_${f.name}(${bridge_bytes_str(move pcall)})\n            trap = self.lib.blood_last_trap_code()\n            if trap:\n                raise RuntimeError(f\"Blood trap {trap}\")\n            _kdn = min(int(_okdn[0]), 16384); _cnt = min(int(_oc[0]), 1024)\n            _kraw = bytes(_okd[:_kdn]); _ko = 0; _pairs = []\n            for _si in range(_cnt):\n                _ke = min(_ko + int(_okl[_si]), _kdn)\n                _pairs.append((_kraw[_ko:_ke].decode(\"utf-8\", errors=\"replace\"), _ov[_si]))\n                _ko = _ke\n            return dict(sorted(_pairs, key=lambda p: p[0]))\n        finally:\n            self.lib.blood_thread_leave()\n")
+            }
+        } else if is_vec_str_ret(f) || is_str_set_ret(f) {
             let is_os = is_abi_option(f.result)
             let is_rs = is_abi_result(f.result)
             let err_t = if is_rs { abi_result_err(f.result) } else { "" }
@@ -5890,11 +6169,11 @@ priv fn gen_bindings_go(fns: Vec<BridgeFn>) -> str {
     let has_res_str: bool = false
     for i in 0..fns.len() {
         let rr = fns[i].result
-        if rr == "str" || is_vec_str_ret(fns[i]) || (is_abi_option(rr) && abi_option_inner(rr) == "str") || (is_abi_result(rr) && (abi_result_ok(rr) == "str" || abi_result_err(rr) == "str")) {
+        if rr == "str" || is_vec_str_ret(fns[i]) || is_str_set_ret(fns[i]) || is_str_map_ret(fns[i]) || (is_abi_option(rr) && abi_option_inner(rr) == "str") || (is_abi_result(rr) && (abi_result_ok(rr) == "str" || abi_result_err(rr) == "str")) {
             has_res_str = true
         }
         for j in 0..fns[i].args.len() {
-            if is_abi_slice(fns[i].args[j].ty) || is_struct_slice_arg(fns[i].args[j]) || is_opt_struct_slice_arg(fns[i].args[j]) || is_str_slice_arg(fns[i].args[j]) || is_opt_str_slice_arg(fns[i].args[j]) || is_mut_vec_str_arg(fns[i].args[j]) {
+            if is_abi_slice(fns[i].args[j].ty) || is_struct_slice_arg(fns[i].args[j]) || is_opt_struct_slice_arg(fns[i].args[j]) || is_str_slice_arg(fns[i].args[j]) || is_opt_str_slice_arg(fns[i].args[j]) || is_mut_vec_str_arg(fns[i].args[j]) || is_str_set_arg(fns[i].args[j]) || is_str_map_arg(fns[i].args[j]) {
                 has_slices = true
             }
         }
@@ -5929,9 +6208,11 @@ priv fn gen_bindings_go(fns: Vec<BridgeFn>) -> str {
         let val_is_vec = is_vec_ret || is_abi_vec_return(val_ty)
         let val_vec_elem = if is_abi_vec_return(val_ty) { abi_vec_inner(val_ty) } else { val_ty.clone() }
         let is_ret_map = is_map_ret(f)
+        let is_ret_smap = is_str_map_ret(f)
         let (_, mk_ka, mk_va, _, _) = if is_ret_map { parse_map_meta(f.orig_ret, 8) } else { ("", "", "", "", "") }
-        let ret = if is_ret_map { "map[${abi_to_go_type(mk_ka)}]${abi_to_go_type(mk_va)}" } else if val_is_vec { "[]${abi_to_go_type(val_vec_elem)}" } else if is_tup2 || is_tup3 || is_opt_tup2 || is_res_tup2 || is_ret_struct { "" } else { abi_to_go_type(val_ty) }
-        let zero_ret = if is_ret_map { "nil" } else if val_ty == "bool" { "false" } else if val_ty == "str" { "\"\"" } else if val_is_vec { "nil" } else { "0" }
+        let (_, _, sm_va, _) = if is_ret_smap { parse_str_map_meta(f.orig_ret, 12) } else { ("", "", "", "") }
+        let ret = if is_ret_smap { "map[string]${if sm_va == "str" { "string" } else { abi_to_go_type(sm_va) }}" } else if is_ret_map { "map[${abi_to_go_type(mk_ka)}]${abi_to_go_type(mk_va)}" } else if val_is_vec { "[]${abi_to_go_type(val_vec_elem)}" } else if is_tup2 || is_tup3 || is_opt_tup2 || is_res_tup2 || is_ret_struct { "" } else { abi_to_go_type(val_ty) }
+        let zero_ret = if is_ret_map || is_ret_smap { "nil" } else if val_ty == "bool" { "false" } else if val_ty == "str" { "\"\"" } else if val_is_vec { "nil" } else { "0" }
         let s_err_buf = std.bytes.Bytes.with_capacity(32)
         if is_ret_struct {
             let is_vsr = is_vec_struct_ret(f)
@@ -5983,7 +6264,20 @@ priv fn gen_bindings_go(fns: Vec<BridgeFn>) -> str {
                 call.push_str("func() C.uint8_t { if ${x}_has { return 1 }; return 0 }(), ptr(_sd${j}), C.size_t(len(_sd${j})), func() *C.uint64_t { if len(_sl${j})==0 { return new(C.uint64_t) }; return &_sl${j}[0] }(), C.size_t(len(_sl${j}))")
                 continue
             }
-            if is_str_slice_arg(f.args[j]) {
+            if is_str_map_arg(f.args[j]) {
+                let (_, _, va, _) = parse_str_map_meta(f.args[j].orig_size, 8)
+                if va == "str" {
+                    out.push_str("${x} map[string]string")
+                    call.push_str("ptr(_skd${j}), C.size_t(len(_skd${j})), func() *C.uint64_t { if len(_skl${j})==0 { return new(C.uint64_t) }; return &_skl${j}[0] }(), C.size_t(len(_skl${j})), ptr(_svd${j}), C.size_t(len(_svd${j})), func() *C.uint64_t { if len(_svl${j})==0 { return new(C.uint64_t) }; return &_svl${j}[0] }(), C.size_t(len(_svl${j}))")
+                } else {
+                    let gv = abi_to_go_type(va)
+                    let gcv = abi_to_go_ctype(va)
+                    out.push_str("${x} map[string]${gv}")
+                    call.push_str("ptr(_skd${j}), C.size_t(len(_skd${j})), func() *C.uint64_t { if len(_skl${j})==0 { return new(C.uint64_t) }; return &_skl${j}[0] }(), C.size_t(len(_skl${j})), func() *C.${gcv} { if len(_sv${j})==0 { return new(C.${gcv}) }; return &_sv${j}[0] }(), C.size_t(len(_sv${j}))")
+                }
+                continue
+            }
+            if is_str_slice_arg(f.args[j]) || is_str_set_arg(f.args[j]) {
                 out.push_str("${x} []string")
                 call.push_str("ptr(_sd${j}), C.size_t(len(_sd${j})), func() *C.uint64_t { if len(_sl${j})==0 { return new(C.uint64_t) }; return &_sl${j}[0] }(), C.size_t(len(_sl${j}))")
                 continue
@@ -6174,7 +6468,15 @@ priv fn gen_bindings_go(fns: Vec<BridgeFn>) -> str {
                 out.push_str("    _mk${mj} := make([]C.${gck}, 0, len(x${mj}))\n    _mv${mj} := make([]C.${gcv}, 0, len(x${mj}))\n    for _k, _v := range x${mj} { _mk${mj} = append(_mk${mj}, C.${gck}(_k)); _mv${mj} = append(_mv${mj}, C.${gcv}(_v)) }\n")
             } else if is_mut_vec_str_arg(f.args[mj]) {
                 out.push_str("    var _sd${mj} []byte\n    var _sl${mj} []C.uint64_t\n    if x${mj} != nil { _sl${mj} = make([]C.uint64_t, len(*x${mj})); for _i, _s := range *x${mj} { _sd${mj} = append(_sd${mj}, _s...); _sl${mj}[_i] = C.uint64_t(len(_s)) } }\n    var _mvsData${mj} [16384]C.uint8_t\n    var _mvsDataN${mj} C.uint64_t\n    var _mvsLens${mj} [1024]C.uint64_t\n    var _mvsCount${mj} C.uint64_t\n    defer func() { if C.blood_last_trap_code() == 0 && x${mj} != nil { if _mvsDataN${mj} > 16384 { _mvsDataN${mj} = 16384 }; if _mvsCount${mj} > 1024 { _mvsCount${mj} = 1024 }; _raw := C.GoBytes(unsafe.Pointer(&_mvsData${mj}[0]), C.int(_mvsDataN${mj})); _out := make([]string, int(_mvsCount${mj})); _off := 0; for _k := 0; _k < int(_mvsCount${mj}); _k++ { _sl := int(_mvsLens${mj}[_k]); _end := len(_raw); if _sl <= len(_raw)-_off { _end = _off + _sl }; _out[_k] = string(_raw[_off:_end]); _off = _end }; *x${mj} = _out } }()\n")
-            } else if is_str_slice_arg(f.args[mj]) || is_opt_str_slice_arg(f.args[mj]) {
+            } else if is_str_map_arg(f.args[mj]) {
+                let (_, _, va, _) = parse_str_map_meta(f.args[mj].orig_size, 8)
+                if va == "str" {
+                    out.push_str("    var _skd${mj} []byte\n    var _svd${mj} []byte\n    _skl${mj} := make([]C.uint64_t, 0, len(x${mj}))\n    _svl${mj} := make([]C.uint64_t, 0, len(x${mj}))\n    for _k, _v := range x${mj} { _skd${mj} = append(_skd${mj}, _k...); _skl${mj} = append(_skl${mj}, C.uint64_t(len(_k))); _svd${mj} = append(_svd${mj}, _v...); _svl${mj} = append(_svl${mj}, C.uint64_t(len(_v))) }\n")
+                } else {
+                    let gcv = abi_to_go_ctype(va)
+                    out.push_str("    var _skd${mj} []byte\n    _skl${mj} := make([]C.uint64_t, 0, len(x${mj}))\n    _sv${mj} := make([]C.${gcv}, 0, len(x${mj}))\n    for _k, _v := range x${mj} { _skd${mj} = append(_skd${mj}, _k...); _skl${mj} = append(_skl${mj}, C.uint64_t(len(_k))); _sv${mj} = append(_sv${mj}, C.${gcv}(_v)) }\n")
+                }
+            } else if is_str_slice_arg(f.args[mj]) || is_opt_str_slice_arg(f.args[mj]) || is_str_set_arg(f.args[mj]) {
                 out.push_str("    var _sd${mj} []byte\n    _sl${mj} := make([]C.uint64_t, len(x${mj}))\n    for _i, _s := range x${mj} { _sd${mj} = append(_sd${mj}, _s...); _sl${mj}[_i] = C.uint64_t(len(_s)) }\n")
             }
         }
@@ -6307,7 +6609,21 @@ priv fn gen_bindings_go(fns: Vec<BridgeFn>) -> str {
             out.push_str("    var outKeys [1024]C.${gck}\n    var outVals [1024]C.${gcv}\n    var outLen C.uint64_t\n")
             call.push_str("&outKeys[0], 1024, &outVals[0], 1024, &outLen, 1")
             out.push_str("    _=C.ba_${f.name}(${bridge_bytes_str(move call)})\n    if s:=C.blood_last_trap_code(); s!=0 { return nil,fmt.Errorf(\"Blood trap %d\",s) }\n    if outLen > 1024 { outLen = 1024 }\n    _res := make(map[${gk}]${gv}, int(outLen))\n    for i := 0; i < int(outLen); i++ { _res[${gk}(outKeys[i])] = ${gv}(outVals[i]) }\n    return _res,nil\n}\n")
-        } else if is_vec_str_ret(f) {
+        } else if is_str_map_ret(f) {
+            let (_, _, va, _) = parse_str_map_meta(f.orig_ret, 12)
+            if f.args.len() > 0 { call.push_str(", ") }
+            if va == "str" {
+                out.push_str("    var outKD [16384]C.uint8_t\n    var outKDN C.uint64_t\n    var outKL [1024]C.uint64_t\n    var outVD [16384]C.uint8_t\n    var outVDN C.uint64_t\n    var outVL [1024]C.uint64_t\n    var outCount C.uint64_t\n")
+                call.push_str("&outKD[0], 16384, &outKDN, 1, &outKL[0], 1024, &outVD[0], 16384, &outVDN, 1, &outVL[0], 1024, &outCount, 1")
+                out.push_str("    _=C.ba_${f.name}(${bridge_bytes_str(move call)})\n    if s:=C.blood_last_trap_code(); s!=0 { return nil,fmt.Errorf(\"Blood trap %d\",s) }\n    if outKDN > 16384 { outKDN = 16384 }; if outVDN > 16384 { outVDN = 16384 }; if outCount > 1024 { outCount = 1024 }\n    _kr := C.GoBytes(unsafe.Pointer(&outKD[0]), C.int(outKDN))\n    _vr := C.GoBytes(unsafe.Pointer(&outVD[0]), C.int(outVDN))\n    _res := make(map[string]string, int(outCount))\n    _ko, _vo := 0, 0\n    for i := 0; i < int(outCount); i++ { _ke := len(_kr); if int(outKL[i]) <= len(_kr)-_ko { _ke = _ko + int(outKL[i]) }; _ve := len(_vr); if int(outVL[i]) <= len(_vr)-_vo { _ve = _vo + int(outVL[i]) }; _res[string(_kr[_ko:_ke])] = string(_vr[_vo:_ve]); _ko = _ke; _vo = _ve }\n    return _res,nil\n}\n")
+            } else {
+                let gv = abi_to_go_type(va)
+                let gcv = abi_to_go_ctype(va)
+                out.push_str("    var outKD [16384]C.uint8_t\n    var outKDN C.uint64_t\n    var outKL [1024]C.uint64_t\n    var outVals [1024]C.${gcv}\n    var outCount C.uint64_t\n")
+                call.push_str("&outKD[0], 16384, &outKDN, 1, &outKL[0], 1024, &outVals[0], 1024, &outCount, 1")
+                out.push_str("    _=C.ba_${f.name}(${bridge_bytes_str(move call)})\n    if s:=C.blood_last_trap_code(); s!=0 { return nil,fmt.Errorf(\"Blood trap %d\",s) }\n    if outKDN > 16384 { outKDN = 16384 }; if outCount > 1024 { outCount = 1024 }\n    _kr := C.GoBytes(unsafe.Pointer(&outKD[0]), C.int(outKDN))\n    _res := make(map[string]${gv}, int(outCount))\n    _ko := 0\n    for i := 0; i < int(outCount); i++ { _ke := len(_kr); if int(outKL[i]) <= len(_kr)-_ko { _ke = _ko + int(outKL[i]) }; _res[string(_kr[_ko:_ke])] = ${gv}(outVals[i]); _ko = _ke }\n    return _res,nil\n}\n")
+            }
+        } else if is_vec_str_ret(f) || is_str_set_ret(f) {
             let is_os = is_opt
             let is_rs = is_res
             let err_t = if is_rs { abi_result_err(f.result) } else { "" }
@@ -6685,7 +7001,20 @@ priv fn gen_node_addon_c(fns: Vec<BridgeFn>) -> str {
                 call.push_str("x${j}_has, x${j}_data, x${j}_off, x${j}_lens, x${j}_n")
                 continue
             }
-            if is_str_slice_arg(f.args[j]) {
+            if is_str_map_arg(f.args[j]) {
+                let (_, _, va, _) = parse_str_map_meta(f.args[j].orig_size, 8)
+                if va == "str" {
+                    out.push_str("    uint32_t x${j}_n=0; uint8_t x${j}_kdata[16384]; uint64_t x${j}_klens[1024]; size_t x${j}_koff=0; uint8_t x${j}_vdata[16384]; uint64_t x${j}_vlens[1024]; size_t x${j}_voff=0;\n    CHECK(napi_get_array_length(env,args[${j}],&x${j}_n)==napi_ok);\n    if (x${j}_n>1024) x${j}_n=1024;\n    for (uint32_t _mi=0;_mi<x${j}_n;_mi++) {\n        napi_value _pair, _ek, _ev; size_t _kl=0, _vl=0;\n        CHECK(napi_get_element(env,args[${j}],_mi,&_pair)==napi_ok);\n        CHECK(napi_get_element(env,_pair,0,&_ek)==napi_ok);\n        CHECK(napi_get_element(env,_pair,1,&_ev)==napi_ok);\n        CHECK(napi_get_value_string_utf8(env,_ek,(char*)(x${j}_kdata+x${j}_koff),sizeof(x${j}_kdata)-x${j}_koff,&_kl)==napi_ok);\n        CHECK(napi_get_value_string_utf8(env,_ev,(char*)(x${j}_vdata+x${j}_voff),sizeof(x${j}_vdata)-x${j}_voff,&_vl)==napi_ok);\n        x${j}_klens[_mi]=(uint64_t)_kl; x${j}_koff+=_kl; x${j}_vlens[_mi]=(uint64_t)_vl; x${j}_voff+=_vl;\n    }\n")
+                    call.push_str("x${j}_kdata, x${j}_koff, x${j}_klens, x${j}_n, x${j}_vdata, x${j}_voff, x${j}_vlens, x${j}_n")
+                } else {
+                    out.push_str("    uint32_t x${j}_n=0; uint8_t x${j}_kdata[16384]; uint64_t x${j}_klens[1024]; size_t x${j}_koff=0; ${abi_to_go_ctype(va)} x${j}_vals[1024];\n    CHECK(napi_get_array_length(env,args[${j}],&x${j}_n)==napi_ok);\n    if (x${j}_n>1024) x${j}_n=1024;\n    for (uint32_t _mi=0;_mi<x${j}_n;_mi++) {\n        napi_value _pair, _ek, _ev; size_t _kl=0;\n        CHECK(napi_get_element(env,args[${j}],_mi,&_pair)==napi_ok);\n        CHECK(napi_get_element(env,_pair,0,&_ek)==napi_ok);\n        CHECK(napi_get_element(env,_pair,1,&_ev)==napi_ok);\n        CHECK(napi_get_value_string_utf8(env,_ek,(char*)(x${j}_kdata+x${j}_koff),sizeof(x${j}_kdata)-x${j}_koff,&_kl)==napi_ok);\n        x${j}_klens[_mi]=(uint64_t)_kl; x${j}_koff+=_kl;\n")
+                    push_napi_read_scalar(mut out, va, "_ev", "x${j}_vals[_mi]")
+                    out.push_str("    }\n")
+                    call.push_str("x${j}_kdata, x${j}_koff, x${j}_klens, x${j}_n, x${j}_vals, x${j}_n")
+                }
+                continue
+            }
+            if is_str_slice_arg(f.args[j]) || is_str_set_arg(f.args[j]) {
                 out.push_str("    uint32_t x${j}_n=0; uint8_t x${j}_data[16384]; uint64_t x${j}_lens[1024]; size_t x${j}_off=0;\n    CHECK(napi_get_array_length(env,args[${j}],&x${j}_n)==napi_ok);\n    if (x${j}_n>1024) x${j}_n=1024;\n    for (uint32_t _si=0;_si<x${j}_n;_si++) {\n        napi_value _el; size_t _sl=0;\n        CHECK(napi_get_element(env,args[${j}],_si,&_el)==napi_ok);\n        CHECK(napi_get_value_string_utf8(env,_el,(char*)(x${j}_data+x${j}_off),sizeof(x${j}_data)-x${j}_off,&_sl)==napi_ok);\n        x${j}_lens[_si]=(uint64_t)_sl; x${j}_off+=_sl;\n    }\n")
                 call.push_str("x${j}_data, x${j}_off, x${j}_lens, x${j}_n")
                 continue
@@ -7042,7 +7371,21 @@ priv fn gen_node_addon_c(fns: Vec<BridgeFn>) -> str {
             push_napi_scalar_val(mut out, ka, "out_keys[_ri]", "_ek")
             push_napi_scalar_val(mut out, va, "out_vals[_ri]", "_ev")
             out.push_str("        CHECK(napi_set_element(env,_pair,0,_ek)==napi_ok && napi_set_element(env,_pair,1,_ev)==napi_ok);\n        CHECK(napi_set_element(env,result,(uint32_t)_ri,_pair)==napi_ok);\n    }\n    return result;\n}\n")
-        } else if is_vec_str_ret(f) {
+        } else if is_str_map_ret(f) {
+            let (_, _, va, _) = parse_str_map_meta(f.orig_ret, 12)
+            if n > 0 { call.push_str(", ") }
+            if va == "str" {
+                out.push_str("    uint8_t out_kd[16384]; uint64_t out_kdn=0; uint64_t out_kl[1024]; uint8_t out_vd[16384]; uint64_t out_vdn=0; uint64_t out_vl[1024]; uint64_t out_cnt=0;\n")
+                call.push_str("out_kd, 16384, &out_kdn, 1, out_kl, 1024, out_vd, 16384, &out_vdn, 1, out_vl, 1024, &out_cnt, 1")
+                out.push_str("    (void)ba_${f.name}(${bridge_bytes_str(move call)});\n    int trap=blood_last_trap_code();\n    blood_thread_leave();\n    if (trap) { napi_throw_error(env,NULL,\"Blood trap\"); return NULL; }\n    if (out_kdn>16384) out_kdn=16384; if (out_vdn>16384) out_vdn=16384; if (out_cnt>1024) out_cnt=1024;\n    CHECK(napi_create_array_with_length(env,(size_t)out_cnt,&result)==napi_ok);\n    size_t _ko=0, _vo=0;\n    for (uint64_t _ri=0;_ri<out_cnt;_ri++) {\n        size_t _kl=(size_t)out_kl[_ri]; size_t _vl=(size_t)out_vl[_ri];\n        size_t _ke=(_kl<=(size_t)out_kdn-_ko)?(_ko+_kl):(size_t)out_kdn;\n        size_t _ve=(_vl<=(size_t)out_vdn-_vo)?(_vo+_vl):(size_t)out_vdn;\n        napi_value _pair,_ek,_ev;\n        CHECK(napi_create_array_with_length(env,2,&_pair)==napi_ok);\n        CHECK(napi_create_string_utf8(env,(const char*)(out_kd+_ko),_ke-_ko,&_ek)==napi_ok);\n        CHECK(napi_create_string_utf8(env,(const char*)(out_vd+_vo),_ve-_vo,&_ev)==napi_ok);\n        CHECK(napi_set_element(env,_pair,0,_ek)==napi_ok && napi_set_element(env,_pair,1,_ev)==napi_ok);\n        CHECK(napi_set_element(env,result,(uint32_t)_ri,_pair)==napi_ok);\n        _ko=_ke; _vo=_ve;\n    }\n    return result;\n}\n")
+            } else {
+                out.push_str("    uint8_t out_kd[16384]; uint64_t out_kdn=0; uint64_t out_kl[1024]; ${abi_to_go_ctype(va)} out_vals[1024]; uint64_t out_cnt=0;\n")
+                call.push_str("out_kd, 16384, &out_kdn, 1, out_kl, 1024, out_vals, 1024, &out_cnt, 1")
+                out.push_str("    (void)ba_${f.name}(${bridge_bytes_str(move call)});\n    int trap=blood_last_trap_code();\n    blood_thread_leave();\n    if (trap) { napi_throw_error(env,NULL,\"Blood trap\"); return NULL; }\n    if (out_kdn>16384) out_kdn=16384; if (out_cnt>1024) out_cnt=1024;\n    CHECK(napi_create_array_with_length(env,(size_t)out_cnt,&result)==napi_ok);\n    size_t _ko=0;\n    for (uint64_t _ri=0;_ri<out_cnt;_ri++) {\n        size_t _kl=(size_t)out_kl[_ri]; size_t _ke=(_kl<=(size_t)out_kdn-_ko)?(_ko+_kl):(size_t)out_kdn;\n        napi_value _pair,_ek,_ev;\n        CHECK(napi_create_array_with_length(env,2,&_pair)==napi_ok);\n        CHECK(napi_create_string_utf8(env,(const char*)(out_kd+_ko),_ke-_ko,&_ek)==napi_ok);\n")
+                push_napi_scalar_val(mut out, va, "out_vals[_ri]", "_ev")
+                out.push_str("        CHECK(napi_set_element(env,_pair,0,_ek)==napi_ok && napi_set_element(env,_pair,1,_ev)==napi_ok);\n        CHECK(napi_set_element(env,result,(uint32_t)_ri,_pair)==napi_ok);\n        _ko=_ke;\n    }\n    return result;\n}\n")
+            }
+        } else if is_vec_str_ret(f) || is_str_set_ret(f) {
             let is_os = is_opt
             let is_rs = is_res
             let err_t = if is_rs { abi_result_err(f.result) } else { "" }
@@ -7423,7 +7766,7 @@ priv fn gen_node_addon_c(fns: Vec<BridgeFn>) -> str {
             out.push_str("    if (trap) { napi_throw_error(env,NULL,\"Blood trap\"); return NULL; }\n")
             if has_mut_struct_arg(f) || has_mut_struct_slice_arg(f) { push_napi_mut_struct_wb(mut out, f) }
         }
-        if !is_tup2 && !is_tup3 && !is_ret_struct && !is_vec_str_ret(f) && !is_map_ret(f) && !(is_opt && (val_ty == "str" || is_abi_vec_return(val_ty) || is_abi_tuple2(val_ty))) && !(is_res && (val_ty == "str" || is_abi_vec_return(val_ty) || is_abi_tuple2(val_ty))) {
+        if !is_tup2 && !is_tup3 && !is_ret_struct && !is_vec_str_ret(f) && !is_map_ret(f) && !is_str_set_ret(f) && !is_str_map_ret(f) && !(is_opt && (val_ty == "str" || is_abi_vec_return(val_ty) || is_abi_tuple2(val_ty))) && !(is_res && (val_ty == "str" || is_abi_vec_return(val_ty) || is_abi_tuple2(val_ty))) {
             if f.orig_ret == "unit" {
                 out.push_str("    (void)value;\n    CHECK(napi_get_undefined(env,&result)==napi_ok);\n    return result;\n}\n")
             } else {
@@ -7473,7 +7816,11 @@ priv fn gen_node_dts(fns: Vec<BridgeFn>) -> str {
                 out.push_str("Array<[${jk}, ${jv}]>")
             } else if is_opt_str_slice_arg(f.args[j]) {
                 out.push_str("string[] | null")
-            } else if is_str_slice_arg(f.args[j]) || is_mut_vec_str_arg(f.args[j]) {
+            } else if is_str_map_arg(f.args[j]) {
+                let (_, _, va, _) = parse_str_map_meta(f.args[j].orig_size, 8)
+                let jv = if va == "str" { "string" } else if va == "bool" { "boolean" } else { abi_to_js_type(va) }
+                out.push_str("Array<[string, ${jv}]>")
+            } else if is_str_slice_arg(f.args[j]) || is_mut_vec_str_arg(f.args[j]) || is_str_set_arg(f.args[j]) {
                 out.push_str("string[]")
             } else if is_opt_struct_slice_arg(f.args[j]) {
                 out.push_str("Array<")
@@ -7515,7 +7862,11 @@ priv fn gen_node_dts(fns: Vec<BridgeFn>) -> str {
             let jk = if ka == "bool" { "boolean" } else { abi_to_js_type(ka) }
             let jv = if va == "bool" { "boolean" } else { abi_to_js_type(va) }
             out.push_str("Array<[${jk}, ${jv}]>")
-        } else if is_vec_str_ret(f) {
+        } else if is_str_map_ret(f) {
+            let (_, _, va, _) = parse_str_map_meta(f.orig_ret, 12)
+            let jv = if va == "str" { "string" } else if va == "bool" { "boolean" } else { abi_to_js_type(va) }
+            out.push_str("Array<[string, ${jv}]>")
+        } else if is_vec_str_ret(f) || is_str_set_ret(f) {
             out.push_str("string[]")
             if is_abi_option(f.result) { out.push_str(" | null") }
         } else if is_abi_option(f.result) {

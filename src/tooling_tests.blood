@@ -5024,3 +5024,60 @@ test "e2e wave 82b bridge verify numeric HashSet and BTreeSet params and returns
         assert h_src.contains("uint64_t *out_vec_ptr, size_t out_vec_len, uint64_t *out_vec_len_ptr, size_t out_vec_len_len")
     }
 }
+
+test "e2e wave 83b bridge verify string HashSet/BTreeSet and HashMap/BTreeMap<String, i64|String>" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave83b_str_sets_maps"
+        let src_path = "${base}/ssm.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        use std::collections::{HashSet, BTreeSet, HashMap, BTreeMap};
+        pub fn count_str_set(s: &HashSet<String>) -> u64 { s.len() as u64 }
+        pub fn make_str_bset(ok: bool) -> BTreeSet<String> {
+            let mut s: BTreeSet<String> = BTreeSet::new();
+            if ok { s.insert("beta".to_string()); s.insert("alpha".to_string()); }
+            s
+        }
+        pub fn sum_str_map(m: &HashMap<String, i64>) -> i64 {
+            let mut acc = 0i64;
+            for (_, v) in m.iter() { acc = acc.wrapping_add(*v); }
+            acc
+        }
+        pub fn make_str_bmap(ok: bool) -> BTreeMap<String, i64> {
+            let mut m: BTreeMap<String, i64> = BTreeMap::new();
+            if ok { m.insert("b".to_string(), 2); m.insert("a".to_string(), 1); }
+            m
+        }
+        pub fn count_ss_map(m: &HashMap<String, String>) -> u64 { m.len() as u64 }
+        pub fn make_ss_map(ok: bool) -> HashMap<String, String> {
+            let mut m: HashMap<String, String> = HashMap::new();
+            if ok { m.insert("k".to_string(), "v".to_string()); }
+            m
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir.clone(), "--verify", "--count", "8", "--namespace", "ssmmod"])
+        assert rc == 0
+
+        let rs_src = std.sys.Fs.read_text("${out_dir}/bindings.rs") catch { _ => { assert false; return } }
+        assert rs_src.contains("pub fn count_str_set(x0: &std::collections::HashSet<String>) -> Result<u64, i32>")
+        assert rs_src.contains("pub fn make_str_bset(x0: bool) -> Result<std::collections::BTreeSet<String>, i32>")
+        assert rs_src.contains("pub fn sum_str_map(x0: &std::collections::HashMap<String, i64>) -> Result<i64, i32>")
+        assert rs_src.contains("pub fn make_str_bmap(x0: bool) -> Result<std::collections::BTreeMap<String, i64>, i32>")
+        assert rs_src.contains("pub fn count_ss_map(x0: &std::collections::HashMap<String, String>) -> Result<u64, i32>")
+        assert rs_src.contains("pub fn make_ss_map(x0: bool) -> Result<std::collections::HashMap<String, String>, i32>")
+
+        let h_src = std.sys.Fs.read_text("${out_dir}/bindings.h") catch { _ => { assert false; return } }
+        assert h_src.contains("x0_kdata_ptr, size_t x0_kdata_len, const uint64_t *x0_klens_ptr, size_t x0_klens_len, const int64_t *x0_vals_ptr, size_t x0_vals_len")
+        assert h_src.contains("out_kdata_ptr, size_t out_kdata_len, uint64_t *out_kdata_n_ptr, size_t out_kdata_n_len, uint64_t *out_klens_ptr, size_t out_klens_len, uint8_t *out_vdata_ptr")
+
+        let go_src = std.sys.Fs.read_text("${out_dir}/bindings.go") catch { _ => { assert false; return } }
+        assert go_src.contains("x0 map[string]int64")
+        assert go_src.contains(") (map[string]string,error)")
+
+        let dts_src = std.sys.Fs.read_text("${out_dir}/node/index.d.ts") catch { _ => { assert false; return } }
+        assert dts_src.contains("export function sum_str_map(x0: Array<[string, bigint]>): bigint;")
+        assert dts_src.contains("export function make_ss_map(x0: number): Array<[string, string]>;")
+    }
+}
