@@ -151,7 +151,7 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
                                 let braw = span_str(ast.src, bp)
                                 let lraw_chk = span_str(ast.src, cname)
                                 let is_self_shadow = lraw_chk == braw && !los_i.is_empty()
-                                let allow_alias = !braw.contains("::") && ctx.mut_vars.contains(braw) && !los_i.is_empty() && (is_self_shadow || (!any_hi && !ctx.fn_call_arg_vars.contains(lraw_chk)))
+                                let allow_alias = !braw.contains("::") && ctx.mut_vars.contains(braw) && !los_i.is_empty() && (is_self_shadow || !ctx.fn_call_arg_vars.contains(lraw_chk))
                                 if allow_alias && !lraw_chk.is_empty() && lraw_chk != "_" {
                                     let lbuf = std.bytes.Bytes.with_capacity(32)
                                     let saved_l = std.mem.replace(mut ctx.out, lbuf)
@@ -1698,8 +1698,13 @@ priv fn emit_path(mut ctx: EmitCtx, raw: str) {
         || raw.starts_with("std::sync::atomic::Ordering::") || raw.starts_with("core::sync::atomic::Ordering::")
     {
         let variant = strip_self_prefix(raw)
-        ctx.out.push_str("std.sync.Ordering.")
-        ctx.out.push_str(variant)
+        if variant == "Less" || variant == "Equal" || variant == "Greater" {
+            ctx.out.push_str("Ordering.")
+            ctx.out.push_str(variant)
+        } else {
+            ctx.out.push_str("std.sync.Ordering.")
+            ctx.out.push_str(variant)
+        }
         return
     }
     if raw.starts_with("<") && raw.contains(">::") {
@@ -2742,6 +2747,17 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
         | "ptr::write" | "std::ptr::write" | "core::ptr::write"
         | "ptr::copy_nonoverlapping" | "std::ptr::copy_nonoverlapping" | "core::ptr::copy_nonoverlapping"
         | "ptr::copy" | "std::ptr::copy" | "core::ptr::copy" => {
+            ctx.out.push_str("()")
+            return
+        }
+        "ptr::read" | "std::ptr::read" | "core::ptr::read"
+        | "ptr::read_unaligned" | "std::ptr::read_unaligned" | "core::ptr::read_unaligned" => {
+            if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                ctx.out.push_byte('(')
+                emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
+                ctx.out.push_byte(')')
+                return
+            }
             ctx.out.push_str("()")
             return
         }
@@ -4185,7 +4201,67 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                 }
             }
         }
-        "get" => {
+        "shrink_to_fit" => {
+            if args.len == 0 {
+                ctx.out.push_str("()")
+                return
+            }
+        }
+        "split_first" => {
+            if args.len == 0 {
+                let sf = ctx.fresh_tmp("sf")
+                let rty = infer_expr_type(ast, sema, ctx.locals, receiver)
+                let elem_ty = if rty.starts_with("[") && rty.ends_with("]") && !rty.contains(";") {
+                    let ev: view str = rty[1..(rty.len() - 1)]
+                    ev.trim()
+                } else if extract_generic_arg(rty, "Vec<") is .Some(vt) {
+                    vt
+                } else {
+                    ""
+                }
+                let sfr = if !elem_ty.is_empty() && !elem_ty.contains("_") { ctx.fresh_tmp("sfr") } else { "" }
+                ctx.out.push_str("({ let ")
+                ctx.out.push_str(sf)
+                ctx.out.push_str(" = ")
+                emit_expr(mut ctx, ast, sema, receiver)
+                ctx.out.push_str("; ")
+                if !sfr.is_empty() {
+                    ctx.out.push_str("let ")
+                    ctx.out.push_str(sfr)
+                    ctx.out.push_str(": Option<(")
+                    ctx.out.push_str(elem_ty)
+                    ctx.out.push_str(", [")
+                    ctx.out.push_str(elem_ty)
+                    ctx.out.push_str("])> = ")
+                }
+                ctx.out.push_str("if ")
+                ctx.out.push_str(sf)
+                ctx.out.push_str(".len() > 0 { Option.Some((")
+                ctx.out.push_str(sf)
+                ctx.out.push_str("[0], ")
+                ctx.out.push_str(sf)
+                ctx.out.push_str("[1..")
+                ctx.out.push_str(sf)
+                ctx.out.push_str(".len()])) } else { Option.None }")
+                if !sfr.is_empty() {
+                    ctx.out.push_str("; ")
+                    ctx.out.push_str(sfr)
+                }
+                ctx.out.push_str(" })")
+                return
+            }
+        }
+        "write_str" => {
+            if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                ctx.out.push_str("{ ")
+                emit_expr(mut ctx, ast, sema, receiver)
+                ctx.out.push_str(".push_str(")
+                emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
+                ctx.out.push_str("); Result.Ok(()) }")
+                return
+            }
+        }
+        "get" | "get_view" => {
             if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
                 let rty = infer_expr_type(ast, sema, ctx.locals, receiver)
                 if rty.starts_with("Map<") || rty.starts_with("std.Map<") || rty.starts_with("std.OrderedMap<") {
@@ -4299,7 +4375,7 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
         }
         "push_str" => {
             emit_expr(mut ctx, ast, sema, receiver)
-            ctx.out.push_str(".push(")
+            ctx.out.push_str(if infer_expr_type(ast, sema, ctx.locals, receiver) == "std.text.Builder" { ".push_str(" } else { ".push(" })
             emit_arg_list(mut ctx, ast, sema, args, "")
             ctx.out.push_byte(')')
             return

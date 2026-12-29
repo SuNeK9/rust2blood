@@ -4875,3 +4875,43 @@ test "emit and e2e blood check wave 18a uninit let if vec slice copy_within slic
         check_emitted_pkg("wave18a_uninit_if_slice_copy_within", src)?
     }
 }
+
+test "emit and e2e blood check wave 19a keyword escape shrink_to_fit split_first copy_overlap write_str" {
+    let src = """
+    pub struct Flags {
+        pub r#if: Option<String>,
+    }
+
+    pub fn trim_vec(mut v: Vec<u8>) -> usize {
+        v.shrink_to_fit();
+        v.len()
+    }
+
+    pub fn first_byte(xs: &[u8]) -> Option<u8> {
+        let (h, _rest) = xs.split_first()?;
+        Some(*h)
+    }
+
+    pub fn copy_overlap(output: &mut [u8], pos: usize, start: usize, len: usize) {
+        let dst = &mut output[start..pos + len];
+        let offset = pos - start;
+        for i in 0..len {
+            dst[offset + i] = dst[i];
+        }
+    }
+
+    pub fn fmt_msg(f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ok")
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("pub r#if: Option<str>")
+    assert !out.code.contains("shrink_to_fit")
+    assert out.code.contains("output[((start)) + (offset + i)] = output[((start)) + (i)]")
+    assert out.code.contains("f.push_str(\"ok\")")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave19a_kw_shrink_split_overlap_write_str", src)?
+    }
+}

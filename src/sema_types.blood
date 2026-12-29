@@ -116,6 +116,7 @@ pub fn is_blood_keyword(name: str) -> bool {
         "import" => true
         "export" => true
         "self" => true
+        "if" => true
         _ => false
     }
 }
