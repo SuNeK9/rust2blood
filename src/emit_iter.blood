@@ -1845,6 +1845,8 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
     let step_expr = NO_ID
     let has_chain = false
     let chain_others: Vec<u32> = []
+    let has_cycle = false
+    let has_flat_map = false
     let has_zip = false
     let zip_others: Vec<u32> = []
     let for_stages_rev: Vec<IterStageKind> = []
@@ -1898,6 +1900,17 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
             } else if m == "chain" && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
                 has_chain = true
                 chain_others.push(ast.id_pool[args.start.to_u64()])
+                matched_any = true
+                cur = receiver
+                continue
+            } else if m == "cycle" && args.len == 0 {
+                has_cycle = true
+                matched_any = true
+                cur = receiver
+                continue
+            } else if m == "flat_map" && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                for_stages_rev.push(IterStageKind.FlatMap { closure: ast.id_pool[args.start.to_u64()] })
+                has_flat_map = true
                 matched_any = true
                 cur = receiver
                 continue
@@ -2091,10 +2104,10 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
         ctx.out.push_str("{}")
         return true
     }
-    // Only intercept when we actually transform the source or add enumerate/rev/take/skip/step/chain/zip/iter_mut
+    // Only intercept when we actually transform the source or add enumerate/rev/take/skip/step/chain/cycle/flat_map/zip/iter_mut
     let has_pred = !for_stages_rev.is_empty()
-    let needs_special = has_enum || has_rev || has_take || has_skip || has_step || has_chain || has_zip || has_pred || is_iter_mut || pat_is_slice || !(src_kind is .Normal)
-    if !needs_special || (has_zip && has_rev) || (has_zip && has_chain) {
+    let needs_special = has_enum || has_rev || has_take || has_skip || has_step || has_chain || has_cycle || has_flat_map || has_zip || has_pred || is_iter_mut || pat_is_slice || !(src_kind is .Normal)
+    if !needs_special || (has_zip && has_rev) || (has_zip && has_chain) || (has_cycle && (!has_take || has_rev || has_chain || has_zip || is_iter_mut || has_flat_map)) || (has_flat_map && (has_rev || has_chain || has_zip || is_iter_mut)) {
         return false
     }
     if pat_is_slice && !has_enum && !has_rev && !has_take && !has_skip && !has_step && !has_chain && !has_zip && !has_pred && !is_iter_mut && (src_kind is .Normal) {
@@ -2160,11 +2173,11 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
         }
     }
 
-    // Exact Rust semantics for `for (i, x) in v.iter().enumerate().rev()`:
+    // Exact Rust semantics for `for (i, x) in v.iter().enumerate().rev()` (also `.bytes()` / `.chars()`):
     // `i` counts DOWN from `len - 1` to `0` (NOT `0` up to `len - 1`).
-    if enum_before_rev && has_rev && has_enum && for_stages_rev.len() == 1 && !has_skip && !has_take && !has_step && !has_chain && !has_zip && !is_iter_mut && (src_kind is .Normal) && pat != NO_ID && pat.to_u64() < ast.pats.len() {
+    if enum_before_rev && has_rev && has_enum && for_stages_rev.len() == 1 && !has_skip && !has_take && !has_step && !has_chain && !has_zip && !is_iter_mut && ((src_kind is .Normal) || (src_kind is .Bytes) || (src_kind is .Chars)) && pat != NO_ID && pat.to_u64() < ast.pats.len() {
         let su = unwrap_parens_id(ast, src_expr)
-        let is_range = su != NO_ID && su.to_u64() < ast.exprs.len() && ast.exprs[su.to_u64()].kind is .Range { .. }
+        let is_range = (src_kind is .Normal) && su != NO_ID && su.to_u64() < ast.exprs.len() && ast.exprs[su.to_u64()].kind is .Range { .. }
         if !is_range && ast.pats[pat.to_u64()].kind is .Tuple { elems } && elems.len == 2 && elems.start.to_u64() < ast.id_pool.len() && (elems.start + 1).to_u64() < ast.id_pool.len() {
             let p0 = ast.id_pool[elems.start.to_u64()]
             let p1 = ast.id_pool[(elems.start + 1).to_u64()]
@@ -2172,10 +2185,23 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
             let ri = ctx.fresh_tmp("feri")
             ctx.out.push_str("{\n")
             ctx.indent += 1
-            ctx.write_indent()
-            ctx.out.push_str("let ${rsv} = ")
-            emit_expr(mut ctx, ast, sema, src_expr)
-            ctx.out.push_byte('\n')
+            if src_kind is .Chars {
+                ctx.push_line("let ${rsv}: Vec<u32> = []")
+                ctx.write_indent()
+                ctx.out.push_str("for _erch in ")
+                emit_expr(mut ctx, ast, sema, src_expr)
+                ctx.out.push_str(".chars() { let _erchv: u32 = _erch; ${rsv}.push(_erchv) }\n")
+            } else if src_kind is .Bytes {
+                ctx.write_indent()
+                ctx.out.push_str("let ${rsv} = std.bytes.of_str(")
+                emit_expr(mut ctx, ast, sema, src_expr)
+                ctx.out.push_str(")\n")
+            } else {
+                ctx.write_indent()
+                ctx.out.push_str("let ${rsv} = ")
+                emit_expr(mut ctx, ast, sema, src_expr)
+                ctx.out.push_byte('\n')
+            }
             ctx.push_line("let ${ri}: u64 = ${rsv}.len()")
             ctx.push_line("while ${ri} > 0 {")
             ctx.indent += 1
@@ -2560,7 +2586,7 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
         }
     }
 
-    let wrap_block = has_enum || has_rev || has_take || has_skip || has_step || has_chain || has_zip || has_pred || src_is_range || (src_kind is .Chunks { .. }) || (src_kind is .RChunks { .. }) || (src_kind is .Windows { .. }) || (src_kind is .CharIndices) || (src_kind is .SplitWhitespace) || (src_kind is .SplitInclusive { .. }) || (src_kind is .SplitTerminator { .. }) || (src_kind is .SplitN { .. }) || (src_kind is .RSplit { .. }) || (src_kind is .RSplitN { .. }) || (src_kind is .Once { .. }) || (src_kind is .Repeat { .. }) || (src_kind is .Successors { .. }) || (src_kind is .RepeatWith { .. }) || (src_kind is .FromFn { .. })
+    let wrap_block = has_enum || has_rev || has_take || has_skip || has_step || has_chain || has_cycle || has_flat_map || has_zip || has_pred || src_is_range || (src_kind is .Chunks { .. }) || (src_kind is .RChunks { .. }) || (src_kind is .Windows { .. }) || (src_kind is .CharIndices) || (src_kind is .SplitWhitespace) || (src_kind is .SplitInclusive { .. }) || (src_kind is .SplitTerminator { .. }) || (src_kind is .SplitN { .. }) || (src_kind is .RSplit { .. }) || (src_kind is .RSplitN { .. }) || (src_kind is .Once { .. }) || (src_kind is .Repeat { .. }) || (src_kind is .Successors { .. }) || (src_kind is .RepeatWith { .. }) || (src_kind is .FromFn { .. })
     if wrap_block {
         ctx.out.push_str("{\n")
         ctx.indent += 1
@@ -2601,6 +2627,38 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                 fsw_vars.push(swv)
             }
             _ => {}
+        }
+    }
+    let cycle_end_var = ""
+    let cycle_any_var = ""
+    if has_cycle && has_take && !f_take_vars.is_empty() {
+        cycle_end_var = ctx.fresh_tmp("fcyend")
+        cycle_any_var = ctx.fresh_tmp("fcyany")
+        let cycle_take_var = f_take_vars[0]
+        ctx.write_indent()
+        ctx.out.push_str("let ${cycle_end_var}: u64 = ")
+        emit_expr(mut ctx, ast, sema, take_expr)
+        ctx.out.push_byte('\n')
+        ctx.push_line("while ${cycle_take_var} < ${cycle_end_var} {")
+        ctx.indent += 1
+        ctx.push_line("let ${cycle_any_var} = false")
+    }
+    let fm_done_var = ""
+    if has_flat_map {
+        let seen_fm = false
+        let need_fm_done = false
+        let fmi = for_stages_rev.len()
+        while fmi > 0 {
+            fmi -= 1
+            match for_stages_rev[fmi] {
+                .FlatMap { .. } => seen_fm = true
+                .Take { .. } | .TakeWhile { .. } => if seen_fm { need_fm_done = true }
+                _ => {}
+            }
+        }
+        if need_fm_done {
+            fm_done_var = ctx.fresh_tmp("ffmdone")
+            ctx.push_line("let ${fm_done_var} = false")
         }
     }
 
@@ -3285,6 +3343,10 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
     }
     }
 
+    if has_cycle && has_take && !cycle_any_var.is_empty() {
+        ctx.push_line("${cycle_any_var} = true")
+    }
+
     let direct_zip_bind = false
     let direct_enum_zip_bind = false
     if has_zip && fzip_vars.len() == 1 && !has_step && for_stages_rev.len() == 1 && for_stages_rev[0] is .Enumerate && pat != NO_ID && pat.to_u64() < ast.pats.len() {
@@ -3416,6 +3478,7 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
     }
 
     let direct_enum_bind = false
+    let extra_closes: u64 = 0
     let f_en_pos: u64 = 0
     let f_skip_pos: u64 = 0
     let f_take_pos: u64 = 0
@@ -3470,9 +3533,36 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                 f_take_pos += 1
                 ctx.write_indent()
                 ctx.out.push_str("if ${tv} >= ")
-                emit_expr(mut ctx, ast, sema, count)
-                ctx.out.push_str(" { break }\n")
+                if has_cycle && f_take_pos == 1 && !cycle_end_var.is_empty() {
+                    ctx.out.push_str(cycle_end_var)
+                } else {
+                    emit_expr(mut ctx, ast, sema, count)
+                }
+                if extra_closes > 0 && !fm_done_var.is_empty() {
+                    ctx.out.push_str(" { ${fm_done_var} = true; break }\n")
+                } else {
+                    ctx.out.push_str(" { break }\n")
+                }
                 ctx.push_line("${tv} += 1")
+            }
+            .FlatMap { closure } => {
+                let (_, body_id) = unpack_closure1(ast, closure)
+                let flat_var = ctx.fresh_tmp("fflat")
+                if body_id != NO_ID {
+                    emit_closure_param_pat(mut ctx, ast, sema, closure, 0, elem)
+                    ctx.write_indent()
+                    ctx.out.push_str("for ${flat_var} in ")
+                    emit_iter_source_expr(mut ctx, ast, sema, body_id)
+                    ctx.out.push_str(" {\n")
+                } else {
+                    ctx.write_indent()
+                    ctx.out.push_str("for ${flat_var} in ")
+                    emit_unary_fn_call(mut ctx, ast, sema, closure, elem)
+                    ctx.out.push_str(" {\n")
+                }
+                ctx.indent += 1
+                extra_closes += 1
+                elem = flat_var
             }
             .Filter { closure } => {
                 let (_, body_id) = unpack_closure1(ast, closure)
@@ -3511,15 +3601,17 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
             }
             .TakeWhile { closure } => {
                 let (_, body_id) = unpack_closure1(ast, closure)
+                let tw_brk = if extra_closes > 0 && !fm_done_var.is_empty() { " { ${fm_done_var} = true; break }\n" } else { " { break }\n" }
                 if body_id != NO_ID {
                     emit_closure_param_pat(mut ctx, ast, sema, closure, 0, elem)
                     emit_closure_pred_if(mut ctx, ast, sema, body_id, true)
-                    ctx.out.push_str(" { break }\n")
+                    ctx.out.push_str(tw_brk)
                 } else {
                     ctx.write_indent()
                     ctx.out.push_str("if !(")
                     emit_unary_fn_call(mut ctx, ast, sema, closure, elem)
-                    ctx.out.push_str(") { break }\n")
+                    ctx.out.push_str(")")
+                    ctx.out.push_str(tw_brk)
                 }
             }
             .SkipWhile { closure } => {
@@ -3587,9 +3679,23 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
         emit_expr(mut ctx, ast, sema, chunks_mut_wb_src)
         ctx.out.push_str("[${chunks_mut_wb_start} + ${cw}] = ${chunks_mut_wb_var}[${cw}] }\n")
     }
+    for _ in 0..extra_closes {
+        ctx.indent -= 1
+        ctx.push_line("}")
+        if !fm_done_var.is_empty() {
+            ctx.push_line("if ${fm_done_var} { break }")
+        }
+    }
     ctx.indent -= 1
     ctx.write_indent()
     ctx.out.push_byte('}')
+    if has_cycle && has_take && !cycle_any_var.is_empty() {
+        ctx.out.push_byte('\n')
+        ctx.push_line("if !${cycle_any_var} { break }")
+        ctx.indent -= 1
+        ctx.write_indent()
+        ctx.out.push_byte('}')
+    }
     if wrap_block {
         ctx.out.push_byte('\n')
         ctx.indent -= 1
@@ -8689,5 +8795,73 @@ test "iter wave50d assert_lt_le_gt_ge char_indices rev step_by and zip windows r
     assert(!out.code.contains("assert((5i64) != (5i64))"))
     provide { std.sys.Host } {
         check_iter_e2e("wave50d_assert_ci_zip", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave51d bytes chars rev for chain cycle flat_map alt fmt and nested matches e2e" {
+    let src = """
+    pub fn bytes_chars_rev(s: &str) -> (usize, usize, usize, usize, usize, usize) {
+        let mut be: usize = 0;
+        for (i, b) in s.bytes().enumerate().rev() {
+            be = be * 100 + i * 10 + ((b - b'a') as usize);
+        }
+        let mut bre: usize = 0;
+        for (i, b) in s.bytes().rev().enumerate() {
+            bre = bre * 100 + i * 10 + ((b - b'a') as usize);
+        }
+        let mut ce: usize = 0;
+        for (i, c) in s.chars().enumerate().rev() {
+            ce = ce * 100 + i * 10 + ((c - 'a') as usize);
+        }
+        let bst = s.bytes().rev().skip(1).take(2).fold(0usize, |acc, b| acc * 10 + ((b - b'a') as usize));
+        let bpos = s.bytes().rev().position(|b| b == b'a').unwrap_or(99);
+        let cpos = s.chars().rev().position(|c| c == 'b').unwrap_or(99);
+        (be, bre, ce, bst, bpos, cpos)
+    }
+
+    pub fn for_chain_cycle_flat(a: &[i64], b: &[i64]) -> (i64, i64, i64, i64) {
+        let mut ch: i64 = 0;
+        for x in a.iter().chain(b.iter()) { ch = ch * 10 + *x; }
+        let mut cy: i64 = 0;
+        for x in a.iter().cycle().take(5) { cy = cy * 10 + *x; }
+        let empty: [i64; 0] = [];
+        let mut cye: i64 = 0;
+        for x in empty.iter().cycle().take(5) { cye += *x; }
+        let mut fm: i64 = 0;
+        for x in b.iter().flat_map(|n| 1..=*n).take(4) { fm = fm * 10 + x; }
+        (ch, cy, cye, fm)
+    }
+
+    pub fn fmt_alt_octal(n: u64) -> String {
+        format!("{:#x}|{:#X}|{:#06x}|{:#b}|{:#08b}|{:o}|{:#o}|{:#06o}|{:o}|{:#x}", n, n, n, 5u64, 5u64, 8u64, 8u64, 8u64, 0u64, 0u64)
+    }
+
+    pub fn matches_nested(opt: Option<i64>, pair: (Option<i64>, i64)) -> (bool, bool, bool, bool) {
+        let a = matches!(opt, Some(1..=5));
+        let b = matches!(opt, Some(10..=20));
+        let c = matches!(pair, (Some(1..=5), 10..=20));
+        let d = matches!(opt, Some(x @ 1..=5) if x == 3);
+        (a, b, c, d)
+    }
+
+    #[test]
+    fn test_wave51d_runtime() {
+        let (be, bre, ce, bst, bpos, cpos) = bytes_chars_rev("abc");
+        assert_eq!((be, bre, ce, bst), (221100, 21120, 221100, 10));
+        assert_eq!((bpos, cpos), (2, 1));
+        let a = [1i64, 2];
+        let b = [3i64, 4];
+        assert_eq!(for_chain_cycle_flat(&a, &b), (1234, 12121, 0, 1231));
+        assert_eq!(fmt_alt_octal(26), "0x1a|0X1A|0x001a|0b101|0b000101|10|0o10|0o0010|0|0x0");
+        assert_eq!(matches_nested(Some(3), (Some(2), 15)), (true, false, true, true));
+        assert_eq!(matches_nested(None, (Some(2), 15)), (false, false, true, false));
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(!out.code.contains(".cycle("))
+    assert(!out.code.contains(".flat_map("))
+    assert(!out.code.contains(".Some(1..=5)"))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave51d_rev_cycle_fm_fmt_match", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }

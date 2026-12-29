@@ -1006,6 +1006,225 @@ priv fn split_matches_guard(s: str) -> (str, str) {
     (s.clone(), "")
 }
 
+priv fn pat_has_nested_range(ast: Ast, pat_id: u32) -> bool {
+    if pat_id == NO_ID || pat_id.to_u64() >= ast.pats.len() {
+        return false
+    }
+    match ast.pats[pat_id.to_u64()].kind {
+        .Range { .. } => true
+        .Ident { subpat, .. } => pat_has_nested_range(ast, subpat)
+        .Tuple { elems } => {
+            for i in 0..elems.len {
+                let idx = (elems.start + i).to_u64()
+                if idx < ast.id_pool.len() && pat_has_nested_range(ast, ast.id_pool[idx]) {
+                    return true
+                }
+            }
+            false
+        }
+        .TupleStruct { path: _, elems } => {
+            for i in 0..elems.len {
+                let idx = (elems.start + i).to_u64()
+                if idx < ast.id_pool.len() && pat_has_nested_range(ast, ast.id_pool[idx]) {
+                    return true
+                }
+            }
+            false
+        }
+        .Or { alts } => {
+            for i in 0..alts.len {
+                let idx = (alts.start + i).to_u64()
+                if idx < ast.id_pool.len() && pat_has_nested_range(ast, ast.id_pool[idx]) {
+                    return true
+                }
+            }
+            false
+        }
+        .Ref { is_mut: _, inner } => pat_has_nested_range(ast, inner)
+        _ => false
+    }
+}
+
+priv fn matches_ctor_name(raw: str) -> str {
+    let s = raw.trim()
+    if s == "Some" || s == "Option::Some" || s == "std::option::Option::Some" {
+        return ".Some"
+    }
+    if s == "None" || s == "Option::None" || s == "std::option::Option::None" {
+        return ".None"
+    }
+    if s == "Ok" || s == "Result::Ok" || s == "std::result::Result::Ok" {
+        return ".Ok"
+    }
+    if s == "Err" || s == "Result::Err" || s == "std::result::Result::Err" {
+        return ".Err"
+    }
+    s.replace("::", ".")
+}
+
+priv fn emit_matches_nested_range_expr(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, val: str, pat_id: u32, guard_str: str) {
+    if pat_id == NO_ID || pat_id.to_u64() >= ast.pats.len() {
+        if guard_str.is_empty() { ctx.out.push_str("true") } else { ctx.out.push_str("(${guard_str})") }
+        return
+    }
+    match ast.pats[pat_id.to_u64()].kind {
+        .Wild => {
+            if guard_str.is_empty() { ctx.out.push_str("true") } else { ctx.out.push_str("(${guard_str})") }
+        }
+        .Ident { name, subpat, is_mut: _, is_ref: _ } => {
+            let ident_s = escape_blood_ident(span_str(ast.src, name))
+            if !resolve_const_pat(ctx, sema, span_str(ast.src, name)).is_empty() && subpat == NO_ID {
+                ctx.out.push_str("(${val} == ${resolve_const_pat(ctx, sema, span_str(ast.src, name))})")
+                if !guard_str.is_empty() { ctx.out.push_str(" && (${guard_str})") }
+            } else if subpat == NO_ID {
+                if guard_str.is_empty() {
+                    ctx.out.push_str("true")
+                } else {
+                    ctx.out.push_str("{ let ${ident_s} = ${val}; (${guard_str}) }")
+                }
+            } else if guard_str.is_empty() {
+                emit_matches_nested_range_expr(mut ctx, ast, sema, val, subpat, "")
+            } else {
+                ctx.out.push_str("{ let ${ident_s} = ${val}; ")
+                emit_matches_nested_range_expr(mut ctx, ast, sema, ident_s, subpat, guard_str)
+                ctx.out.push_str(" }")
+            }
+        }
+        .Lit { expr } => {
+            ctx.out.push_str("(${val} == ")
+            emit_expr(mut ctx, ast, sema, expr)
+            ctx.out.push_byte(')')
+            if !guard_str.is_empty() { ctx.out.push_str(" && (${guard_str})") }
+        }
+        .Range { lo, hi, inclusive } => {
+            ctx.out.push_byte('(')
+            if lo != NO_ID {
+                ctx.out.push_str("${val} >= ")
+                emit_expr(mut ctx, ast, sema, lo)
+                if hi != NO_ID { ctx.out.push_str(" && ") }
+            }
+            if hi != NO_ID {
+                ctx.out.push_str(if inclusive { "${val} <= " } else { "${val} < " })
+                emit_expr(mut ctx, ast, sema, hi)
+            }
+            if lo == NO_ID && hi == NO_ID { ctx.out.push_str("true") }
+            ctx.out.push_byte(')')
+            if !guard_str.is_empty() { ctx.out.push_str(" && (${guard_str})") }
+        }
+        .Ref { is_mut: _, inner } => {
+            emit_matches_nested_range_expr(mut ctx, ast, sema, val, inner, guard_str)
+        }
+        .Or { alts } => {
+            ctx.out.push_byte('(')
+            for i in 0..alts.len {
+                if i > 0 { ctx.out.push_str(" || ") }
+                let idx = (alts.start + i).to_u64()
+                if idx < ast.id_pool.len() {
+                    emit_matches_nested_range_expr(mut ctx, ast, sema, val, ast.id_pool[idx], guard_str)
+                }
+            }
+            ctx.out.push_byte(')')
+        }
+        .Path { path } => {
+            let ctor = matches_ctor_name(span_str(ast.src, path))
+            ctx.out.push_str("match ${val} { ${ctor} => ")
+            if guard_str.is_empty() { ctx.out.push_str("true") } else { ctx.out.push_str("(${guard_str})") }
+            ctx.out.push_str(", _ => false }")
+        }
+        .TupleStruct { path, elems } => {
+            let ctor = matches_ctor_name(span_str(ast.src, path))
+            let bind_vars: Vec<str> = []
+            let check_ids: Vec<u32> = []
+            ctx.out.push_str("match ${val} { ${ctor}(")
+            for i in 0..elems.len {
+                if i > 0 { ctx.out.push_str(", ") }
+                let idx = (elems.start + i).to_u64()
+                let eid = if idx < ast.id_pool.len() { ast.id_pool[idx] } else { NO_ID }
+                if eid == NO_ID || eid.to_u64() >= ast.pats.len() || ast.pats[eid.to_u64()].kind is .Wild {
+                    ctx.out.push_byte('_')
+                } else if ast.pats[eid.to_u64()].kind is .Ident { name, subpat, is_mut: _, is_ref: _ } && subpat == NO_ID && !pat_has_const(ctx, ast, sema, eid) {
+                    let vn = escape_blood_ident(span_str(ast.src, name))
+                    ctx.out.push_str(vn)
+                } else if ast.pats[eid.to_u64()].kind is .Ident { name, subpat, is_mut: _, is_ref: _ } && subpat != NO_ID {
+                    let vn = escape_blood_ident(span_str(ast.src, name))
+                    ctx.out.push_str(vn)
+                    bind_vars.push(vn)
+                    check_ids.push(subpat)
+                } else {
+                    let tv = ctx.fresh_tmp("mt")
+                    ctx.out.push_str(tv)
+                    bind_vars.push(tv)
+                    check_ids.push(eid)
+                }
+            }
+            ctx.out.push_str(") => ")
+            if check_ids.is_empty() && guard_str.is_empty() {
+                ctx.out.push_str("true")
+            } else {
+                for ci in 0..check_ids.len() {
+                    if ci > 0 { ctx.out.push_str(" && ") }
+                    emit_matches_nested_range_expr(mut ctx, ast, sema, bind_vars[ci], check_ids[ci], "")
+                }
+                if !guard_str.is_empty() {
+                    if !check_ids.is_empty() { ctx.out.push_str(" && ") }
+                    ctx.out.push_str("(${guard_str})")
+                }
+            }
+            ctx.out.push_str(", _ => false }")
+        }
+        .Tuple { elems } => {
+            if elems.len == 0 {
+                if guard_str.is_empty() { ctx.out.push_str("true") } else { ctx.out.push_str("(${guard_str})") }
+                return
+            }
+            let bind_vars: Vec<str> = []
+            let check_ids: Vec<u32> = []
+            ctx.out.push_str("{ let (")
+            for i in 0..elems.len {
+                if i > 0 { ctx.out.push_str(", ") }
+                let idx = (elems.start + i).to_u64()
+                let eid = if idx < ast.id_pool.len() { ast.id_pool[idx] } else { NO_ID }
+                if eid == NO_ID || eid.to_u64() >= ast.pats.len() || ast.pats[eid.to_u64()].kind is .Wild {
+                    ctx.out.push_byte('_')
+                } else if ast.pats[eid.to_u64()].kind is .Ident { name, subpat, is_mut: _, is_ref: _ } && subpat == NO_ID && !pat_has_const(ctx, ast, sema, eid) {
+                    ctx.out.push_str(escape_blood_ident(span_str(ast.src, name)))
+                } else if ast.pats[eid.to_u64()].kind is .Ident { name, subpat, is_mut: _, is_ref: _ } && subpat != NO_ID {
+                    let vn = escape_blood_ident(span_str(ast.src, name))
+                    ctx.out.push_str(vn)
+                    bind_vars.push(vn)
+                    check_ids.push(subpat)
+                } else {
+                    let tv = ctx.fresh_tmp("mt")
+                    ctx.out.push_str(tv)
+                    bind_vars.push(tv)
+                    check_ids.push(eid)
+                }
+            }
+            ctx.out.push_str(") = ${val}; ")
+            if check_ids.is_empty() && guard_str.is_empty() {
+                ctx.out.push_str("true")
+            } else {
+                for ci in 0..check_ids.len() {
+                    if ci > 0 { ctx.out.push_str(" && ") }
+                    emit_matches_nested_range_expr(mut ctx, ast, sema, bind_vars[ci], check_ids[ci], "")
+                }
+                if !guard_str.is_empty() {
+                    if !check_ids.is_empty() { ctx.out.push_str(" && ") }
+                    ctx.out.push_str("(${guard_str})")
+                }
+            }
+            ctx.out.push_str(" }")
+        }
+        _ => {
+            ctx.out.push_str("match ${val} { ")
+            emit_pat(mut ctx, ast, sema, pat_id)
+            ctx.out.push_str(" => ")
+            if guard_str.is_empty() { ctx.out.push_str("true") } else { ctx.out.push_str("(${guard_str})") }
+            ctx.out.push_str(", _ => false }")
+        }
+    }
+}
+
 priv fn emit_matches_macro(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, body_start: u32, body_end: u32, args: IdRange) {
     let raw = span_str(ast.src, Span { start: body_start, end: body_end })
     let comma_pos = find_top_level_comma(raw)
@@ -1056,6 +1275,43 @@ priv fn emit_matches_macro(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, body_st
         ""
     }
     let has_range = has_top_level_range(pat_only)
+    if !has_range && !pat_only.is_empty() {
+        let np_src = pat_only.clone()
+        let nptoks = lex(np_src)
+        let np_parser = Parser {
+            toks: nptoks
+            pos: 0
+            ast: Ast.new(move np_src)
+            no_struct_lit: false
+        }
+        let parsed_np = np_parser.parse_pat()
+        if np_parser.ast.parse_errors.is_empty() && parsed_np != NO_ID && pat_has_nested_range(np_parser.ast, parsed_np) {
+            let mv = ctx.fresh_tmp("mv")
+            ctx.out.push_str("{ let ${mv} = ")
+            if args.len >= 1 && args.start.to_u64() < ast.id_pool.len() {
+                emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
+            } else {
+                let esrc = expr_part.trim()
+                let etoks = lex(esrc)
+                let ep = Parser {
+                    toks: etoks
+                    pos: 0
+                    ast: Ast.new(move esrc)
+                    no_struct_lit: false
+                }
+                let parsed_e = ep.parse_expr(0)
+                if ep.ast.parse_errors.is_empty() && parsed_e != NO_ID {
+                    emit_expr(mut ctx, ep.ast, sema, parsed_e)
+                } else {
+                    ctx.out.push_str(expr_part.trim().replace("::", "."))
+                }
+            }
+            ctx.out.push_str("; ")
+            emit_matches_nested_range_expr(mut ctx, np_parser.ast, sema, mv, parsed_np, guard_str)
+            ctx.out.push_str(" }")
+            return
+        }
+    }
     ctx.out.push_str("match ")
     if args.len >= 1 && args.start.to_u64() < ast.id_pool.len() {
         emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
@@ -1397,49 +1653,45 @@ priv fn format_with_rust_spec(arg_str: str, arg_ty: str, spec: str) -> str {
         return arg_str.clone()
     }
     let last = s.byte(s.len() - 1)
-    if last == 'x' || last == 'X' {
+    if last == 'x' || last == 'X' || last == 'b' || last == 'o' {
         let rest_v: view str = s[0..(s.len() - 1)]
         let rest = rest_v.trim()
+        let alt = rest.starts_with("#")
+        if alt {
+            let av: view str = rest[1..rest.len()]
+            rest = av.trim()
+        }
         let width_s = rest
         if width_s.starts_with("0") && width_s.len() > 1 {
             let wv: view str = width_s[1..width_s.len()]
             width_s = wv.trim()
         }
-        let width: u64 = 0
-        if !width_s.is_empty() {
-            let digits_ok = true
-            for di in 0..width_s.len() {
-                let db = width_s.byte(di)
-                if db < '0' || db > '9' { digits_ok = false; break }
-            }
-            if digits_ok {
-                width = std.num.parse_u64(width_s) catch { _ => 0 }
-            }
-        }
-        let case_tok = if last == 'X' { "std.enc.Case.Upper" } else { "std.enc.Case.Lower" }
-        let val_expr = if arg_ty == "u64" { arg_str.clone() } else { "(${arg_str}).to_u64()" }
-        return "{ let _fb = std.text.Builder.new(); _fb.push_hex(${val_expr}, ${width}, ${case_tok}); _fb.finish() }"
-    }
-    if last == 'b' {
-        let rest_v: view str = s[0..(s.len() - 1)]
-        let width_s = rest_v.trim()
-        if width_s.starts_with("0") && width_s.len() > 1 {
-            let wv: view str = width_s[1..width_s.len()]
-            width_s = wv.trim()
-        }
-        let width: u64 = 0
-        if !width_s.is_empty() {
-            let digits_ok = true
-            for di in 0..width_s.len() {
-                let db = width_s.byte(di)
-                if db < '0' || db > '9' { digits_ok = false; break }
-            }
-            if digits_ok {
-                width = std.num.parse_u64(width_s) catch { _ => 0 }
-            }
+        let width: u64 = if !width_s.is_empty() && is_fmt_digits(width_s) {
+            std.num.parse_u64(width_s) catch { _ => 0 }
+        } else {
+            0
         }
         let val_expr = if arg_ty == "u64" { arg_str.clone() } else { "(${arg_str}).to_u64()" }
-        return "{ let _bv: u64 = ${val_expr}; let _bd: Vec<u8> = []; if _bv == 0 { _bd.push('0') } else { let _bt = _bv; while _bt > 0 { _bd.push(if (_bt & 1) == 1 { '1' } else { '0' }); _bt >>= 1 } }; let _bb = std.text.Builder.new(); while _bb.len() + _bd.len() < ${width} { _bb.push_byte('0') }; let _bi = _bd.len(); while _bi > 0 { _bi -= 1; _bb.push_byte(_bd[_bi]) }; _bb.finish() }"
+        if last == 'x' || last == 'X' {
+            let case_tok = if last == 'X' { "std.enc.Case.Upper" } else { "std.enc.Case.Lower" }
+            let prefix_code = if alt {
+                if last == 'X' { "_fb.push_str(\"0X\"); " } else { "_fb.push_str(\"0x\"); " }
+            } else {
+                ""
+            }
+            let inner_w = if alt {
+                if width >= 2 { width - 2 } else { 0 }
+            } else {
+                width
+            }
+            return "{ let _fb = std.text.Builder.new(); ${prefix_code}_fb.push_hex(${val_expr}, ${inner_w}, ${case_tok}); _fb.finish() }"
+        }
+        if last == 'b' {
+            let prefix_code = if alt { "_bb.push_str(\"0b\"); " } else { "" }
+            return "{ let _bv: u64 = ${val_expr}; let _bd: Vec<u8> = []; if _bv == 0 { _bd.push('0') } else { let _bt = _bv; while _bt > 0 { _bd.push(if (_bt & 1) == 1 { '1' } else { '0' }); _bt >>= 1 } }; let _bb = std.text.Builder.new(); ${prefix_code}while _bb.len() + _bd.len() < ${width} { _bb.push_byte('0') }; let _bi = _bd.len(); while _bi > 0 { _bi -= 1; _bb.push_byte(_bd[_bi]) }; _bb.finish() }"
+        }
+        let prefix_code = if alt { "_ob.push_str(\"0o\"); " } else { "" }
+        return "{ let _ov: u64 = ${val_expr}; let _od: Vec<u8> = []; if _ov == 0 { _od.push('0') } else { let _ot = _ov; while _ot > 0 { _od.push((_ot & 7).to_u8() + 48); _ot >>= 3 } }; let _ob = std.text.Builder.new(); ${prefix_code}while _ob.len() + _od.len() < ${width} { _ob.push_byte('0') }; let _oi = _od.len(); while _oi > 0 { _oi -= 1; _ob.push_byte(_od[_oi]) }; _ob.finish() }"
     }
     if s == "+" {
         return "{ let _sv = ${arg_str}; if _sv >= 0 { \"+$${_sv}\" } else { \"$${_sv}\" } }"
