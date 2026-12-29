@@ -4649,3 +4649,76 @@ test "emit and e2e blood check wave 13 mut ref arg not hoisted and checked ops" 
         check_emitted_pkg("wave13_mut_ref_and_checked_ops", src)?
     }
 }
+
+test "emit and e2e blood check wave 14a and_then refmut closure alias map get into and vec tuple" {
+    let src = """
+    use std::collections::HashMap;
+
+    pub fn checked_and_then(a: u64, b: u64, c: u64) -> bool {
+        if let Some(i) = a.checked_add(b).and_then(|x| x.checked_add(c)) {
+            i <= i64::MAX as u64
+        } else {
+            false
+        }
+    }
+
+    pub fn res_and_then(r: Result<u64, str>) -> Result<u64, str> {
+        r.and_then(|x| Ok(x + 1))
+    }
+
+    struct Ring([u8; 64]);
+
+    fn word(buf: &[u8], at: usize) -> u32 {
+        buf[at] as u32
+    }
+
+    pub fn refmut_closure_slice(buf: &[u8]) -> u32 {
+        let t = &mut Ring([0; 64]).0;
+        let mut step = |at: usize, msg: &[u8]| {
+            let t = &mut t[at..][..16];
+            let x = word(msg, 0) ^ word(t, 0);
+            t[0..4].copy_from_slice(&x.to_le_bytes());
+        };
+        step(0, buf);
+        t[0] as u32
+    }
+
+    pub struct Lookup<K: Eq + std::hash::Hash> {
+        map: HashMap<K, usize>,
+    }
+
+    impl<K: Eq + std::hash::Hash> Lookup<K> {
+        pub fn find(&self, k: &K) -> Option<usize> {
+            self.map.get(k).copied()
+        }
+    }
+
+    pub struct Node(u32);
+
+    impl From<u32> for Node {
+        fn from(x: u32) -> Self {
+            Node(x)
+        }
+    }
+
+    pub fn make_node(x: u32) -> Node {
+        x.into()
+    }
+
+    pub fn tuple_vec() -> usize {
+        let edges = vec![(1, 2), (2, 3)];
+        edges.len()
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("Option.None")
+    assert out.code.contains("let _mso_")
+    assert out.code.contains(".get_cloned(")
+    assert out.code.contains("Node.r#from(x)")
+    assert out.code.contains("[(1i32, 2i32), (2, 3)]")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave14a_and_then_refmut_map_get_into", src)?
+    }
+}

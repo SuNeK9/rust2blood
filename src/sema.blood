@@ -1920,7 +1920,7 @@ priv fn infer_expr_depth(
             ""
         }
         .Field { target, field } => {
-            let tt = infer_expr_depth(ast, sema, locals, self_ty, target, depth + 1)
+            let tt = strip_generic_args(infer_expr_depth(ast, sema, locals, self_ty, target, depth + 1))
             let raw_f = strip_raw_ident(span_str(ast.src, field))
             let esc_f = escape_blood_ident(raw_f)
             if sema.structs.get_view(tt) is .Some(si) {
