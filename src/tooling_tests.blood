@@ -2366,3 +2366,34 @@ test "wave 19c target_feature cfg gating and sibling path override discovery" {
         assert ws_contains(rels, "gen/lookup.rs")
     }
 }
+
+test "wave 22c cross-file tuple struct constructor rewrite" {
+    let tmap = Map.new<str, u64>()
+    let decl_code = "pub struct WidthInfo {\n    priv f0: u16\n}\npub struct Pair {\n    pub f0: u8\n    pub f1: u8\n}\npub struct Named {\n    pub x: u16\n}\n"
+    ws_collect_tuple_structs(decl_code, mut tmap)
+    assert tmap.contains("WidthInfo")
+    assert tmap.contains("Pair")
+    assert !tmap.contains("Named")
+    let use_code = "pub const W: WidthInfo = WidthInfo(0)\npub const P: Pair = Pair(1, 2)\npub fn mk(x: u16) -> WidthInfo { WidthInfo(x | 3) }\n// WidthInfo(99)\n"
+    let rw = ws_rewrite_tuple_struct_ctors(use_code, tmap)
+    assert rw.contains("WidthInfo { f0: 0 }")
+    assert rw.contains("Pair { f0: 1, f1: 2 }")
+    assert rw.contains("WidthInfo { f0: x | 3 }")
+    assert rw.contains("// WidthInfo(99)")
+
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave22c_tuple_struct"
+        let in_dir = "${base}/pkg"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all("${in_dir}/src") catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[package]\nname = \"tuptest\"\nedition = \"2021\"\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/wi.rs", "#[derive(Copy, Clone)]\npub struct WidthInfo(pub u16);\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/consts.rs", "use crate::wi::WidthInfo;\npub const DEFAULT_WI: WidthInfo = WidthInfo(7);\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/lib.rs", "pub mod wi;\npub mod consts;\npub fn get() -> u16 { consts::DEFAULT_WI.0 }\n") catch { _ => {} }
+        let rep = run_workspace(in_dir, out_dir, WorkspaceOptions {
+            namespace_name: "tuptest",
+            check: true,
+        }) catch { _ => { assert false; return } }
+        assert rep.check_ok
+    }
+}

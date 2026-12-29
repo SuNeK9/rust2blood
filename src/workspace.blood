@@ -1365,6 +1365,216 @@ priv fn ws_collect_fn_ret_types(sema: SemaResult, mut seen: Set<str>, mut out: V
     }
 }
 
+pub fn ws_collect_tuple_structs(code: str, mut tuple_map: Map<str, u64>) {
+    let lines = code.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let trim = lines[i].trim()
+        let pfx = if trim.starts_with("pub struct ") {
+            "pub struct "
+        } else if trim.starts_with("priv struct ") {
+            "priv struct "
+        } else {
+            i += 1
+            continue
+        }
+        let after_v: view str = trim[pfx.len()..trim.len()]
+        let after = after_v.trim()
+        if !after.ends_with("{") || after.contains("<") {
+            i += 1
+            continue
+        }
+        let sname = extract_decl_name(after)
+        if sname.is_empty() {
+            i += 1
+            continue
+        }
+        let j = i + 1
+        let field_count: u64 = 0
+        let all_tuple = true
+        let closed = false
+        while j < lines.len() {
+            let fl = lines[j].trim()
+            if fl.is_empty() || fl.starts_with("//") {
+                j += 1
+                continue
+            }
+            if fl == "}" {
+                closed = true
+                j += 1
+                break
+            }
+            let fbody = if fl.starts_with("pub ") {
+                let v: view str = fl[4..fl.len()]
+                v.trim()
+            } else if fl.starts_with("priv ") {
+                let v: view str = fl[5..fl.len()]
+                v.trim()
+            } else {
+                fl
+            }
+            let colon = fbody.find(":") catch { NotFound { .. } => { all_tuple = false; break } }
+            let fnm_v: view str = fbody[0..colon]
+            let fnm = fnm_v.trim()
+            if fnm != "f${field_count}" {
+                all_tuple = false
+                break
+            }
+            field_count += 1
+            j += 1
+        }
+        if closed && all_tuple && field_count > 0 {
+            tuple_map.insert(sname, field_count)
+        }
+        i = j
+    }
+}
+
+pub fn ws_rewrite_tuple_struct_ctors(code: str, tuple_map: Map<str, u64>) -> str {
+    if tuple_map.is_empty() {
+        return code.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(code.len() + 64)
+    let n = code.len()
+    let i: u64 = 0
+    let in_str = false
+    let in_char = false
+    let in_comment = false
+    while i < n {
+        let ch = code.byte(i)
+        if in_comment {
+            out.push_byte(ch)
+            if ch == '\n' { in_comment = false }
+            i += 1
+            continue
+        }
+        if in_str {
+            out.push_byte(ch)
+            if ch == '\\' && i + 1 < n {
+                out.push_byte(code.byte(i + 1))
+                i += 2
+                continue
+            }
+            if ch == '"' { in_str = false }
+            i += 1
+            continue
+        }
+        if in_char {
+            out.push_byte(ch)
+            if ch == '\\' && i + 1 < n {
+                out.push_byte(code.byte(i + 1))
+                i += 2
+                continue
+            }
+            if ch == '\'' { in_char = false }
+            i += 1
+            continue
+        }
+        if ch == '/' && i + 1 < n && code.byte(i + 1) == '/' {
+            in_comment = true
+            out.push_byte('/')
+            out.push_byte('/')
+            i += 2
+            continue
+        }
+        if ch == '"' {
+            in_str = true
+            out.push_byte(ch)
+            i += 1
+            continue
+        }
+        if ch == '\'' {
+            if i + 2 < n && (code.byte(i + 2) == '\'' || (code.byte(i + 1) == '\\' && i + 3 < n && code.byte(i + 3) == '\'')) {
+                in_char = true
+            }
+            out.push_byte(ch)
+            i += 1
+            continue
+        }
+        if ws_is_ident_char(ch) {
+            let prev_ok = if i == 0 {
+                true
+            } else {
+                let pc = code.byte(i - 1)
+                pc != '.' && pc != ':' && !ws_is_ident_char(pc)
+            }
+            let start = i
+            while i < n && ws_is_ident_char(code.byte(i)) {
+                i += 1
+            }
+            let tok_v: view str = code[start..i]
+            let tok = tok_v.to_owned()
+            if prev_ok && i < n && code.byte(i) == '(' {
+                if tuple_map.get_view(tok) is .Some(arity) {
+                    // Find matching ')' and split top-level args on ','.
+                    let depth: i64 = 1
+                    let k = i + 1
+                    let arg_start = k
+                    let args: Vec<str> = []
+                    let s2 = false
+                    let c2 = false
+                    while k < n && depth > 0 {
+                        let ck = code.byte(k)
+                        if s2 {
+                            if ck == '\\' && k + 1 < n { k += 2; continue }
+                            if ck == '"' { s2 = false }
+                            k += 1
+                            continue
+                        }
+                        if c2 {
+                            if ck == '\\' && k + 1 < n { k += 2; continue }
+                            if ck == '\'' { c2 = false }
+                            k += 1
+                            continue
+                        }
+                        if ck == '"' { s2 = true; k += 1; continue }
+                        if ck == '\'' {
+                            if k + 2 < n && (code.byte(k + 2) == '\'' || (code.byte(k + 1) == '\\' && k + 3 < n && code.byte(k + 3) == '\'')) {
+                                c2 = true
+                            }
+                            k += 1
+                            continue
+                        }
+                        if ck == '(' || ck == '[' || ck == '{' {
+                            depth += 1
+                        } else if ck == ')' || ck == ']' || ck == '}' {
+                            depth -= 1
+                            if depth == 0 && ck == ')' {
+                                let av: view str = code[arg_start..k]
+                                let a = av.trim()
+                                if !a.is_empty() { args.push(a) }
+                            }
+                        } else if ck == ',' && depth == 1 {
+                            let av: view str = code[arg_start..k]
+                            let a = av.trim()
+                            args.push(a)
+                            arg_start = k + 1
+                        }
+                        k += 1
+                    }
+                    if depth == 0 && args.len() == arity {
+                        out.push_str(tok)
+                        out.push_str(" { ")
+                        for ai in 0..args.len() {
+                            if ai > 0 { out.push_str(", ") }
+                            out.push_str("f${ai}: ")
+                            out.push_str(ws_rewrite_tuple_struct_ctors(args[ai], tuple_map))
+                        }
+                        out.push_str(" }")
+                        i = k
+                        continue
+                    }
+                }
+            }
+            out.push_str(tok)
+            continue
+        }
+        out.push_byte(ch)
+        i += 1
+    }
+    ws_bytes_str(move out)
+}
+
 pub fn ws_collect_emitted_assoc_consts(code: str, mut assoc_map: Map<str, str>, mut typed_map: Map<str, str>) {
     let lines = code.lines()
     for line in lines {
@@ -3515,6 +3725,7 @@ priv fn run_single_crate_into(
     let pending_codes: Vec<str> = []
     let assoc_consts = Map.new<str, str>()
     let typed_assoc_consts = Map.new<str, str>()
+    let tuple_structs = Map.new<str, u64>()
     for i in 0..kept_rels.len() {
         let rel = kept_rels[i]
         let unit = kept_units[i]
@@ -3529,6 +3740,7 @@ priv fn run_single_crate_into(
         ctx.reset_for_file()
         let deduped = dedup_workspace_code(result.code, unit, mut seen_fns, mut seen_types, mut seen_consts)
         ws_collect_emitted_assoc_consts(deduped, mut assoc_consts, mut typed_assoc_consts)
+        ws_collect_tuple_structs(deduped, mut tuple_structs)
         pending_paths.push(blood_abs)
         pending_codes.push(deduped)
         total_translated += result.translated_count
@@ -3558,7 +3770,7 @@ priv fn run_single_crate_into(
         })
     }
     for pi in 0..pending_paths.len() {
-        let resolved_code = ws_rewrite_assoc_consts(pending_codes[pi], assoc_consts, typed_assoc_consts)
+        let resolved_code = ws_rewrite_tuple_struct_ctors(ws_rewrite_assoc_consts(pending_codes[pi], assoc_consts, typed_assoc_consts), tuple_structs)
         std.sys.write_text(pending_paths[pi], resolved_code)?
     }
     (kept_rels.len(), total_translated, total_blocked)
@@ -5215,6 +5427,7 @@ pub fn run_workspace(
             let seen_consts = Set.new<str>()
             let assoc_consts = Map.new<str, str>()
             let typed_assoc_consts = Map.new<str, str>()
+            let tuple_structs = Map.new<str, u64>()
             let pending_paths: Vec<str> = []
             let pending_codes: Vec<str> = []
             for fi in 0..fslots.len() {
@@ -5222,6 +5435,7 @@ pub fn run_workspace(
                 if opt_rf is .Some(rf) {
                     let deduped = dedup_workspace_code(rf.code, rf.unit, mut seen_fns, mut seen_types, mut seen_consts)
                     ws_collect_emitted_assoc_consts(deduped, mut assoc_consts, mut typed_assoc_consts)
+                    ws_collect_tuple_structs(deduped, mut tuple_structs)
                     pending_paths.push(rf.blood_abs)
                     pending_codes.push(deduped)
                     total_files += 1
@@ -5231,7 +5445,7 @@ pub fn run_workspace(
                 }
             }
             for pi in 0..pending_paths.len() {
-                let resolved_code = ws_rewrite_assoc_consts(pending_codes[pi], assoc_consts, typed_assoc_consts)
+                let resolved_code = ws_rewrite_tuple_struct_ctors(ws_rewrite_assoc_consts(pending_codes[pi], assoc_consts, typed_assoc_consts), tuple_structs)
                 ws_write_text_fast(pending_paths[pi], move resolved_code)?
             }
         }
