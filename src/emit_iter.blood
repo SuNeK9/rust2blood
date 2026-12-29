@@ -31,6 +31,7 @@ priv enum IterSrcKind {
     RSplit { sep: u32 }
     SplitWhitespace
     Chunks { size: u32, exact: bool }
+    RChunks { size: u32, exact: bool }
     Windows { size: u32 }
     MapKeys { ordered: bool }
     MapValues { ordered: bool }
@@ -63,7 +64,7 @@ priv fn is_iter_chain_expr(ast: Ast, expr_id: u32) -> bool {
                 let m = span_str(ast.src, msp)
                 return match m {
                     "iter" | "into_iter" | "iter_mut" | "bytes" | "chars" | "char_indices"
-                    | "lines" | "split" | "split_inclusive" | "rsplit" | "split_whitespace" | "chunks" | "chunks_mut" | "chunks_exact" | "chunks_exact_mut" | "windows"
+                    | "lines" | "split" | "split_inclusive" | "rsplit" | "split_whitespace" | "chunks" | "chunks_mut" | "chunks_exact" | "chunks_exact_mut" | "rchunks" | "rchunks_exact" | "windows"
                     | "keys" | "into_keys" | "values" | "into_values"
                     | "copied" | "cloned" | "by_ref" | "fuse"
                     | "filter" | "filter_map" | "flat_map" | "inspect" | "map" | "enumerate"
@@ -613,6 +614,16 @@ priv fn collect_iter_chain(ast: Ast, start_expr: u32) -> (bool, u32, IterSrcKind
                 } else if (m == "chunks_exact" || m == "chunks_exact_mut") && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
                     source_expr = next_recv
                     src_kind = .Chunks { size: ast.id_pool[margs.start.to_u64()], exact: true }
+                    found_source = true
+                    break
+                } else if m == "rchunks" && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
+                    source_expr = next_recv
+                    src_kind = .RChunks { size: ast.id_pool[margs.start.to_u64()], exact: false }
+                    found_source = true
+                    break
+                } else if m == "rchunks_exact" && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
+                    source_expr = next_recv
+                    src_kind = .RChunks { size: ast.id_pool[margs.start.to_u64()], exact: true }
                     found_source = true
                     break
                 } else if m == "windows" && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
@@ -1590,6 +1601,16 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                 src_expr = receiver
                 matched_any = true
                 break
+            } else if m == "rchunks" && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                src_kind = .RChunks { size: ast.id_pool[args.start.to_u64()], exact: false }
+                src_expr = receiver
+                matched_any = true
+                break
+            } else if m == "rchunks_exact" && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                src_kind = .RChunks { size: ast.id_pool[args.start.to_u64()], exact: true }
+                src_expr = receiver
+                matched_any = true
+                break
             } else if m == "windows" && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
                 src_kind = .Windows { size: ast.id_pool[args.start.to_u64()] }
                 src_expr = receiver
@@ -1690,7 +1711,7 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
     if has_step && src_is_range && !has_enum && !has_rev && !has_skip && !has_take && !has_chain && !has_zip {
         return false
     }
-    let wrap_block = has_enum || has_rev || has_take || has_skip || has_step || has_chain || has_zip || src_is_range || (src_kind is .Chunks { .. }) || (src_kind is .Windows { .. }) || (src_kind is .CharIndices) || (src_kind is .SplitWhitespace) || (src_kind is .SplitInclusive { .. }) || (src_kind is .RSplit { .. })
+    let wrap_block = has_enum || has_rev || has_take || has_skip || has_step || has_chain || has_zip || src_is_range || (src_kind is .Chunks { .. }) || (src_kind is .RChunks { .. }) || (src_kind is .Windows { .. }) || (src_kind is .CharIndices) || (src_kind is .SplitWhitespace) || (src_kind is .SplitInclusive { .. }) || (src_kind is .RSplit { .. })
     if wrap_block {
         ctx.out.push_str("{\n")
         ctx.indent += 1
@@ -1944,6 +1965,32 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                 ctx.push_line("let ${elem} = ${csv}[${civ}..${cev}]")
             }
             ctx.push_line("${civ} += ${csz}")
+        }
+        .RChunks { size, exact } => {
+            let csv = ctx.fresh_tmp("frcsrc")
+            let csz = ctx.fresh_tmp("frcsz")
+            let civ = ctx.fresh_tmp("frci")
+            let cst = ctx.fresh_tmp("frcst")
+            ctx.write_indent()
+            ctx.out.push_str("let ${csv} = ")
+            emit_expr(mut ctx, ast, sema, src_expr)
+            ctx.out.push_byte('\n')
+            ctx.write_indent()
+            ctx.out.push_str("let ${csz} = ")
+            emit_expr(mut ctx, ast, sema, size)
+            ctx.out.push_byte('\n')
+            ctx.push_line("let ${civ}: u64 = ${csv}.len()")
+            if exact {
+                ctx.push_line("while ${civ} >= ${csz} {")
+                ctx.indent += 1
+                ctx.push_line("let ${cst} = ${civ} - ${csz}")
+            } else {
+                ctx.push_line("while ${civ} > 0 {")
+                ctx.indent += 1
+                ctx.push_line("let ${cst} = if ${civ} >= ${csz} { ${civ} - ${csz} } else { 0 }")
+            }
+            ctx.push_line("let ${elem} = ${csv}[${cst}..${civ}]")
+            ctx.push_line("${civ} = ${cst}")
         }
         .Windows { size } => {
             let wsv = ctx.fresh_tmp("fwsrc")
@@ -2321,7 +2368,7 @@ priv fn infer_chain_elem_ty(ast: Ast, sema: SemaResult, locals: Map<str, str>, c
         .Bytes => "u8"
         .CharIndices => "(u64, u32)"
         .Lines | .Split { sep: _ } | .SplitInclusive { sep: _ } | .RSplit { sep: _ } | .SplitWhitespace => "str"
-        .Chunks { size: _, exact: _ } | .Windows { size: _ } => ""
+        .Chunks { size: _, exact: _ } | .RChunks { size: _, exact: _ } | .Windows { size: _ } => ""
         .MapKeys { ordered: _ } | .MapValues { ordered: _ } | .MapEntries => {
             let mty = infer_expr_type(ast, sema, locals, chain.source)
             let pfx = if mty.starts_with("std.OrderedMap<") {
@@ -3206,6 +3253,31 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             ctx.push_line("let ${elem} = ${csv}[${civ}..${cev}]")
         }
         ctx.push_line("${civ} += ${csz}")
+    } else if chain.src_kind is .RChunks { size, exact } {
+        let csv = ctx.fresh_tmp("rcsrc")
+        let csz = ctx.fresh_tmp("rcsz")
+        let civ = ctx.fresh_tmp("rci")
+        let cst = ctx.fresh_tmp("rcst")
+        ctx.write_indent()
+        ctx.out.push_str("let ${csv} = ")
+        emit_expr(mut ctx, ast, sema, chain.source)
+        ctx.out.push_byte('\n')
+        ctx.write_indent()
+        ctx.out.push_str("let ${csz} = ")
+        emit_expr(mut ctx, ast, sema, size)
+        ctx.out.push_byte('\n')
+        ctx.push_line("let ${civ}: u64 = ${csv}.len()")
+        if exact {
+            ctx.push_line("while ${civ} >= ${csz} {")
+            ctx.indent += 1
+            ctx.push_line("let ${cst} = ${civ} - ${csz}")
+        } else {
+            ctx.push_line("while ${civ} > 0 {")
+            ctx.indent += 1
+            ctx.push_line("let ${cst} = if ${civ} >= ${csz} { ${civ} - ${csz} } else { 0 }")
+        }
+        ctx.push_line("let ${elem} = ${csv}[${cst}..${civ}]")
+        ctx.push_line("${civ} = ${cst}")
     } else if chain.src_kind is .Windows { size } {
         let wsv = ctx.fresh_tmp("wsrc")
         let wsz = ctx.fresh_tmp("wsz")
@@ -5608,5 +5680,31 @@ test "iter wave34b strip_prefix strip_suffix retain and ptr addr_of e2e" {
     assert(!out.code.contains(".retain("))
     provide { std.sys.Host } {
         check_iter_e2e("wave34b_strip_retain", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave35b rchunks rchunks_exact for loop and chain e2e" {
+    let src = """
+    pub fn sum_rchunks(xs: &[u8]) -> usize {
+        let mut s = 0usize;
+        for c in xs.rchunks(2) {
+            s += c.len();
+        }
+        s + xs.rchunks(3).count()
+    }
+
+    pub fn sum_rchunks_exact(xs: &[u8]) -> usize {
+        let mut s = 0usize;
+        for (i, c) in xs.rchunks_exact(2).enumerate() {
+            s += i + c.len();
+        }
+        s + xs.rchunks_exact(2).map(|c| c[0] as usize).sum::<usize>()
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(!out.code.contains(".rchunks("))
+    assert(!out.code.contains(".rchunks_exact("))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave35b_rchunks", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }
