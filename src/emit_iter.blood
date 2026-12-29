@@ -327,6 +327,90 @@ priv fn try_emit_split_once(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, receiv
     true
 }
 
+priv fn try_emit_strip_affix(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, receiver: u32, args: IdRange, is_suffix: bool) -> bool {
+    if args.len != 1 || args.start.to_u64() >= ast.id_pool.len() {
+        return false
+    }
+    let arg_id = ast.id_pool[args.start.to_u64()]
+    let s_v = ctx.fresh_tmp("sa_s")
+    let p_v = ctx.fresh_tmp("sa_p")
+    let res_v = ctx.fresh_tmp("sa_res")
+    ctx.out.push_str("{\n")
+    ctx.indent += 1
+    ctx.write_indent()
+    ctx.out.push_str("let ${s_v} = ")
+    emit_expr(mut ctx, ast, sema, receiver)
+    ctx.out.push_byte('\n')
+    ctx.write_indent()
+    ctx.out.push_str("let ${p_v} = ")
+    emit_split_sep_expr(mut ctx, ast, sema, arg_id)
+    ctx.out.push_byte('\n')
+    if is_suffix {
+        ctx.push_line("let ${res_v}: Option<str> = if ${s_v}.ends_with(${p_v}) { .Some(${s_v}[0..(${s_v}.len() - ${p_v}.len())].clone()) } else { .None }")
+    } else {
+        ctx.push_line("let ${res_v}: Option<str> = if ${s_v}.starts_with(${p_v}) { .Some(${s_v}[${p_v}.len()..${s_v}.len()].clone()) } else { .None }")
+    }
+    ctx.push_line(res_v)
+    ctx.indent -= 1
+    ctx.write_indent()
+    ctx.out.push_byte('}')
+    true
+}
+
+priv fn try_emit_vec_retain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, receiver: u32, args: IdRange) -> bool {
+    if args.len != 1 || args.start.to_u64() >= ast.id_pool.len() {
+        return false
+    }
+    let cb = ast.id_pool[args.start.to_u64()]
+    let w_v = ctx.fresh_tmp("rt_w")
+    let i_v = ctx.fresh_tmp("rt_i")
+    let el_v = ctx.fresh_tmp("rt_el")
+    let (_, body_id) = unpack_closure1(ast, cb)
+    ctx.out.push_str("{\n")
+    ctx.indent += 1
+    ctx.push_line("let ${w_v}: u64 = 0")
+    ctx.push_line("let ${i_v}: u64 = 0")
+    ctx.write_indent()
+    ctx.out.push_str("while ${i_v} < ")
+    emit_expr(mut ctx, ast, sema, receiver)
+    ctx.out.push_str(".len() {\n")
+    ctx.indent += 1
+    ctx.write_indent()
+    ctx.out.push_str("let ${el_v} = ")
+    emit_expr(mut ctx, ast, sema, receiver)
+    ctx.out.push_str("[${i_v}]\n")
+    if body_id != NO_ID {
+        emit_closure_param_pat(mut ctx, ast, sema, cb, 0, el_v)
+        emit_closure_pred_if(mut ctx, ast, sema, body_id, false)
+    } else {
+        ctx.write_indent()
+        ctx.out.push_str("if ")
+        emit_unary_fn_call(mut ctx, ast, sema, cb, el_v)
+    }
+    ctx.out.push_str(" {\n")
+    ctx.indent += 1
+    ctx.write_indent()
+    ctx.out.push_str("if ${w_v} != ${i_v} { ")
+    emit_expr(mut ctx, ast, sema, receiver)
+    ctx.out.push_str("[${w_v}] = ${el_v} }\n")
+    ctx.push_line("${w_v} += 1")
+    ctx.indent -= 1
+    ctx.push_line("}")
+    ctx.push_line("${i_v} += 1")
+    ctx.indent -= 1
+    ctx.push_line("}")
+    ctx.write_indent()
+    ctx.out.push_str("while ")
+    emit_expr(mut ctx, ast, sema, receiver)
+    ctx.out.push_str(".len() > ${w_v} { let _ = ")
+    emit_expr(mut ctx, ast, sema, receiver)
+    ctx.out.push_str(".pop() catch { NotFound => break } }\n")
+    ctx.indent -= 1
+    ctx.write_indent()
+    ctx.out.push_byte('}')
+    true
+}
+
 pub fn try_emit_iter_chain_typed(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32, target_ty: str) -> bool {
     if expr_id == NO_ID || expr_id.to_u64() >= ast.exprs.len() {
         return false
@@ -339,6 +423,15 @@ pub fn try_emit_iter_chain_typed(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, e
         return false
     }
     let term = span_str(ast.src, method)
+    if term == "strip_prefix" {
+        return try_emit_strip_affix(mut ctx, ast, sema, receiver, args, false)
+    }
+    if term == "strip_suffix" {
+        return try_emit_strip_affix(mut ctx, ast, sema, receiver, args, true)
+    }
+    if term == "retain" {
+        return try_emit_vec_retain(mut ctx, ast, sema, receiver, args)
+    }
     if term == "split_once" {
         return try_emit_split_once(mut ctx, ast, sema, receiver, args, false)
     }
@@ -5496,5 +5589,24 @@ test "iter wave33c collect vec infer fastcpy pos rpos chars bytes split_once rsp
     assert(!out.code.contains(".rsplit_once("))
     provide { std.sys.Host } {
         check_iter_e2e("wave33c_vec_infer_pos_split_once", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave34b strip_prefix strip_suffix retain and ptr addr_of e2e" {
+    let src = """
+    pub fn trim_both(s: &str) -> (Option<&str>, Option<&str>) {
+        (s.strip_prefix("pre_"), s.strip_suffix(".rs"))
+    }
+
+    pub fn keep_evens(xs: &mut Vec<i64>) {
+        xs.retain(|&x| x % 2 == 0);
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(!out.code.contains(".strip_prefix("))
+    assert(!out.code.contains(".strip_suffix("))
+    assert(!out.code.contains(".retain("))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave34b_strip_retain", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }
