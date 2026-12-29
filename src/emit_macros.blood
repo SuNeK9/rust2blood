@@ -2232,7 +2232,17 @@ priv fn format_with_rust_spec(ast: Ast, sema: SemaResult, arg_str: str, arg_ty: 
         } else {
             0
         }
-        let val_expr = if arg_ty == "u64" { arg_str.clone() } else { "(${arg_str}).to_u64()" }
+        let val_expr = if arg_ty == "u64" {
+            arg_str.clone()
+        } else if arg_ty == "i8" {
+            "((${arg_str}).to_u64() & 0xff)"
+        } else if arg_ty == "i16" {
+            "((${arg_str}).to_u64() & 0xffff)"
+        } else if arg_ty == "i32" {
+            "((${arg_str}).to_u64() & 0xffffffff)"
+        } else {
+            "(${arg_str}).to_u64()"
+        }
         if last == 'x' || last == 'X' {
             let case_tok = if last == 'X' { "std.enc.Case.Upper" } else { "std.enc.Case.Lower" }
             let prefix_code = if alt {

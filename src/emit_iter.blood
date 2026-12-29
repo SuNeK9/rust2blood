@@ -49,6 +49,7 @@ priv enum IterSrcKind {
     Drain { range: u32 }
     Splice { range: u32, rep: u32 }
     ChunkBy { pred: u32 }
+    StrMatches { pat: u32, with_idx: bool, is_rev: bool }
     Once { val: u32 }
     Empty
     Repeat { val: u32 }
@@ -176,7 +177,7 @@ priv fn is_iter_chain_expr(ast: Ast, expr_id: u32) -> bool {
                 let m = span_str(ast.src, msp)
                 return match m {
                     "iter" | "into_iter" | "iter_mut" | "bytes" | "chars" | "char_indices"
-                    | "lines" | "split" | "split_inclusive" | "split_terminator" | "splitn" | "rsplit" | "rsplitn" | "split_whitespace" | "split_ascii_whitespace" | "chunks" | "chunks_mut" | "chunks_exact" | "chunks_exact_mut" | "array_chunks" | "rchunks" | "rchunks_exact" | "windows" | "array_windows" | "chunk_by" | "drain" | "splice"
+                    | "lines" | "split" | "split_inclusive" | "split_terminator" | "splitn" | "rsplit" | "rsplitn" | "split_whitespace" | "split_ascii_whitespace" | "matches" | "match_indices" | "rmatches" | "rmatch_indices" | "chunks" | "chunks_mut" | "chunks_exact" | "chunks_exact_mut" | "array_chunks" | "rchunks" | "rchunks_exact" | "windows" | "array_windows" | "chunk_by" | "drain" | "splice"
                     | "keys" | "into_keys" | "values" | "into_values"
                     | "copied" | "cloned" | "by_ref" | "fuse"
                     | "filter" | "filter_map" | "map_while" | "flat_map" | "flatten" | "scan" | "inspect" | "map" | "enumerate"
@@ -741,6 +742,11 @@ priv fn collect_iter_chain(ast: Ast, start_expr: u32) -> (bool, u32, IterSrcKind
                 } else if (m == "split_whitespace" || m == "split_ascii_whitespace") && margs.len == 0 {
                     source_expr = next_recv
                     src_kind = .SplitWhitespace
+                    found_source = true
+                    break
+                } else if (m == "matches" || m == "match_indices" || m == "rmatches" || m == "rmatch_indices") && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
+                    source_expr = next_recv
+                    src_kind = .StrMatches { pat: ast.id_pool[margs.start.to_u64()], with_idx: m == "match_indices" || m == "rmatch_indices", is_rev: m == "rmatches" || m == "rmatch_indices" }
                     found_source = true
                     break
                 } else if (m == "chunks" || m == "chunks_mut") && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
@@ -1557,6 +1563,50 @@ priv fn expr_mutates_ident(ast: Ast, expr_id: u32, target: str, depth: u32) -> b
         .For { label: _, pat: _, iter, body } => expr_mutates_ident(ast, iter, target, depth + 1) || expr_mutates_ident(ast, body, target, depth + 1)
         .Paren { inner } => expr_mutates_ident(ast, inner, target, depth + 1)
         _ => false
+    }
+}
+
+priv fn emit_str_matches_loop(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, src_expr: u32, pat_id: u32, elem: str, with_idx: bool, is_rev: bool, need_indent: bool) {
+    let sms = ctx.fresh_tmp("sms")
+    let smp = ctx.fresh_tmp("smp")
+    if need_indent { ctx.write_indent() }
+    ctx.out.push_str("let ${sms} = ")
+    emit_expr(mut ctx, ast, sema, src_expr)
+    ctx.out.push_byte('\n')
+    ctx.write_indent()
+    ctx.out.push_str("let ${smp} = ")
+    emit_split_sep_expr(mut ctx, ast, sema, pat_id)
+    ctx.out.push_byte('\n')
+    if is_rev {
+        let smend = ctx.fresh_tmp("smend")
+        let smk = ctx.fresh_tmp("smk")
+        let smf = ctx.fresh_tmp("smfound")
+        ctx.push_line("let ${smend}: u64 = ${sms}.len()")
+        ctx.push_line("while !${smp}.is_empty() && ${smend} >= ${smp}.len() {")
+        ctx.indent += 1
+        ctx.push_line("let ${smk}: u64 = ${smend} - ${smp}.len()")
+        ctx.push_line("let ${smf} = false")
+        ctx.push_line("loop { if ${sms}[${smk}..(${smk} + ${smp}.len())] == ${smp} { ${smf} = true; break }; if ${smk} == 0 { break }; ${smk} -= 1 }")
+        ctx.push_line("if !${smf} { break }")
+        if with_idx {
+            ctx.push_line("let ${elem} = (${smk}, ${sms}[${smk}..(${smk} + ${smp}.len())].clone())")
+        } else {
+            ctx.push_line("let ${elem} = ${sms}[${smk}..(${smk} + ${smp}.len())].clone()")
+        }
+        ctx.push_line("${smend} = ${smk}")
+    } else {
+        let smpos = ctx.fresh_tmp("smpos")
+        let smhit = ctx.fresh_tmp("smhit")
+        ctx.push_line("let ${smpos}: u64 = 0")
+        ctx.push_line("while !${smp}.is_empty() && ${smpos} < ${sms}.len() {")
+        ctx.indent += 1
+        ctx.push_line("let ${smhit} = ${sms}.find_from(${smp}, ${smpos}) catch { NotFound => break }")
+        if with_idx {
+            ctx.push_line("let ${elem} = (${smhit}, ${sms}[${smhit}..(${smhit} + ${smp}.len())].clone())")
+        } else {
+            ctx.push_line("let ${elem} = ${sms}[${smhit}..(${smhit} + ${smp}.len())].clone()")
+        }
+        ctx.push_line("${smpos} = ${smhit} + ${smp}.len()")
     }
 }
 
@@ -2635,6 +2685,11 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                 break
             } else if (m == "split_whitespace" || m == "split_ascii_whitespace") && args.len == 0 {
                 src_kind = .SplitWhitespace
+                src_expr = receiver
+                matched_any = true
+                break
+            } else if (m == "matches" || m == "match_indices" || m == "rmatches" || m == "rmatch_indices") && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                src_kind = .StrMatches { pat: ast.id_pool[args.start.to_u64()], with_idx: m == "match_indices" || m == "rmatch_indices", is_rev: m == "rmatches" || m == "rmatch_indices" }
                 src_expr = receiver
                 matched_any = true
                 break
@@ -4132,6 +4187,9 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
         .ChunkBy { pred } => {
             emit_chunk_by_loop(mut ctx, ast, sema, src_expr, pred, elem, wrap_block)
         }
+        .StrMatches { pat: spat, with_idx, is_rev } => {
+            emit_str_matches_loop(mut ctx, ast, sema, src_expr, spat, elem, with_idx, is_rev, wrap_block)
+        }
         .Once { val } => {
             let ov = ctx.fresh_tmp("fonce")
             let od = ctx.fresh_tmp("fonced")
@@ -4921,6 +4979,7 @@ priv fn infer_chain_elem_ty_upto(ast: Ast, sema: SemaResult, locals: Map<str, st
         .Bytes => "u8"
         .CharIndices => "(u64, u32)"
         .Lines | .SplitInclusive { sep: _ } | .SplitTerminator { sep: _ } | .SplitN { count: _, sep: _ } | .RSplitN { count: _, sep: _ } | .SplitWhitespace => "str"
+        .StrMatches { pat: _, with_idx, is_rev: _ } => if with_idx { "(u64, str)" } else { "str" }
         .Split { sep } | .RSplit { sep } => if is_closure_expr_id(ast, sep) { "" } else { "str" }
         .Chunks { size: _, exact: _, size_span: _ } | .RChunks { size: _, exact: _ } | .Windows { size: _, size_span: _ } | .ChunkBy { pred: _ } | .Empty => ""
         .Once { val } | .Repeat { val } => infer_expr_type(ast, sema, locals, val)
@@ -6605,6 +6664,8 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         emit_splice_loop(mut ctx, ast, sema, chain.source, range, rep, elem, collect_elem_ty, true)
     } else if chain.src_kind is .ChunkBy { pred } {
         emit_chunk_by_loop(mut ctx, ast, sema, chain.source, pred, elem, true)
+    } else if chain.src_kind is .StrMatches { pat: spat, with_idx, is_rev } {
+        emit_str_matches_loop(mut ctx, ast, sema, chain.source, spat, elem, with_idx, is_rev, true)
     } else if chain.src_kind is .SplitInclusive { sep } {
         if is_closure_expr_id(ast, sep) {
             emit_slice_split_inclusive_loop(mut ctx, ast, sema, chain.source, sep, elem)
@@ -12170,5 +12231,60 @@ test "iter wave70d chunk_by splice drain enum custom fill slice at guard e2e" {
     assert(!out.code.contains(".drain("))
     provide { std.sys.Host } {
         check_iter_e2e("wave70d_cby_splice_de_fill_sat", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave71d str matches rmatches neg range matches signed hex bin oct e2e" {
+    let src = """
+    pub fn str_match_iters(s: &str) -> (Vec<&str>, Vec<(usize, &str)>, Vec<&str>, Vec<(usize, &str)>, usize) {
+        let m1: Vec<&str> = s.matches("aba").collect();
+        let m2: Vec<(usize, &str)> = s.match_indices("a").collect();
+        let mut r1: Vec<&str> = Vec::new();
+        for tok in s.rmatches("aba") {
+            r1.push(tok);
+        }
+        let r2: Vec<(usize, &str)> = s.rmatch_indices("aba").collect();
+        let cnt = s.matches('b').count();
+        (m1, m2, r1, r2, cnt)
+    }
+
+    pub fn neg_ranges_and_signed_fmt(x: i64, opt: Option<i64>) -> (bool, bool, bool, String, String, String, String, String) {
+        let g1 = matches!(x, -10..=-1 | -100..0);
+        let g2 = matches!(opt, Some(-10..=-1));
+        let g3 = matches!(x, v @ -5..=0 if v != 0);
+        let h1 = format!("{:x}", -1i32);
+        let h2 = format!("{:X}", -1i16);
+        let h3 = format!("{:x}", -1i8);
+        let b1 = format!("{:b}", -1i8);
+        let o1 = format!("{:o}", -1i8);
+        (g1, g2, g3, h1, h2, h3, b1, o1)
+    }
+
+    #[test]
+    fn test_wave71d_runtime() {
+        let (m1, m2, r1, r2, cnt) = str_match_iters("ababa");
+        assert_eq!(m1, vec!["aba"]);
+        assert_eq!(m2, vec![(0, "a"), (2, "a"), (4, "a")]);
+        assert_eq!(r1, vec!["aba"]);
+        assert_eq!(r2, vec![(2, "aba")]);
+        assert_eq!(cnt, 2);
+        let (g1, g2, g3, h1, h2, h3, b1, o1) = neg_ranges_and_signed_fmt(-3, Some(-5));
+        assert!(g1 && g2 && g3);
+        assert_eq!(h1, "ffffffff");
+        assert_eq!(h2, "FFFF");
+        assert_eq!(h3, "ff");
+        assert_eq!(b1, "11111111");
+        assert_eq!(o1, "377");
+        let (n1, n2, n3, _, _, _, _, _) = neg_ranges_and_signed_fmt(0, Some(0));
+        assert!(!n1 && !n2 && !n3);
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(!out.code.contains(".matches("))
+    assert(!out.code.contains(".match_indices("))
+    assert(!out.code.contains(".rmatches("))
+    assert(!out.code.contains(".rmatch_indices("))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave71d_strmatch_negrng_shex", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }
