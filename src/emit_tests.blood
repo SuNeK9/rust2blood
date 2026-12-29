@@ -5963,3 +5963,93 @@ test "emit and e2e blood check wave 43a blake3 pop_stack struct field clone let 
         check_emitted_pkg("wave43a_blake3_clones_and_infer", src)?
     }
 }
+
+test "e2e blood test wave 44a blake3 move clone deref self mut hasher write and map get" {
+    let src = """
+    use std::collections::HashMap;
+
+    fn parent_cv(left: [u32; 4], right: [u32; 4], key: [u32; 4]) -> [u32; 4] {
+        [left[0] ^ right[0] ^ key[0], left[1], right[1], key[1]]
+    }
+
+    fn compress_deref(block_words: &[u32; 4]) -> u32 {
+        let mut block = *block_words;
+        block[0] = block[0].wrapping_add(1);
+        block[0]
+    }
+
+    pub struct State {
+        pub cv: [u32; 4],
+        pub hash: u64,
+    }
+
+    impl State {
+        fn new_internal(cv: [u32; 4]) -> Self {
+            Self { cv, hash: 0 }
+        }
+
+        fn finalize(&self, out: &mut [u8]) {
+            out[0] = (self.cv[0] & 0xff) as u8;
+        }
+
+        pub fn derive(key: [u32; 4]) -> u8 {
+            let s = Self::new_internal(key);
+            let mut out = [0u8; 4];
+            s.finalize(&mut out);
+            out[0]
+        }
+
+        pub fn finish(&self) -> u64 {
+            let h = self.hash.rotate_left(26);
+            h as u64
+        }
+
+        pub fn fold(&self, mut cur: [u32; 4], n: u32) -> [u32; 4] {
+            let mut i = 0;
+            while i < n {
+                cur = parent_cv([1, 2, 3, 4], cur, self.cv);
+                i += 1;
+            }
+            cur
+        }
+    }
+
+    pub struct HashBytes(Vec<u8>);
+    impl HashBytes {
+        pub fn hash_with<H: core::hash::Hasher>(&self, state: &mut H) {
+            state.write(&self.0);
+        }
+    }
+
+    pub fn map_lookup_add(m: &HashMap<u64, u64>, k: u64) -> Option<u64> {
+        m.get(&k).copied().map(|v| v + 10)
+    }
+
+    #[test]
+    fn test_wave44a_runtime() {
+        let bw: [u32; 4] = [7u32, 8, 9, 10];
+        assert_eq!(compress_deref(&bw), 8);
+        assert_eq!(State::derive([42u32, 0, 0, 0]), 42);
+        let st = State { cv: [3, 4, 5, 6], hash: 1 };
+        assert_eq!(st.finish(), 1u64 << 26);
+        let folded = st.fold([10, 0, 0, 0], 1);
+        assert_eq!(folded[0], 1 ^ 10 ^ 3);
+        let mut m: HashMap<u64, u64> = HashMap::new();
+        m.insert(1, 5);
+        assert_eq!(map_lookup_add(&m, 1), Some(15));
+        assert_eq!(map_lookup_add(&m, 2), None);
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("block_words.clone()")
+    assert out.code.contains("s.finalize(mut out)")
+    assert out.code.contains("cur.clone()")
+    assert out.code.contains("val.cv.clone()")
+    assert out.code.contains("state.update(val.f0)")
+    assert !out.code.contains(".to_u64()")
+    provide { std.sys.Host } {
+        test_emitted_pkg("wave44a_blake3_and_hasher", src)?
+    }
+}

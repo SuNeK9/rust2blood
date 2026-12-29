@@ -2210,6 +2210,23 @@ priv fn infer_std_method_ret(recv_t: str, method: str) -> str {
             }
             "u32"
         }
+        "rotate_left" | "rotate_right" | "swap_bytes" | "reverse_bits"
+        | "wrapping_add" | "wrapping_sub" | "wrapping_mul"
+        | "saturating_add" | "saturating_sub" | "saturating_mul" => {
+            if is_int_blood_type(recv_t) {
+                return recv_t.clone()
+            }
+            ""
+        }
+        "get" | "get_cloned" => {
+            if extract_two_generic_args(recv_t, "Map<") is .Some((_, v)) {
+                return format_generic_1("Option", v)
+            }
+            if extract_two_generic_args(recv_t, "std.OrderedMap<") is .Some((_, v)) {
+                return format_generic_1("Option", v)
+            }
+            ""
+        }
         "is_ascii" => "bool"
         "is_ascii_lowercase" | "is_ascii_uppercase" => "bool"
         "is_ascii_digit" => "bool"
