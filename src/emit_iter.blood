@@ -2980,6 +2980,18 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
         ctx.indent += 1
         ctx.push_line("${rri} -= 1")
         ctx.push_line("let ${elem} = ${rsv}[${rri}]")
+    } else if has_rev && (src_kind is .MapEntries) {
+        let rmv = ctx.fresh_tmp("frmap")
+        let rmi = ctx.fresh_tmp("frmi")
+        ctx.write_indent()
+        ctx.out.push_str("let ${rmv} = ")
+        emit_expr(mut ctx, ast, sema, src_expr)
+        ctx.out.push_str(".entries()\n")
+        ctx.push_line("let ${rmi}: u64 = ${rmv}.len()")
+        ctx.push_line("while ${rmi} > 0 {")
+        ctx.indent += 1
+        ctx.push_line("${rmi} -= 1")
+        ctx.push_line("let ${elem} = ${rmv}[${rmi}]")
     } else if has_rev && ((src_kind is .Bytes) || (src_kind is .Normal)) {
         let rsv = ctx.fresh_tmp("frsrc")
         let rri = ctx.fresh_tmp("fri")
@@ -4890,6 +4902,41 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
     if acc_ty.is_empty() && (chain.terminal == "sum" || chain.terminal == "product") && !chain.target_ty.is_empty() && !has_infer_placeholder(chain.target_ty) {
         acc_ty = chain.target_ty.clone()
     }
+    let sum_ret_ty = ""
+    let sum_is_opt = false
+    let sum_is_res = false
+    if (chain.terminal == "sum" || chain.terminal == "product") && !acc_ty.is_empty() {
+        if acc_ty.starts_with("Option<") && acc_ty.ends_with(">") {
+            let iv: view str = acc_ty[7..(acc_ty.len() - 1)]
+            let inner_t = iv.to_owned().trim()
+            if !inner_t.is_empty() && !has_infer_placeholder(inner_t) {
+                sum_ret_ty = acc_ty.clone()
+                collect_map_item_ty = acc_ty.clone()
+                acc_ty = inner_t
+                sum_is_opt = true
+                collect_is_fallible_opt = true
+            }
+        } else if acc_ty.starts_with("Result<") && acc_ty.ends_with(">") {
+            let depth: u64 = 0
+            for ci in 7..acc_ty.len() {
+                let b = acc_ty.byte(ci)
+                if b == '<' { depth += 1 }
+                else if b == '>' && depth > 0 { depth -= 1 }
+                else if b == ',' && depth == 0 {
+                    let iv: view str = acc_ty[7..ci]
+                    let inner_t = iv.to_owned().trim()
+                    if !inner_t.is_empty() && !has_infer_placeholder(inner_t) {
+                        sum_ret_ty = acc_ty.clone()
+                        collect_map_item_ty = acc_ty.clone()
+                        acc_ty = inner_t
+                        sum_is_res = true
+                        collect_is_fallible_res = true
+                    }
+                    break
+                }
+            }
+        }
+    }
     let acc_is_float = acc_ty == "f32" || acc_ty == "f64"
     if !acc_is_float && (chain.terminal == "sum" || chain.terminal == "product") {
         let last_map = NO_ID
@@ -4916,6 +4963,12 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             } else {
                 ctx.push_line("let ${acc} = ${zero}")
             }
+            if sum_is_opt {
+                ctx.push_line("let ${try_fold_ok_var} = true")
+            } else if sum_is_res {
+                ctx.push_line("let ${try_fold_ok_var} = true")
+                ctx.push_line("let ${try_fold_res_var}: ${sum_ret_ty} = .Ok(${zero})")
+            }
         }
         "product" => {
             let one = if acc_is_float { "1.0" } else { "1" }
@@ -4923,6 +4976,12 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                 ctx.push_line("let ${acc}: ${acc_ty} = ${one}")
             } else {
                 ctx.push_line("let ${acc} = ${one}")
+            }
+            if sum_is_opt {
+                ctx.push_line("let ${try_fold_ok_var} = true")
+            } else if sum_is_res {
+                ctx.push_line("let ${try_fold_ok_var} = true")
+                ctx.push_line("let ${try_fold_res_var}: ${sum_ret_ty} = .Ok(${one})")
             }
         }
         "count" => ctx.push_line("let ${acc}: u64 = 0")
@@ -5191,7 +5250,13 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             } else {
                 ctx.push_line("if ${try_fold_ok_var} { .Some(()) } else { .None }")
             }
-        } else if collect_is_opt_vec || collect_is_opt_set || collect_is_opt_map || collect_is_opt_str {
+        } else if sum_is_opt {
+        ctx.push_line("let ${try_fold_res_var}: ${sum_ret_ty} = if ${try_fold_ok_var} { .Some(${acc}) } else { .None }")
+        ctx.push_line(try_fold_res_var)
+    } else if sum_is_res {
+        ctx.push_line("if ${try_fold_ok_var} { ${try_fold_res_var} = .Ok(${acc}) }")
+        ctx.push_line(try_fold_res_var)
+    } else if collect_is_opt_vec || collect_is_opt_set || collect_is_opt_map || collect_is_opt_str {
         ctx.push_line("let ${try_fold_res_var}: ${collect_ty} = if ${try_fold_ok_var} { .Some(${acc}) } else { .None }")
         ctx.push_line(try_fold_res_var)
     } else if collect_is_opt_unit {
@@ -6052,7 +6117,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                     emit_unary_fn_call(mut ctx, ast, sema, closure, cur_elem)
                     ctx.out.push_byte('\n')
                 }
-                ctx.push_line("let ${val_var} = match ${opt_var} { .Some(_mwval) => _mwval, .None => break }")
+                ctx.push_line("let ${val_var} = match ${opt_var} { .Some(_mwval) => _mwval, .None => { ${brk_stmt} } }")
                 cur_elem = val_var
             }
             .FlatMap { closure } => {
@@ -6103,8 +6168,16 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                 let (p0, _, body_id) = unpack_closure2(ast, closure)
                 let opt_var = ctx.fresh_tmp("scopt")
                 let val_var = ctx.fresh_tmp("scv")
-                let sc_ty = if si.to_i64() == last_transform_idx && !collect_elem_ty.is_empty() {
-                    ": Option<${collect_elem_ty}>"
+                let sc_fb = if si.to_i64() == last_transform_idx { collect_elem_ty } else { "" }
+                let sc_ty = if body_id != NO_ID {
+                    let sc_locals = clone_locals_map(ctx.locals)
+                    if !p0.is_empty() && p0 != "_" {
+                        let sc_init_ty = infer_expr_type(ast, sema, ctx.locals, scan_inits[scan_pos - 1])
+                        if !sc_init_ty.is_empty() { sc_locals.insert(p0.clone(), sc_init_ty) }
+                    }
+                    infer_from_fn_opt_annot(ast, sema, sc_locals, body_id, sc_fb)
+                } else if !sc_fb.is_empty() {
+                    ": Option<${sc_fb}>"
                 } else {
                     ""
                 }
@@ -6124,7 +6197,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                     emit_binary_fn_call(mut ctx, ast, sema, closure, scv, cur_elem)
                     ctx.out.push_byte('\n')
                 }
-                ctx.push_line("let ${val_var} = match ${opt_var} { .Some(_scval) => _scval, .None => break }")
+                ctx.push_line("let ${val_var} = match ${opt_var} { .Some(_scval) => _scval, .None => { ${brk_stmt} } }")
                 cur_elem = val_var
             }
             .Inspect { closure } => {
@@ -6265,8 +6338,30 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
     }
 
     match chain.terminal {
-        "sum" => ctx.push_line("${acc} += ${cur_elem}")
-        "product" => ctx.push_line("${acc} *= ${cur_elem}")
+        "sum" => {
+            if sum_is_opt {
+                let sv = ctx.fresh_tmp("sv")
+                ctx.push_line("if ${cur_elem} is .Some(${sv}) { ${acc} += ${sv} } else { ${try_fold_ok_var} = false; ${brk_stmt} }")
+            } else if sum_is_res {
+                let sv = ctx.fresh_tmp("sv")
+                let se = ctx.fresh_tmp("se")
+                ctx.push_line("match ${cur_elem} { .Ok(${sv}) => { ${acc} += ${sv} }, .Err(${se}) => { ${try_fold_res_var} = .Err(${se}); ${try_fold_ok_var} = false; ${brk_stmt} } }")
+            } else {
+                ctx.push_line("${acc} += ${cur_elem}")
+            }
+        }
+        "product" => {
+            if sum_is_opt {
+                let sv = ctx.fresh_tmp("sv")
+                ctx.push_line("if ${cur_elem} is .Some(${sv}) { ${acc} *= ${sv} } else { ${try_fold_ok_var} = false; ${brk_stmt} }")
+            } else if sum_is_res {
+                let sv = ctx.fresh_tmp("sv")
+                let se = ctx.fresh_tmp("se")
+                ctx.push_line("match ${cur_elem} { .Ok(${sv}) => { ${acc} *= ${sv} }, .Err(${se}) => { ${try_fold_res_var} = .Err(${se}); ${try_fold_ok_var} = false; ${brk_stmt} } }")
+            } else {
+                ctx.push_line("${acc} *= ${cur_elem}")
+            }
+        }
         "count" => ctx.push_line("${acc} += 1")
         "collect" => {
             if collect_is_opt_vec {
@@ -6923,6 +7018,12 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         ctx.push_line("${acc} is .Greater")
     } else if chain.terminal == "ge" {
         ctx.push_line("!(${acc} is .Less)")
+    } else if sum_is_opt {
+        ctx.push_line("let ${try_fold_res_var}: ${sum_ret_ty} = if ${try_fold_ok_var} { .Some(${acc}) } else { .None }")
+        ctx.push_line(try_fold_res_var)
+    } else if sum_is_res {
+        ctx.push_line("if ${try_fold_ok_var} { ${try_fold_res_var} = .Ok(${acc}) }")
+        ctx.push_line(try_fold_res_var)
     } else if collect_is_opt_vec || collect_is_opt_set || collect_is_opt_map || collect_is_opt_str {
         ctx.push_line("let ${try_fold_res_var}: ${collect_ty} = if ${try_fold_ok_var} { .Some(${acc}) } else { .None }")
         ctx.push_line(try_fold_res_var)
@@ -10425,5 +10526,82 @@ test "iter wave62d map adapted zip enum collect array_chunks enum map debug hex 
     assert(!out.code.contains(".array_chunks"))
     provide { std.sys.Host } {
         check_iter_e2e("wave62d_map_ze_aw_dbghex_sp_at", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave63d fallible sum product btree rev scan map_while excl range matches e2e" {
+    let src = """
+    use std::collections::BTreeMap;
+
+    pub struct BoxPt {
+        pub x: i64,
+        pub y: i64,
+    }
+
+    pub fn fallible_sum_prod(xs: &[i64]) -> (Option<i64>, Result<i64, &'static str>, Option<i64>, Result<i64, &'static str>) {
+        let os = xs.iter().map(|x| if *x > 0 { Some(*x) } else { None }).sum::<Option<i64>>();
+        let rs = xs.iter().map(|x| if *x > 0 { Ok(*x) } else { Err("neg") }).sum::<Result<i64, &'static str>>();
+        let op = xs.iter().map(|x| if *x > 0 { Some(*x) } else { None }).product::<Option<i64>>();
+        let rp = xs.iter().map(|x| if *x > 0 { Ok(*x) } else { Err("neg") }).product::<Result<i64, &'static str>>();
+        (os, rs, op, rp)
+    }
+
+    pub fn btree_rev_and_scan_mw(m: &BTreeMap<i64, i64>, xs: &[i64]) -> (Vec<(i64, i64)>, Vec<(usize, i64)>, Vec<i64>) {
+        let mut r: Vec<(i64, i64)> = Vec::new();
+        for (k, v) in m.iter().rev() {
+            r.push((*k, *v));
+        }
+        let sc: Vec<(usize, i64)> = xs.iter().copied()
+            .scan(0i64, |st, x| {
+                *st += x;
+                Some(*st)
+            })
+            .filter(|v| *v >= 3)
+            .enumerate()
+            .collect();
+        let mw: Vec<i64> = xs.iter().copied()
+            .skip(1)
+            .map_while(|x| if x < 5 { Some(x * 10) } else { None })
+            .take(2)
+            .collect();
+        (r, sc, mw)
+    }
+
+    pub fn excl_range_matches(n: i64, opt: Option<i64>, pt: &BoxPt) -> (bool, bool, bool, bool, bool, bool) {
+        let m1 = matches!(n, 0..10);
+        let m2 = matches!(n, v @ 0..10 if v >= 5);
+        let m3 = matches!(n, ..10);
+        let m4 = matches!(n, 10..);
+        let m5 = matches!(opt, Some(0..10));
+        let m6 = matches!(pt, BoxPt { x: 0..10, y: 1..5 });
+        (m1, m2, m3, m4, m5, m6)
+    }
+
+    #[test]
+    fn test_wave63d_runtime() {
+        let ok = [1i64, 2, 3, 4];
+        assert_eq!(fallible_sum_prod(&ok), (Some(10), Ok(10), Some(24), Ok(24)));
+        let bad = [1i64, -2, 3];
+        assert_eq!(fallible_sum_prod(&bad), (None, Err("neg"), None, Err("neg")));
+        let mut m = BTreeMap::new();
+        m.insert(1i64, 10i64);
+        m.insert(2i64, 20i64);
+        m.insert(3i64, 30i64);
+        let xs = [1i64, 2, 3, 4, 5, 6];
+        let (br, sc, mw) = btree_rev_and_scan_mw(&m, &xs);
+        assert_eq!(br, vec![(3, 30), (2, 20), (1, 10)]);
+        assert_eq!(sc, vec![(0, 3), (1, 6), (2, 10), (3, 15), (4, 21)]);
+        assert_eq!(mw, vec![20, 30]);
+        let (a1, a2, a3, a4, a5, a6) = excl_range_matches(5, Some(9), &BoxPt { x: 9, y: 4 });
+        assert!(a1 && a2 && a3 && !a4 && a5 && a6);
+        let (b1, b2, b3, b4, b5, b6) = excl_range_matches(10, Some(10), &BoxPt { x: 10, y: 5 });
+        assert!(!b1 && !b2 && !b3 && b4 && !b5 && !b6);
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(!out.code.contains(".scan("))
+    assert(!out.code.contains(".map_while("))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave63d_fsum_btree_scan_mw_excl", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }
