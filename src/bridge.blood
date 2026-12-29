@@ -648,7 +648,7 @@ pub fn rust_to_abi_type(raw: str) -> str {
         }
         return ""
     }
-    if norm == "&str" || norm == "&'static str" || norm == "str" {
+    if norm == "&str" || norm == "&'static str" || norm == "str" || norm == "String" {
         "str"
     } else if norm == "char" {
         "u32"
@@ -731,6 +731,8 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str) -> BridgeArg f
             orig_size = "isize"
         } else if rnorm == "char" {
             orig_size = "char"
+        } else if rnorm == "String" {
+            orig_size = "string"
         } else if rnorm.starts_with("Option<") && rnorm.ends_with(">") && rnorm.len() > 8 {
             let ev: view str = rnorm[7..(rnorm.len() - 1)]
             let elem = ev.trim()
@@ -2218,7 +2220,7 @@ priv fn gen_bindings_go(fns: Vec<BridgeFn>) -> str {
 priv fn gen_node_addon_c(fns: Vec<BridgeFn>) -> str {
     let out = std.bytes.Bytes.with_capacity(2048)
     let exports = std.bytes.Bytes.with_capacity(512)
-    out.push_str("#include <node_api.h>\n#include <math.h>\n#include <float.h>\n#include \"../bridge.h\"\n")
+    out.push_str("#include <node_api.h>\n#include <math.h>\n#include <float.h>\n#include <stdio.h>\n#include \"../bridge.h\"\n")
     out.push_str("#define CHECK(v) do { if (!(v)) { napi_throw_type_error(env,NULL,#v); return NULL; } } while(0)\n")
     for i in 0..fns.len() {
         let f = fns[i]
@@ -2548,8 +2550,12 @@ priv fn gen_node_addon_c(fns: Vec<BridgeFn>) -> str {
             out.push_str("    if (trap) { napi_throw_error(env,NULL,\"Blood trap\"); return NULL; }\n")
             if err_t == "str" {
                 out.push_str("    if (!tag) { if (err_len > 256) err_len = 256; err_buf[err_len]=0; napi_throw_error(env,NULL,(const char*)err_buf); return NULL; }\n")
+            } else if err_t.starts_with("u") {
+                out.push_str("    if (!tag) { char msg[64]; snprintf(msg,sizeof(msg),\"Blood result error %llu\",(unsigned long long)err_val); napi_throw_error(env,NULL,msg); return NULL; }\n")
+            } else if err_t.starts_with("f") {
+                out.push_str("    if (!tag) { char msg[64]; snprintf(msg,sizeof(msg),\"Blood result error %g\",(double)err_val); napi_throw_error(env,NULL,msg); return NULL; }\n")
             } else {
-                out.push_str("    if (!tag) { napi_throw_error(env,NULL,\"Blood result error\"); return NULL; }\n")
+                out.push_str("    if (!tag) { char msg[64]; snprintf(msg,sizeof(msg),\"Blood result error %lld\",(long long)err_val); napi_throw_error(env,NULL,msg); return NULL; }\n")
             }
         } else {
             out.push_str("    ")

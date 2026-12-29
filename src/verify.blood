@@ -425,6 +425,10 @@ priv fn emit_verify_main_body(
                             orig_args.push_str(lit)
                             orig_args.push_str(") as ")
                             orig_args.push_str(osz)
+                        } else if osz == "string" {
+                            orig_args.push_str("(")
+                            orig_args.push_str(lit)
+                            orig_args.push_str(").to_string()")
                         } else {
                             orig_args.push_str(lit)
                         }
@@ -566,6 +570,10 @@ priv fn emit_verify_main_body(
                     orig_args.push_str(lit)
                     orig_args.push_str(") as ")
                     orig_args.push_str(osz)
+                } else if osz == "string" {
+                    orig_args.push_str("(")
+                    orig_args.push_str(lit)
+                    orig_args.push_str(").to_string()")
                 } else {
                     orig_args.push_str(lit)
                 }

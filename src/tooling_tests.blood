@@ -2886,3 +2886,77 @@ test "e2e wave 42b bridge verify tuple2 scalar return" {
         assert dts_src.contains("[number, boolean]")
     }
 }
+
+test "wave 43b workspace package inheritance and lib+main+bin discovery" {
+    let ws_toml = "[workspace]\nmembers = [\"a\"]\n[workspace.package]\nedition = \"2021\"\nversion = \"1.2.3\"\n"
+    let (ws_ed, ws_ver) = ws_parse_workspace_package(ws_toml)
+    assert ws_ed == "2021"
+    assert ws_ver == "1.2.3"
+
+    let m1 = "[package]\nname = \"a\"\nedition.workspace = true\nversion.workspace = true\n"
+    assert ws_parse_cargo_edition_ws(m1, ws_ed) == "2021"
+    assert ws_parse_cargo_version_ws(m1, ws_ver) == "1.2.3"
+
+    let m2 = "[package]\nname = \"b\"\nedition = { workspace = true }\nversion = \"0.9.0\"\n"
+    assert ws_parse_cargo_edition_ws(m2, ws_ed) == "2021"
+    assert ws_parse_cargo_version_ws(m2, ws_ver) == "0.9.0"
+
+    let m3 = "[package]\nname = \"c\"\nedition = \"2018\"\n"
+    assert ws_parse_cargo_edition_ws(m3, ws_ed) == "2018"
+
+    provide { std.sys.Host } {
+        let base = "/tmp/r2b_wave43b_lib_main_bin"
+        std.sys.Fs.make_dir_all("${base}/src/bin") catch { _ => {} }
+        std.sys.write_text("${base}/Cargo.toml", "[package]\nname = \"combo\"\nedition = \"2021\"\n") catch { _ => {} }
+        std.sys.write_text("${base}/src/lib.rs", "pub fn lib_fn() -> i32 { 1 }\n") catch { _ => {} }
+        std.sys.write_text("${base}/src/main.rs", "fn main() { let _ = 2; }\n") catch { _ => {} }
+        std.sys.write_text("${base}/src/bin/tool.rs", "fn main() { let _ = 3; }\n") catch { _ => {} }
+        let (_, rels) = ws_discover_rs_files_ex(base, Set.new<str>()) catch { _ => { assert false; return } }
+        assert ws_contains(rels, "lib.rs")
+        assert ws_contains(rels, "main.rs")
+        assert ws_contains(rels, "bin/tool.rs")
+    }
+}
+
+test "e2e wave 43b bridge verify numeric result errors and String param" {
+    assert parse_abi_return_type("Result<i64, i32>") == "Result<i64, i32>"
+    assert parse_abi_return_type("Result<u64, u32>") == "Result<u64, u32>"
+    assert parse_abi_return_type("Result<usize, usize>") == "Result<u64, u64>"
+    assert rust_to_abi_type("String") == "str"
+
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave43b_num_res_verify"
+        let src_path = "${base}/num_res.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        pub fn checked_div_i32(a: i64, b: i64) -> Result<i64, i32> {
+            if b == 0 { Err(-1) } else { Ok(a / b) }
+        }
+        pub fn checked_sub_u32(a: u64, b: u64) -> Result<u64, u32> {
+            if a < b { Err(7) } else { Ok(a - b) }
+        }
+        pub fn checked_idx(a: usize, b: usize) -> Result<usize, usize> {
+            if a < b { Err(b - a) } else { Ok(a - b) }
+        }
+        pub fn str_plus_string(a: &str, b: String) -> i64 {
+            (a.len() + b.len()) as i64
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir.clone(), "--verify", "--count", "8", "--namespace", "numres"])
+        assert rc == 0
+
+        let napi_src = std.sys.Fs.read_text("${out_dir}/node/addon.c") catch { _ => { assert false; return } }
+        assert napi_src.contains("#include <stdio.h>")
+        assert napi_src.contains("Blood result error %lld")
+        assert napi_src.contains("Blood result error %llu")
+
+        let rs_src = std.sys.Fs.read_text("${out_dir}/bindings.rs") catch { _ => { assert false; return } }
+        assert rs_src.contains("-> Result<Result<i64, i32>, i32>")
+        assert rs_src.contains("-> Result<Result<u64, u32>, i32>")
+
+        let go_src = std.sys.Fs.read_text("${out_dir}/bindings.go") catch { _ => { assert false; return } }
+        assert go_src.contains("Blood err %v")
+    }
+}

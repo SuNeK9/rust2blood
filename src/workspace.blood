@@ -1360,7 +1360,8 @@ pub fn ws_discover_rs_files_ex(input_path: str, disabled: Set<str>) -> (str, Vec
         for i in 0..mods.len() {
             ws_collect_mod_files(root_dir, "", mods[i], disabled, mut seen, mut rels)?
         }
-    } else if (std.sys.Fs.exists(main_rs)?) && !ws_contains(seen, "main.rs") {
+    }
+    if (std.sys.Fs.exists(main_rs)?) && !ws_contains(seen, "main.rs") {
         seen.push("main.rs")
         rels.push("main.rs")
         let main_src = std.sys.Fs.read_text(main_rs)?
@@ -1368,6 +1369,27 @@ pub fn ws_discover_rs_files_ex(input_path: str, disabled: Set<str>) -> (str, Vec
         let mods = ws_extract_mod_decls_with_paths_ex(main_src, disabled)
         for i in 0..mods.len() {
             ws_collect_mod_files(root_dir, "", mods[i], disabled, mut seen, mut rels)?
+        }
+    }
+    let bin_dir = std.path.join(root_dir, "bin")
+    if std.sys.Fs.exists(bin_dir)? {
+        let bentries = std.sys.Fs.list(bin_dir)?
+        for i in 0..bentries.len() {
+            let bname = bentries[i].name
+            if bname.ends_with(".rs") {
+                let brel = "bin/${bname}"
+                let stem_v: view str = bname[0..(bname.len() - 3)]
+                let stem = stem_v.to_owned()
+                if !ws_contains(seen, brel) && !disabled.contains(stem) && !excluded_mods.contains(stem) {
+                    seen.push(brel.clone())
+                    rels.push(brel.clone())
+                    let bsrc = std.sys.Fs.read_text(std.path.join(bin_dir, bname))?
+                    let bmods = ws_extract_mod_decls_with_paths_ex(bsrc, disabled)
+                    for mi in 0..bmods.len() {
+                        ws_collect_mod_files(bin_dir, "bin", bmods[mi], disabled, mut seen, mut rels)?
+                    }
+                }
+            }
         }
     }
     let entries = std.sys.Fs.list(root_dir)?
@@ -2823,7 +2845,58 @@ priv fn ws_parse_cargo_pkg_name(cargo_txt: str) -> str {
     ""
 }
 
-pub fn ws_parse_cargo_edition(cargo_txt: str) -> str {
+priv fn ws_unquote_toml_val(raw: str) -> str {
+    let rhs = raw.trim()
+    if (rhs.starts_with("\"") || rhs.starts_with("'")) && rhs.len() >= 2 {
+        let q: view str = rhs[0..1]
+        let inner_v: view str = rhs[1..rhs.len()]
+        let q2 = inner_v.find(q) catch { NotFound { .. } => return "" }
+        let out_v: view str = inner_v[0..q2]
+        return out_v.trim()
+    }
+    ""
+}
+
+priv fn ws_is_workspace_true(lhs: str, rhs: str, key: str) -> bool {
+    if lhs == "${key}.workspace" && rhs == "true" {
+        return true
+    }
+    if lhs == key && rhs.starts_with("{") && rhs.ends_with("}") {
+        let inner_v: view str = rhs[1..(rhs.len() - 1)]
+        let inner = inner_v.to_owned().replace(" ", "")
+        return inner == "workspace=true" || inner.contains("workspace=true,") || inner.contains(",workspace=true")
+    }
+    false
+}
+
+pub fn ws_parse_workspace_package(cargo_txt: str) -> (str, str) {
+    let in_ws_pkg = false
+    let ws_ed = ""
+    let ws_ver = ""
+    let lines = cargo_txt.lines()
+    for line in lines {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        if t.starts_with("[") {
+            in_ws_pkg = t == "[workspace.package]"
+            continue
+        }
+        if !in_ws_pkg { continue }
+        let eq = t.find("=") catch { NotFound { .. } => continue }
+        let lhs_v: view str = t[0..eq]
+        let rhs_v: view str = t[(eq + 1)..t.len()]
+        let lhs = lhs_v.trim()
+        let val = ws_unquote_toml_val(rhs_v.to_owned())
+        if lhs == "edition" && (val == "2015" || val == "2018" || val == "2021" || val == "2024") {
+            ws_ed = val
+        } else if lhs == "version" && !val.is_empty() {
+            ws_ver = val
+        }
+    }
+    (ws_ed, ws_ver)
+}
+
+priv fn ws_parse_pkg_field_ws(cargo_txt: str, key: str, ws_fallback: str) -> str {
     let in_pkg = false
     let lines = cargo_txt.lines()
     for line in lines {
@@ -2833,24 +2906,39 @@ pub fn ws_parse_cargo_edition(cargo_txt: str) -> str {
             in_pkg = t == "[package]"
             continue
         }
-        if in_pkg && t.starts_with("edition") {
-            let eq = t.find("=") catch { NotFound { .. } => continue }
-            let lhs_v: view str = t[0..eq]
-            if lhs_v.trim() != "edition" { continue }
-            let rhs_v: view str = t[(eq + 1)..t.len()]
-            let rhs = rhs_v.trim()
-            if rhs.starts_with("\"") && rhs.len() >= 2 {
-                let inner_v: view str = rhs[1..rhs.len()]
-                let q2 = inner_v.find("\"") catch { NotFound { .. } => continue }
-                let ed_v: view str = inner_v[0..q2]
-                let ed = ed_v.trim()
-                if ed == "2015" || ed == "2018" || ed == "2021" || ed == "2024" {
-                    return ed
-                }
+        if !in_pkg { continue }
+        let eq = t.find("=") catch { NotFound { .. } => continue }
+        let lhs_v: view str = t[0..eq]
+        let rhs_v: view str = t[(eq + 1)..t.len()]
+        let lhs = lhs_v.trim()
+        let rhs = rhs_v.trim()
+        if ws_is_workspace_true(lhs, rhs, key) {
+            return ws_fallback.clone()
+        }
+        if lhs == key {
+            let val = ws_unquote_toml_val(rhs)
+            if !val.is_empty() {
+                return val
             }
         }
     }
+    ""
+}
+
+pub fn ws_parse_cargo_edition_ws(cargo_txt: str, ws_edition: str) -> str {
+    let ed = ws_parse_pkg_field_ws(cargo_txt, "edition", ws_edition)
+    if ed == "2015" || ed == "2018" || ed == "2021" || ed == "2024" {
+        return ed
+    }
     "2024"
+}
+
+pub fn ws_parse_cargo_version_ws(cargo_txt: str, ws_version: str) -> str {
+    ws_parse_pkg_field_ws(cargo_txt, "version", ws_version)
+}
+
+pub fn ws_parse_cargo_edition(cargo_txt: str) -> str {
+    ws_parse_cargo_edition_ws(cargo_txt, "")
 }
 
 pub fn ws_parse_cargo_targets(cargo_txt: str) -> Vec<str> {
@@ -3228,12 +3316,21 @@ priv fn ws_verify_crate(
     std.sys.write_text(std.path.join(vdir, "package.blood"), ws_emit_verify_package_blood(pkg_name, dep_crates, bundle.symbols))?
     let crate_edition = "2024"
     let crate_cargo = std.path.join(crate_in_dir, "Cargo.toml")
-    if crate_in_dir.ends_with("Cargo.toml") && (std.sys.Fs.exists(crate_in_dir)?) {
-        let ctxt = std.sys.Fs.read_text(crate_in_dir)?
-        crate_edition = ws_parse_cargo_edition(ctxt)
-    } else if std.sys.Fs.exists(crate_cargo)? {
-        let ctxt = std.sys.Fs.read_text(crate_cargo)?
-        crate_edition = ws_parse_cargo_edition(ctxt)
+    let cpath = if crate_in_dir.ends_with("Cargo.toml") { crate_in_dir.clone() } else { crate_cargo }
+    if std.sys.Fs.exists(cpath)? {
+        let ctxt = std.sys.Fs.read_text(cpath)?
+        let (ws_ed, _) = ws_parse_workspace_package(ctxt)
+        if ws_ed.is_empty() {
+            let p1 = std.path.parent(std.path.parent(cpath) catch { NotFound { .. } => "" }) catch { NotFound { .. } => "" }
+            if !p1.is_empty() {
+                let ws1 = std.path.join(p1, "Cargo.toml")
+                if std.sys.Fs.exists(ws1)? {
+                    let (ed1, _) = ws_parse_workspace_package(std.sys.Fs.read_text(ws1)?)
+                    ws_ed = ed1
+                }
+            }
+        }
+        crate_edition = ws_parse_cargo_edition_ws(ctxt, ws_ed)
     }
     let v_opts = VerifyOptions {
         count: opts.count,
