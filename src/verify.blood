@@ -531,7 +531,37 @@ priv fn verify_struct_field_to_tag(sf: BridgeStructField, expr: str) -> str {
     }
 }
 
+priv fn verify_err_struct_map(f: BridgeFn) -> str {
+    let (_, es_name) = bridge_strip_err_struct(f.orig_ret)
+    if es_name.is_empty() || f.ret_err_struct_fields.is_empty() {
+        return ""
+    }
+    let esfs = f.ret_err_struct_fields
+    let bb = std.bytes.Bytes.with_capacity(64)
+    if esfs.len() > 1 { bb.push_byte('(') }
+    for ei in 0..esfs.len() {
+        if ei > 0 { bb.push_str(", ") }
+        let acc = "__es.${verify_sf_rust_access(esfs[ei])}"
+        let ft = esfs[ei].ty
+        if ft.starts_with("f") {
+            bb.push_str("${acc}.to_bits()")
+        } else if esfs[ei].orig_ty.starts_with("enum:") && esfs[ei].enum_variants.len() > 0 {
+            bb.push_str(verify_struct_field_to_tag(esfs[ei], acc))
+        } else if esfs[ei].orig_ty == "usize" || esfs[ei].orig_ty == "isize" {
+            bb.push_str("${acc} as ${ft}")
+        } else {
+            bb.push_str(acc)
+        }
+    }
+    if esfs.len() > 1 { bb.push_byte(')') }
+    ".map_err(|__es| ${verify_bytes_str(move bb)})"
+}
+
 priv fn verify_err_enum_map(f: BridgeFn) -> str {
+    let es_m = verify_err_struct_map(f)
+    if !es_m.is_empty() {
+        return es_m
+    }
     let (_, ee_name) = bridge_strip_err_enum(f.orig_ret)
     if ee_name.is_empty() || f.ret_err_enum_variants.is_empty() {
         return ""
@@ -545,7 +575,7 @@ priv fn verify_err_enum_map(f: BridgeFn) -> str {
 }
 
 priv fn verify_enum_ret_exprs(f: BridgeFn, orig_raw: str, bind_raw: str) -> (str, str) {
-    let (base_ret, _) = bridge_strip_err_enum(f.orig_ret)
+    let base_ret = bridge_strip_err_meta(f.orig_ret)
     let is_opt = base_ret.starts_with("opt_enum:")
     let is_res = base_ret.starts_with("res_enum:")
     let off: u64 = if is_opt || is_res { 9 } else { 5 }
@@ -619,14 +649,13 @@ priv fn emit_verify_main_body(
     out.push_str("fn main() {\n")
     for i in 0..fns.len() {
         let f = fns[i]
-        let (orig_suffix_base, bind_suffix) = verify_result_suffixes_for(f.result, bridge_strip_err_enum(f.orig_ret).0)
+        let orig_meta_base = bridge_strip_err_meta(f.orig_ret)
+        let (orig_suffix_base, bind_suffix) = verify_result_suffixes_for(f.result, orig_meta_base)
         let ee_map_f = verify_err_enum_map(f)
         let orig_suffix = if !ee_map_f.is_empty() {
             if is_abi_result(f.result) && abi_result_ok(f.result) == "str" {
                 ".map(|__s| __s.to_string())${ee_map_f}"
-            } else if is_abi_result(f.result) && is_abi_vec_return(abi_result_ok(f.result)) && !bridge_strip_err_enum(f.orig_ret).0.starts_with("res_arr") {
-                "${orig_suffix_base}${ee_map_f}"
-            } else if bridge_strip_err_enum(f.orig_ret).0.starts_with("res_arr") {
+            } else if is_abi_result(f.result) && is_abi_vec_return(abi_result_ok(f.result)) {
                 "${orig_suffix_base}${ee_map_f}"
             } else {
                 ee_map_f

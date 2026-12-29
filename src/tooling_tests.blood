@@ -3997,3 +3997,59 @@ test "e2e wave 64b bridge verify Result<T, UnitEnum> typed error enums" {
         assert rs_src.contains("-> Result<Result<Vec<u8>, u32>, i32>")
     }
 }
+
+test "e2e wave 65b bridge verify Result<T, Struct> structured error structs" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave65b_res_err_struct"
+        let src_path = "${base}/ds.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        pub enum ErrKind { Eof, BadByte }
+        pub struct DecodeError {
+            pub pos: u64,
+            pub kind: ErrKind,
+        }
+        pub struct Point {
+            pub x: i64,
+            pub y: i64,
+        }
+        pub fn decode_num(x: i64) -> Result<i64, DecodeError> {
+            if x == 0 {
+                Err(DecodeError { pos: 0, kind: ErrKind::Eof })
+            } else if x < 0 {
+                Err(DecodeError { pos: 1, kind: ErrKind::BadByte })
+            } else {
+                Ok(x)
+            }
+        }
+        pub fn decode_pair(x: i64, y: i64) -> Result<Point, DecodeError> {
+            if x < 0 {
+                Err(DecodeError { pos: 0, kind: ErrKind::BadByte })
+            } else if y < 0 {
+                Err(DecodeError { pos: 1, kind: ErrKind::Eof })
+            } else {
+                Ok(Point { x, y })
+            }
+        }
+        pub fn decode_bytes(n: i32) -> Result<[u8; 2], DecodeError> {
+            if n < 0 {
+                Err(DecodeError { pos: 2, kind: ErrKind::BadByte })
+            } else {
+                Ok([(n & 0xFF) as u8, ((n >> 8) & 0xFF) as u8])
+            }
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir.clone(), "--verify", "--count", "8", "--namespace", "dsmod"])
+        assert rc == 0
+
+        let rs_src = std.sys.Fs.read_text("${out_dir}/bindings.rs") catch { _ => { assert false; return } }
+        assert rs_src.contains("-> Result<Result<i64, (u64, u32)>, i32>")
+        assert rs_src.contains("-> Result<Result<(i64, i64), (u64, u32)>, i32>")
+        assert rs_src.contains("-> Result<Result<Vec<u8>, (u64, u32)>, i32>")
+
+        let h_src = std.sys.Fs.read_text("${out_dir}/bindings.h") catch { _ => { assert false; return } }
+        assert h_src.contains("uint64_t *out_err_0_ptr, size_t out_err_0_len, uint32_t *out_err_1_ptr, size_t out_err_1_len")
+    }
+}
