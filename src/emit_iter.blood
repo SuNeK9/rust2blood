@@ -1216,10 +1216,10 @@ priv fn parse_pair_vec_tys(ty: str) -> (str, str) {
 
 priv fn is_iter_terminal(m: str) -> bool {
     match m {
-        "sum" | "product" | "count" | "fold" | "rfold" | "try_fold" | "try_for_each" | "reduce"
-        | "any" | "all" | "find" | "find_map" | "position" | "rposition"
+        "sum" | "product" | "count" | "fold" | "rfold" | "try_fold" | "try_rfold" | "try_for_each" | "reduce"
+        | "any" | "all" | "find" | "rfind" | "find_map" | "position" | "rposition"
         | "min" | "max" | "min_by" | "max_by" | "min_by_key" | "max_by_key"
-        | "nth" | "last" | "collect" | "partition" | "unzip" | "for_each"
+        | "nth" | "nth_back" | "last" | "collect" | "partition" | "unzip" | "for_each"
         | "eq" | "ne" | "cmp" | "lt" | "le" | "gt" | "ge" | "partial_cmp"
         | "is_sorted" | "is_sorted_by" | "is_sorted_by_key" => true
         _ => false
@@ -4555,7 +4555,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             }
         }
     }
-    if chain.terminal == "rfold" {
+    if chain.terminal == "rfold" || chain.terminal == "try_rfold" || chain.terminal == "rfind" || chain.terminal == "nth_back" {
         has_rev = !has_rev
     }
 
@@ -4564,7 +4564,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
     let try_fold_is_result = false
     let try_fold_ok_var = ctx.fresh_tmp("tfok")
     let try_fold_res_var = ctx.fresh_tmp("tfres")
-    if chain.terminal == "try_fold" && chain.term_args.len >= 2 && (chain.term_args.start + 1).to_u64() < ast.id_pool.len() {
+    if (chain.terminal == "try_fold" || chain.terminal == "try_rfold") && chain.term_args.len >= 2 && (chain.term_args.start + 1).to_u64() < ast.id_pool.len() {
         let cb = ast.id_pool[(chain.term_args.start + 1).to_u64()]
         let (_, _, b) = unpack_closure2(ast, cb)
         if b != NO_ID {
@@ -4788,7 +4788,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                 ctx.push_line("let ${acc}_other = []")
             }
         }
-        "find" | "find_map" | "reduce" | "min" | "max" | "min_by" | "max_by" | "min_by_key" | "max_by_key" | "nth" | "last" => {
+        "find" | "rfind" | "find_map" | "reduce" | "min" | "max" | "min_by" | "max_by" | "min_by_key" | "max_by_key" | "nth" | "nth_back" | "last" => {
             let el_ty = if chain.terminal != "find_map" {
                 infer_chain_elem_ty(ast, sema, ctx.locals, chain)
             } else {
@@ -4838,7 +4838,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             }
             ctx.out.push_byte('\n')
         }
-        "try_fold" => {
+        "try_fold" | "try_rfold" => {
             ctx.write_indent()
             ctx.out.push_str("let ${acc} = ")
             if chain.term_args.len >= 1 && chain.term_args.start.to_u64() < ast.id_pool.len() {
@@ -4872,11 +4872,11 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
     }
 
     if chain.src_kind is .Empty {
-        if chain.terminal == "try_fold" {
+        if chain.terminal == "try_fold" || chain.terminal == "try_rfold" {
             if try_fold_is_result {
                 ctx.push_line(try_fold_res_var)
             } else {
-                ctx.push_line("if ${try_fold_ok_var} { .Some(${acc}) } else { .None }")
+                ctx.push_line("if ${try_fold_ok_var} { Option.Some(${acc}) } else { Option.None }")
             }
         } else if chain.terminal == "try_for_each" {
             if try_fold_is_result {
@@ -4895,7 +4895,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         return
     }
 
-    if chain.terminal == "nth" {
+    if chain.terminal == "nth" || chain.terminal == "nth_back" {
         ctx.push_line("let ${nth_idx_var}: u64 = 0")
     }
     for swv in sw_vars {
@@ -4969,7 +4969,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
 
     let needs_idx = has_skip || (has_step && !direct_range_step)
     let needs_pos = chain.terminal == "position" || chain.terminal == "rposition"
-    let nested_short_circuit = has_nested_loop && (has_take || chain.terminal == "any" || chain.terminal == "all" || chain.terminal == "find" || chain.terminal == "position" || chain.terminal == "nth" || chain.terminal == "try_fold" || chain.terminal == "try_for_each" || chain.terminal == "find_map" || chain.terminal == "eq" || chain.terminal == "ne" || chain.terminal == "cmp" || chain.terminal == "lt" || chain.terminal == "le" || chain.terminal == "gt" || chain.terminal == "ge" || chain.terminal == "partial_cmp" || chain.terminal == "is_sorted" || chain.terminal == "is_sorted_by" || chain.terminal == "is_sorted_by_key")
+    let nested_short_circuit = has_nested_loop && (has_take || chain.terminal == "any" || chain.terminal == "all" || chain.terminal == "find" || chain.terminal == "rfind" || chain.terminal == "position" || chain.terminal == "nth" || chain.terminal == "nth_back" || chain.terminal == "try_fold" || chain.terminal == "try_rfold" || chain.terminal == "try_for_each" || chain.terminal == "find_map" || chain.terminal == "eq" || chain.terminal == "ne" || chain.terminal == "cmp" || chain.terminal == "lt" || chain.terminal == "le" || chain.terminal == "gt" || chain.terminal == "ge" || chain.terminal == "partial_cmp" || chain.terminal == "is_sorted" || chain.terminal == "is_sorted_by" || chain.terminal == "is_sorted_by_key")
     let zip_rev_mode = has_rev && zip_count == 1 && zip_vars.len() == 1 && !zip_is_range[0] && !has_filter_like && !has_skip && !has_take && !has_step && !has_chain && !src_is_range && (chain.src_kind is .Normal)
     let nested_done_var = ctx.fresh_tmp("ndone")
     let brk_stmt = if nested_short_circuit { "${nested_done_var} = true; break" } else { "break" }
@@ -5890,7 +5890,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             let best = ctx.fresh_tmp("best")
             ctx.push_line("if ${acc} is .Some(${best}) { if ${cur_elem} > ${best} { ${acc} = .Some(${cur_elem}) } } else { ${acc} = .Some(${cur_elem}) }")
         }
-        "nth" => {
+        "nth" | "nth_back" => {
             ctx.write_indent()
             ctx.out.push_str("if ${nth_idx_var} == ")
             if chain.term_args.len >= 1 && chain.term_args.start.to_u64() < ast.id_pool.len() {
@@ -5904,7 +5904,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         "last" => {
             ctx.push_line("${acc} = .Some(${cur_elem})")
         }
-        "try_fold" => {
+        "try_fold" | "try_rfold" => {
             if chain.term_args.len >= 2 && (chain.term_args.start + 1).to_u64() < ast.id_pool.len() {
                 let cb = ast.id_pool[(chain.term_args.start + 1).to_u64()]
                 let (_, _, b) = unpack_closure2(ast, cb)
@@ -5914,6 +5914,9 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                     ": ${ctx.current_fn_ret}"
                 } else if !try_fold_is_result && ctx.current_fn_ret.starts_with("Option<") {
                     ": ${ctx.current_fn_ret}"
+                } else if !try_fold_is_result && chain.term_args.len >= 2 && chain.term_args.start.to_u64() < ast.id_pool.len() {
+                    let it = infer_expr_type(ast, sema, ctx.locals, ast.id_pool[chain.term_args.start.to_u64()])
+                    if !it.is_empty() && !has_infer_placeholder(it) { ": Option<${it}>" } else { "" }
                 } else {
                     ""
                 }
@@ -5946,6 +5949,9 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                     ": ${ctx.current_fn_ret}"
                 } else if !try_fold_is_result && ctx.current_fn_ret.starts_with("Option<") {
                     ": ${ctx.current_fn_ret}"
+                } else if !try_fold_is_result && chain.term_args.len >= 2 && chain.term_args.start.to_u64() < ast.id_pool.len() {
+                    let it = infer_expr_type(ast, sema, ctx.locals, ast.id_pool[chain.term_args.start.to_u64()])
+                    if !it.is_empty() && !has_infer_placeholder(it) { ": Option<${it}>" } else { "" }
                 } else {
                     ""
                 }
@@ -6008,7 +6014,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                 }
             }
         }
-        "find" => {
+        "find" | "rfind" => {
             if chain.term_args.len == 1 && chain.term_args.start.to_u64() < ast.id_pool.len() {
                 let cb = ast.id_pool[chain.term_args.start.to_u64()]
                 let (_, b) = unpack_closure1(ast, cb)
@@ -6344,11 +6350,22 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         ctx.push_line("if ${acc} is .Equal && ${acc}_idx < ${acc}_other.len() { ${acc} = Ordering.Less }")
     }
 
-    if chain.terminal == "try_fold" {
+    if chain.terminal == "try_fold" || chain.terminal == "try_rfold" {
         if try_fold_is_result {
             ctx.push_line(try_fold_res_var)
         } else {
-            ctx.push_line("if ${try_fold_ok_var} { .Some(${acc}) } else { .None }")
+            let tf_out_ty = if chain.term_args.len >= 2 && chain.term_args.start.to_u64() < ast.id_pool.len() {
+                let it = infer_expr_type(ast, sema, ctx.locals, ast.id_pool[chain.term_args.start.to_u64()])
+                if !it.is_empty() && !has_infer_placeholder(it) { ": Option<${it}>" } else { "" }
+            } else {
+                ""
+            }
+            if !tf_out_ty.is_empty() {
+                ctx.push_line("let ${try_fold_res_var}${tf_out_ty} = if ${try_fold_ok_var} { .Some(${acc}) } else { .None }")
+                ctx.push_line(try_fold_res_var)
+            } else {
+                ctx.push_line("if ${try_fold_ok_var} { Option.Some(${acc}) } else { Option.None }")
+            }
         }
     } else if chain.terminal == "try_for_each" {
         if try_fold_is_result {
@@ -9367,5 +9384,46 @@ test "iter wave55d is_sorted partial_cmp zip chain rev and dynamic fmt width pre
     assert(!out.code.contains(".partial_cmp("))
     provide { std.sys.Host } {
         check_iter_e2e("wave55d_sorted_pcmp_rev_dynfmt", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave56d double ended rfind nth_back try_rfold rev step_by and write dyn width prec e2e" {
+    let src = """
+    use std::fmt::Write;
+
+    pub fn de_consumers(xs: &[i64]) -> (i64, i64, i64, i64) {
+        let rf = xs.iter().rfind(|x| **x % 2 == 0).copied().unwrap_or(-1);
+        let nb = xs.iter().nth_back(1).copied().unwrap_or(-1);
+        let trf = xs.iter().try_rfold(0i64, |acc, x| if *x > 0 { Some(acc * 10 + *x) } else { None }).unwrap_or(-1);
+        let rs = xs.iter().rev().step_by(2).copied().sum::<i64>();
+        (rf, nb, trf, rs)
+    }
+
+    pub fn step_enum_and_write(xs: &[i64], w: usize, p: usize) -> (i64, String) {
+        let se = xs.iter().step_by(2).enumerate().fold(0i64, |acc, (i, x)| acc + (i as i64) * 10 + *x);
+        let mut s = String::new();
+        let _ = write!(s, "{:.2}|{:e}|{:#x}|{:0w$}|{:w$.p$}|{:>dynw$.dynp$}", 3.14159, 1234.5, 26u64, 7i64, 3.14159, 3.14159, dynw = 8, dynp = 2);
+        let _ = writeln!(s, "|{}", 9i64);
+        (se, s)
+    }
+
+    #[test]
+    fn test_wave56d_runtime() {
+        let xs = [1i64, 2, 3, 4, 5];
+        assert_eq!(de_consumers(&xs), (4, 4, 54321, 9));
+        let neg = [1i64, -2, 3];
+        assert_eq!(de_consumers(&neg).2, -1);
+        let (se, s) = step_enum_and_write(&xs, 6, 2);
+        assert_eq!(se, 39);
+        assert_eq!(s, "3.14|1.2345e3|0x1a|000007|  3.14|    3.14|9\n");
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(!out.code.contains(".rfind("))
+    assert(!out.code.contains(".nth_back("))
+    assert(!out.code.contains(".try_rfold("))
+    assert(!out.code.contains(".rev("))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave56d_de_step_write_dynwp", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }

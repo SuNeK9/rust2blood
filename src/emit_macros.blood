@@ -1930,11 +1930,31 @@ priv fn format_with_dyn_rust_spec(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
     }
     if dyn_is_prec && !dyn_p_expr.is_empty() {
         let is_str_arg = arg_ty == "str" || arg_ty == "&str" || arg_ty == "String" || arg_ty == "view str" || arg_str.starts_with("\"") || arg_str.starts_with("r\"")
-        if is_str_arg {
-            return "{ let _sv = ${arg_str}; let _pr: u64 = ${dyn_p_expr}; let _so = \"\"; let _sc: u64 = 0; for _ch in _sv.chars() { if _sc >= _pr { break }; std.text.push_scalar(mut _so, _ch); _sc += 1 }; _so }"
+        let inner_prec = if is_str_arg {
+            "{ let _sv = ${arg_str}; let _pr: u64 = ${dyn_p_expr}; let _so = \"\"; let _sc: u64 = 0; for _ch in _sv.chars() { if _sc >= _pr { break }; std.text.push_scalar(mut _so, _ch); _sc += 1 }; _so }"
+        } else {
+            let val_expr = if arg_ty == "f32" || arg_ty.starts_with("i") || arg_ty.starts_with("u") { "(${arg_str}).to_f64()" } else { arg_str.clone() }
+            "{ let _fv: f64 = ${val_expr}; let _pr: u64 = ${dyn_p_expr}; let _neg = _fv < 0.0; let _fa = if _neg { -_fv } else { _fv }; let _scale: f64 = 1.0; for _ in 0.._pr { _scale = _scale * 10.0 }; let _scaled = (_fa * _scale + 0.5).to_u64(); let _sp: u64 = 1; for _ in 0.._pr { _sp = _sp * 10 }; let _ip = _scaled / _sp; let _fp = _scaled % _sp; let _fb = std.text.Builder.new(); if _neg { _fb.push_byte('-') }; _fb.push_u64(_ip); if _pr > 0 { _fb.push_byte('.'); let _fs = \"$${_fp}\"; let _fpz: u64 = 0; while _fpz + _fs.len() < _pr { _fb.push_byte('0'); _fpz += 1 }; _fb.push_str(_fs) }; _fb.finish() }"
         }
-        let val_expr = if arg_ty == "f32" || arg_ty.starts_with("i") || arg_ty.starts_with("u") { "(${arg_str}).to_f64()" } else { arg_str.clone() }
-        return "{ let _fv: f64 = ${val_expr}; let _pr: u64 = ${dyn_p_expr}; let _neg = _fv < 0.0; let _fa = if _neg { -_fv } else { _fv }; let _scale: f64 = 1.0; for _ in 0.._pr { _scale = _scale * 10.0 }; let _scaled = (_fa * _scale + 0.5).to_u64(); let _sp: u64 = 1; for _ in 0.._pr { _sp = _sp * 10 }; let _ip = _scaled / _sp; let _fp = _scaled % _sp; let _fb = std.text.Builder.new(); if _neg { _fb.push_byte('-') }; _fb.push_u64(_ip); if _pr > 0 { _fb.push_byte('.'); let _fs = \"$${_fp}\"; let _fpz: u64 = 0; while _fpz + _fs.len() < _pr { _fb.push_byte('0'); _fpz += 1 }; _fb.push_str(_fs) }; _fb.finish() }"
+        if dyn_w_expr.is_empty() {
+            return inner_prec
+        }
+        let align_pos = s.len()
+        let align_ch: u8 = 0
+        for ai in 0..s.len() {
+            let c = s.byte(ai)
+            if c == '<' || c == '>' || c == '^' { align_pos = ai; align_ch = c; break }
+        }
+        let fill_ch: u8 = if align_pos < s.len() && align_pos > 0 { s.byte(align_pos - 1) } else { ' ' }
+        if align_ch == '<' {
+            return "{ let _fs = ${inner_prec}; let _w: u64 = ${dyn_w_expr}; let _fb = std.text.Builder.new(); _fb.push_str(_fs); while _fb.len() < _w { _fb.push_byte(${fill_ch}) }; _fb.finish() }"
+        } else if align_ch == '^' {
+            return "{ let _fs = ${inner_prec}; let _w: u64 = ${dyn_w_expr}; let _pad = if _w > _fs.len() { _w - _fs.len() } else { 0 }; let _lp = _pad / 2; let _rp = _pad - _lp; let _fb = std.text.Builder.new(); for _ in 0.._lp { _fb.push_byte(${fill_ch}) }; _fb.push_str(_fs); for _ in 0.._rp { _fb.push_byte(${fill_ch}) }; _fb.finish() }"
+        }
+        if align_ch != '>' && s.starts_with("0") {
+            return "{ let _fs = ${inner_prec}; let _w: u64 = ${dyn_w_expr}; let _fb = std.text.Builder.new(); if _fs.starts_with(\"-\") { _fb.push_byte('-'); let _rest: view str = _fs[1.._fs.len()]; while _fb.len() + _rest.len() < _w { _fb.push_byte('0') }; _fb.push_str(_rest) } else { while _fb.len() + _fs.len() < _w { _fb.push_byte('0') }; _fb.push_str(_fs) }; _fb.finish() }"
+        }
+        return "{ let _fs = ${inner_prec}; let _w: u64 = ${dyn_w_expr}; let _fb = std.text.Builder.new(); while _fb.len() + _fs.len() < _w { _fb.push_byte(${fill_ch}) }; _fb.push_str(_fs); _fb.finish() }"
     }
     if !dyn_w_expr.is_empty() {
         let w_u64 = dyn_w_expr
