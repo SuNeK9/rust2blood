@@ -1297,6 +1297,60 @@ priv fn is_collect_ordered_map_ty(t: str) -> bool {
     t.starts_with("OrderedMap<") || t.starts_with("std.OrderedMap<")
 }
 
+priv fn expr_mutates_ident(ast: Ast, expr_id: u32, target: str, depth: u32) -> bool {
+    if expr_id == NO_ID || depth > 24 || expr_id.to_u64() >= ast.exprs.len() || target.is_empty() {
+        return false
+    }
+    match ast.exprs[expr_id.to_u64()].kind {
+        .Binary { op, lhs, rhs } => {
+            let is_asn = op is .Assign || op is .AddAssign || op is .SubAssign || op is .MulAssign || op is .DivAssign || op is .RemAssign || op is .BitAndAssign || op is .BitOrAssign || op is .BitXorAssign || op is .ShlAssign || op is .ShrAssign
+            if is_asn {
+                let lu = unwrap_parens_id(ast, lhs)
+                while lu != NO_ID && lu.to_u64() < ast.exprs.len() {
+                    match ast.exprs[lu.to_u64()].kind {
+                        .Unary { op: .Deref, operand } => { lu = unwrap_parens_id(ast, operand) }
+                        .Path { path, turbofish: _ } => {
+                            if span_str(ast.src, path) == target {
+                                return true
+                            }
+                            break
+                        }
+                        _ => break
+                    }
+                }
+            }
+            expr_mutates_ident(ast, lhs, target, depth + 1) || expr_mutates_ident(ast, rhs, target, depth + 1)
+        }
+        .Block { stmts, tail, is_unsafe: _ } => {
+            for i in 0..stmts.len {
+                let idx = (stmts.start + i).to_u64()
+                if idx < ast.id_pool.len() {
+                    let sid = ast.id_pool[idx].to_u64()
+                    if sid < ast.stmts.len() {
+                        match ast.stmts[sid].kind {
+                            .Expr { expr, has_semi: _ } => {
+                                if expr_mutates_ident(ast, expr, target, depth + 1) { return true }
+                            }
+                            .Let { pat: _, ty: _, init, else_br } => {
+                                if expr_mutates_ident(ast, init, target, depth + 1) || expr_mutates_ident(ast, else_br, target, depth + 1) { return true }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            expr_mutates_ident(ast, tail, target, depth + 1)
+        }
+        .If { cond, then_br, else_br } => expr_mutates_ident(ast, cond, target, depth + 1) || expr_mutates_ident(ast, then_br, target, depth + 1) || expr_mutates_ident(ast, else_br, target, depth + 1)
+        .IfLet { pat: _, scrutinee, then_br, else_br } => expr_mutates_ident(ast, scrutinee, target, depth + 1) || expr_mutates_ident(ast, then_br, target, depth + 1) || expr_mutates_ident(ast, else_br, target, depth + 1)
+        .While { label: _, cond, body } => expr_mutates_ident(ast, cond, target, depth + 1) || expr_mutates_ident(ast, body, target, depth + 1)
+        .Loop { label: _, body } => expr_mutates_ident(ast, body, target, depth + 1)
+        .For { label: _, pat: _, iter, body } => expr_mutates_ident(ast, iter, target, depth + 1) || expr_mutates_ident(ast, body, target, depth + 1)
+        .Paren { inner } => expr_mutates_ident(ast, inner, target, depth + 1)
+        _ => false
+    }
+}
+
 priv fn emit_slice_split_loop(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, src_expr: u32, pred: u32, elem: str, is_rev: bool) {
     let cb = unwrap_parens_id(ast, pred)
     let (_, body_id) = unpack_closure1(ast, cb)
@@ -2527,7 +2581,46 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
     let fzip_end_vars: Vec<str> = []
     let fzip_is_range: Vec<bool> = []
     let fzip_is_incl: Vec<bool> = []
-    if has_zip {
+    let zip_rhs_wb_src = NO_ID
+    let zip_rhs_wb_idx = ""
+    let zip_rhs_wb_var = ""
+    if has_zip && zip_others.len() == 1 && !has_pred && !has_step && !has_chain && !has_rev && pat != NO_ID && pat.to_u64() < ast.pats.len() {
+        if ast.pats[pat.to_u64()].kind is .Tuple { elems } && elems.len == 2 && (elems.start + 1).to_u64() < ast.id_pool.len() {
+            let p1 = ast.id_pool[(elems.start + 1).to_u64()]
+            if p1 != NO_ID && p1.to_u64() < ast.pats.len() && ast.pats[p1.to_u64()].kind is .Ident { name: n1, is_mut: _, is_ref: _, subpat: _ } {
+                let p1_raw = span_str(ast.src, n1)
+                let zo = unwrap_parens_id(ast, zip_others[0])
+                let rhs_src = zo
+                let rhs_mut = false
+                if zo != NO_ID && zo.to_u64() < ast.exprs.len() && ast.exprs[zo.to_u64()].kind is .MethodCall { receiver: ocr, method: ocm, turbofish: _, args: oca } && oca.len == 0 {
+                    let omn = span_str(ast.src, ocm)
+                    if omn == "iter_mut" {
+                        rhs_src = ocr
+                        rhs_mut = true
+                    } else if omn == "iter" || omn == "into_iter" {
+                        rhs_src = ocr
+                    }
+                }
+                if !rhs_mut && expr_mutates_ident(ast, body, p1_raw, 0) {
+                    rhs_mut = true
+                }
+                if rhs_mut {
+                    zip_rhs_wb_src = rhs_src
+                    zip_rhs_wb_idx = ctx.fresh_tmp("zri")
+                    zip_rhs_wb_var = escape_blood_ident(p1_raw)
+                }
+            }
+        }
+    }
+    if has_zip && zip_rhs_wb_src != NO_ID {
+        let ziv = ctx.fresh_tmp("fzidx")
+        ctx.push_line("let ${ziv}: u64 = 0")
+        fzip_vars.push("")
+        fzip_idx_vars.push(ziv)
+        fzip_end_vars.push("")
+        fzip_is_range.push(false)
+        fzip_is_incl.push(false)
+    } else if has_zip {
         let zi = zip_others.len()
         while zi > 0 {
             zi -= 1
@@ -3235,6 +3328,23 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                 emit_pat(mut ctx, ast, sema, p1)
                 ctx.out.push_str(" = ${ziv}\n")
                 ctx.push_line("${ziv} += 1")
+            } else if zip_rhs_wb_src != NO_ID {
+                ctx.write_indent()
+                ctx.out.push_str("if ${ziv} >= ")
+                emit_expr(mut ctx, ast, sema, zip_rhs_wb_src)
+                ctx.out.push_str(".len() { break }\n")
+                ctx.push_line("let ${zip_rhs_wb_idx} = ${ziv}")
+                ctx.push_line("${ziv} += 1")
+                ctx.write_indent()
+                ctx.out.push_str("let ")
+                emit_pat(mut ctx, ast, sema, p0)
+                ctx.out.push_str(" = ${elem}\n")
+                ctx.write_indent()
+                ctx.out.push_str("let ")
+                emit_pat(mut ctx, ast, sema, p1)
+                ctx.out.push_str(" = ")
+                emit_expr(mut ctx, ast, sema, zip_rhs_wb_src)
+                ctx.out.push_str("[${zip_rhs_wb_idx}]\n")
             } else {
                 ctx.push_line("if ${ziv} >= ${zv}.len() { break }")
                 ctx.write_indent()
@@ -3437,6 +3547,11 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
     }
     emit_block_contents(mut ctx, ast, sema, body)
     if pbinds.len() > 0 { ctx.locals = saved_locals }
+    if zip_rhs_wb_src != NO_ID && !zip_rhs_wb_var.is_empty() {
+        ctx.write_indent()
+        emit_expr(mut ctx, ast, sema, zip_rhs_wb_src)
+        ctx.out.push_str("[${zip_rhs_wb_idx}] = ${zip_rhs_wb_var}\n")
+    }
     if chunks_mut_wb_src != NO_ID && !chunks_mut_wb_var.is_empty() {
         let cw = ctx.fresh_tmp("fcw")
         ctx.write_indent()
@@ -8420,5 +8535,48 @@ test "iter wave49d windows chains rev step enum.rev rchunks remainder and @inter
     assert(!out.code.contains(".enumerate("))
     provide { std.sys.Host } {
         check_iter_e2e("wave49d_win_enumrev_tt", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave49d2 zip rhs mut writeback (BLAKE3) and assert_eq None swap e2e" {
+    let src = """
+    pub fn decode_words_le(bytes: &[u8], words: &mut [u32]) {
+        for (four, word) in bytes.chunks_exact(4).zip(words) {
+            *word = (four[0] as u32)
+                | ((four[1] as u32) << 8)
+                | ((four[2] as u32) << 16)
+                | ((four[3] as u32) << 24);
+        }
+    }
+
+    pub fn add_rhs_mut(src: &[i64], dst: &mut [i64]) {
+        for (s, d) in src.iter().zip(dst.iter_mut()) {
+            *d += *s;
+        }
+    }
+
+    #[test]
+    fn test_wave49d2_runtime() {
+        let bytes = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let mut words = [0u32; 2];
+        decode_words_le(&bytes, &mut words);
+        assert_eq!(words[0], 0x04030201);
+        assert_eq!(words[1], 0x08070605);
+        let src = [10i64, 20];
+        let mut dst = [1i64, 2];
+        add_rhs_mut(&src, &mut dst);
+        assert_eq!(dst[0], 11);
+        assert_eq!(dst[1], 22);
+        let o: Option<i64> = None;
+        assert_eq!(None, o);
+        let r: Result<i64, &str> = Ok(7);
+        assert_eq!(Ok(7), r);
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(!out.code.contains(".chunks_exact("))
+    assert(!out.code.contains(".zip("))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave49d2_zip_wb_assert_eq", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }

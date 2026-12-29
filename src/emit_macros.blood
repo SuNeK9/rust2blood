@@ -1636,16 +1636,42 @@ priv fn emit_assert_macro(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, args: Id
     ctx.out.push_byte(')')
 }
 
+priv fn is_bare_leading_dot_ctor(ast: Ast, expr_id: u32) -> bool {
+    let u = unwrap_parens_id(ast, expr_id)
+    if u == NO_ID || u.to_u64() >= ast.exprs.len() {
+        return false
+    }
+    match ast.exprs[u.to_u64()].kind {
+        .Path { path, turbofish: _ } => span_str(ast.src, path) == "None"
+        .Call { callee, args: _ } => {
+            let cu = unwrap_parens_id(ast, callee)
+            if cu != NO_ID && cu.to_u64() < ast.exprs.len() && ast.exprs[cu.to_u64()].kind is .Path { path, turbofish: _ } {
+                let p = span_str(ast.src, path)
+                return p == "Some" || p == "Ok" || p == "Err"
+            }
+            false
+        }
+        _ => false
+    }
+}
+
 priv fn emit_assert_cmp_macro(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, args: IdRange, fail_op: str) {
     if args.len < 2 || (args.start + 1).to_u64() >= ast.id_pool.len() {
         return
     }
+    let lhs = ast.id_pool[args.start.to_u64()]
+    let rhs = ast.id_pool[(args.start + 1).to_u64()]
+    if is_bare_leading_dot_ctor(ast, lhs) && !is_bare_leading_dot_ctor(ast, rhs) {
+        let tmp = lhs
+        lhs = rhs
+        rhs = tmp
+    }
     let ok_op = if fail_op == "!=" { "==" } else { "!=" }
     ctx.out.push_str("assert((")
-    emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
+    emit_expr(mut ctx, ast, sema, lhs)
     ctx.out.push_str(") ")
     ctx.out.push_str(ok_op)
     ctx.out.push_str(" (")
-    emit_expr(mut ctx, ast, sema, ast.id_pool[(args.start + 1).to_u64()])
+    emit_expr(mut ctx, ast, sema, rhs)
     ctx.out.push_str("))")
 }
