@@ -4773,3 +4773,58 @@ test "e2e wave 78b bridge verify packed UTF-8 &[&str]/&[String]/Vec<String>" {
         assert dts_src.contains("x0: string[]")
     }
 }
+
+test "e2e wave 79b bridge verify packed UTF-8 Vec<String>/Option/Result returns" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave79b_vec_str_ret"
+        let src_path = "${base}/vsr.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        pub fn split_csv(s: &str) -> Vec<String> {
+            let mut out = Vec::new();
+            let bs = s.as_bytes();
+            let mut start = 0usize;
+            for i in 0..bs.len() {
+                if bs[i] == b',' {
+                    let mut cur = String::new();
+                    cur.push_str(&s[start..i]);
+                    out.push(cur);
+                    start = i + 1;
+                }
+            }
+            let mut tail = String::new();
+            tail.push_str(&s[start..bs.len()]);
+            out.push(tail);
+            out
+        }
+        pub fn opt_words(ok: bool) -> Option<Vec<String>> {
+            if ok { Some(vec!["alpha".to_string(), "beta".to_string()]) } else { None }
+        }
+        pub fn res_words(ok: bool) -> Result<Vec<String>, &'static str> {
+            if ok { Ok(vec!["one".to_string(), "".to_string(), "three".to_string()]) } else { Err("bad") }
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir.clone(), "--verify", "--count", "8", "--namespace", "vsrmod"])
+        assert rc == 0
+
+        let rs_src = std.sys.Fs.read_text("${out_dir}/bindings.rs") catch { _ => { assert false; return } }
+        assert rs_src.contains("pub fn split_csv(x0: &str) -> Result<Vec<String>, i32>")
+        assert rs_src.contains("pub fn opt_words(x0: bool) -> Result<Option<Vec<String>>, i32>")
+        assert rs_src.contains("pub fn res_words(x0: bool) -> Result<Result<Vec<String>, String>, i32>")
+
+        let h_src = std.sys.Fs.read_text("${out_dir}/bindings.h") catch { _ => { assert false; return } }
+        assert h_src.contains("uint8_t *out_data_ptr, size_t out_data_len, uint64_t *out_data_n_ptr, size_t out_data_n_len, uint64_t *out_lens_ptr, size_t out_lens_len, uint64_t *out_count_ptr, size_t out_count_len")
+        assert h_src.contains("out_err_ptr, size_t out_err_len, uint64_t *out_err_len_ptr, size_t out_err_len_len")
+
+        let go_src = std.sys.Fs.read_text("${out_dir}/bindings.go") catch { _ => { assert false; return } }
+        assert go_src.contains(") ([]string,error)")
+        assert go_src.contains(") ([]string,bool,error)")
+
+        let dts_src = std.sys.Fs.read_text("${out_dir}/node/index.d.ts") catch { _ => { assert false; return } }
+        assert dts_src.contains("export function split_csv(x0: string): string[];")
+        assert dts_src.contains("export function opt_words(x0: number): string[] | null;")
+        assert dts_src.contains("export function res_words(x0: number): string[];")
+    }
+}

@@ -1167,6 +1167,27 @@ priv fn emit_verify_main_body(
                         "{ let __t = bindings::${f.name}(${bind_a_str}).unwrap(); ${bb_s} }",
                     )
                 }
+            } else if f.orig_ret == "vec_str" || f.orig_ret == "opt_vec_str" || f.orig_ret.starts_with("res_vec_str") {
+                if is_abi_option(f.result) {
+                    (
+                        "${orig_fn_path}(${orig_a_str}).map(|__sv| __sv.into_iter().map(|__s| __s.to_string()).collect::<Vec<String>>())",
+                        "bindings::${f.name}(${bind_a_str}).unwrap()",
+                    )
+                } else if is_abi_result(f.result) {
+                    let err_t = abi_result_err(f.result)
+                    let ee_map = verify_err_enum_map(f)
+                    let em = if !ee_map.is_empty() { ee_map } else if err_t == "str" { ".map_err(|e| e.to_string())" } else if err_t.starts_with("f") { ".map_err(|e| e.to_bits())" } else if err_t == "u64" { ".map_err(|e| e as u64)" } else if err_t == "i64" { ".map_err(|e| e as i64)" } else { "" }
+                    let bem = if err_t.starts_with("f") { ".map_err(|e| e.to_bits())" } else { "" }
+                    (
+                        "${orig_fn_path}(${orig_a_str}).map(|__sv| __sv.into_iter().map(|__s| __s.to_string()).collect::<Vec<String>>()).map_err(|__e| __e)${em}",
+                        "bindings::${f.name}(${bind_a_str}).unwrap()${bem}",
+                    )
+                } else {
+                    (
+                        "${orig_fn_path}(${orig_a_str}).into_iter().map(|__s| __s.to_string()).collect::<Vec<String>>()",
+                        "bindings::${f.name}(${bind_a_str}).unwrap()",
+                    )
+                }
             } else if f.ret_struct_fields.len() > 0 {
                 let sfs = f.ret_struct_fields
                 let ob = std.bytes.Bytes.with_capacity(64)
@@ -1705,6 +1726,27 @@ priv fn emit_verify_main_body(
                     (
                         "{ let __sv = ${orig_fn_path}(${orig_args_str}); ${ob_s} }",
                         "{ let __t = bindings::${f.name}(${args_str}).unwrap(); ${bb_s} }",
+                    )
+                }
+            } else if f.orig_ret == "vec_str" || f.orig_ret == "opt_vec_str" || f.orig_ret.starts_with("res_vec_str") {
+                if is_abi_option(f.result) {
+                    (
+                        "${orig_fn_path}(${orig_args_str}).map(|__sv| __sv.into_iter().map(|__s| __s.to_string()).collect::<Vec<String>>())",
+                        "bindings::${f.name}(${args_str}).unwrap()",
+                    )
+                } else if is_abi_result(f.result) {
+                    let err_t = abi_result_err(f.result)
+                    let ee_map = verify_err_enum_map(f)
+                    let em = if !ee_map.is_empty() { ee_map } else if err_t == "str" { ".map_err(|e| e.to_string())" } else if err_t.starts_with("f") { ".map_err(|e| e.to_bits())" } else if err_t == "u64" { ".map_err(|e| e as u64)" } else if err_t == "i64" { ".map_err(|e| e as i64)" } else { "" }
+                    let bem = if err_t.starts_with("f") { ".map_err(|e| e.to_bits())" } else { "" }
+                    (
+                        "${orig_fn_path}(${orig_args_str}).map(|__sv| __sv.into_iter().map(|__s| __s.to_string()).collect::<Vec<String>>())${em}",
+                        "bindings::${f.name}(${args_str}).unwrap()${bem}",
+                    )
+                } else {
+                    (
+                        "${orig_fn_path}(${orig_args_str}).into_iter().map(|__s| __s.to_string()).collect::<Vec<String>>()",
+                        "bindings::${f.name}(${args_str}).unwrap()",
                     )
                 }
             } else if f.ret_struct_fields.len() > 0 {
