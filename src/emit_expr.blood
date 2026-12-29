@@ -383,19 +383,33 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
                                             rendered_init = "${p0}i32${p1}i32${p2}"
                                         }
                                     }
-                                } else if is_arr {
+                                } else if is_arr || is_vec_mac {
                                     let sep = rb.find(",") catch { NotFound => rb.len() - 1 }
                                     let p1: view str = rb[0..sep]
                                     let p2: view str = rb[sep..rb.len()]
                                     let e0_v: view str = rb[1..sep]
                                     let e0 = e0_v.trim()
+                                    let is_hex = e0.len() >= 3 && e0.starts_with("0x")
                                     let all_digits = !e0.is_empty()
-                                    for di in 0..e0.len() {
-                                        let b = e0.byte(di)
-                                        if b < '0' || b > '9' { all_digits = false; break }
+                                    if is_hex {
+                                        for di in 2..e0.len() {
+                                            let b = e0.byte(di)
+                                            if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) { all_digits = false; break }
+                                        }
+                                    } else {
+                                        for di in 0..e0.len() {
+                                            let b = e0.byte(di)
+                                            if b < '0' || b > '9' { all_digits = false; break }
+                                        }
                                     }
                                     if all_digits {
-                                        rendered_init = "${p1}i32${p2}"
+                                        let vnm = if pat != NO_ID && pat.to_u64() < ast.pats.len() && ast.pats[pat.to_u64()].kind is .Ident { name: pn, .. } { span_str(ast.src, pn) } else { "" }
+                                        let want_u8 = !vnm.is_empty() && ctx.current_fn_body != NO_ID && expr_uses_var_as_bytes(ast, sema, ctx.current_fn_body, vnm, 0)
+                                        if want_u8 {
+                                            rendered_init = "${p1}u8${p2}"
+                                        } else if is_arr {
+                                            rendered_init = "${p1}i32${p2}"
+                                        }
                                     }
                                 }
                             }
@@ -423,10 +437,12 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
                     if ast.pats[pat.to_u64()].kind is .Tuple { elems: t_elems } && t_elems.len == 2 && (t_elems.start + 1).to_u64() < ast.id_pool.len() {
                         if ast.exprs[init.to_u64()].kind is .MethodCall { receiver: sa_r, method: sa_m, args: sa_a, .. } && sa_a.len == 1 && sa_a.start.to_u64() < ast.id_pool.len() {
                             let samr = span_str(ast.src, sa_m)
-                            if samr == "split_at_mut" || samr == "split_at" {
+                            if samr == "split_at_mut" {
+                                let src_pid = ast.id_pool[t_elems.start.to_u64()]
                                 let dst_pid = ast.id_pool[(t_elems.start + 1).to_u64()]
                                 let sa_r_un = unwrap_parens_id(ast, sa_r)
                                 let sa_mid = ast.id_pool[sa_a.start.to_u64()]
+                                let sname = if src_pid != NO_ID && src_pid.to_u64() < ast.pats.len() && ast.pats[src_pid.to_u64()].kind is .Ident { name: sn, .. } { span_str(ast.src, sn) } else { "" }
                                 if dst_pid != NO_ID && dst_pid.to_u64() < ast.pats.len() && ast.pats[dst_pid.to_u64()].kind is .Ident { name: dn, .. } {
                                     let dname = span_str(ast.src, dn)
                                     if !dname.is_empty() && dname != "_" && sa_r_un != NO_ID && sa_r_un.to_u64() < ast.exprs.len() && ast.exprs[sa_r_un.to_u64()].kind is .Path { path: sbp, .. } {
@@ -436,7 +452,7 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
                                         emit_expr(mut ctx, ast, sema, sa_mid)
                                         let mid_s = ctx.out.to_str() catch { std.Malformed => "" }
                                         ctx.out = saved_mb
-                                        if !bname.contains("::") && !mid_s.is_empty() {
+                                        if !bname.contains("::") && bname != sname && !mid_s.is_empty() {
                                             ctx.mut_slice_aliases.insert(dname, (bname, mid_s))
                                         }
                                     }
@@ -2378,7 +2394,13 @@ priv fn emit_binary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: BinOp, lhs
     let is_bw_op = op is .BitAnd || op is .BitOr || op is .BitXor
     if is_bw_op {
         let blt = numeric_expr_known_type(ast, sema, ctx.locals, ctx.current_self_ty, lhs, 0)
+        if blt.is_empty() {
+            blt = infer_expr_type(ast, sema, ctx.locals, lhs)
+        }
         let brt = numeric_expr_known_type(ast, sema, ctx.locals, ctx.current_self_ty, rhs, 0)
+        if brt.is_empty() {
+            brt = infer_expr_type(ast, sema, ctx.locals, rhs)
+        }
         if (op is .BitAnd || op is .BitOr) && (blt == "bool" || brt == "bool") {
             op_str = if op is .BitOr { " || " } else { " && " }
         } else if !saved_bw && (is_int_blood_type(blt) || is_int_blood_type(brt)) {
@@ -5265,6 +5287,8 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                             let ubase = strip_raw_ident(last_path_segment(span_str(ast.src, up)))
                             if ctx.root_fn_ret_types.get_view(ubase) is .Some(urt) {
                                 rty = urt.to_owned()
+                            } else if ctx.ext_fn_ret_types.get_view(ubase) is .Some(eurt) {
+                                rty = eurt.to_owned()
                             }
                         }
                     }
@@ -7665,6 +7689,69 @@ priv fn find_tuple_return_elem_ty(ast: Ast, expr_id: u32, var_name: str, fn_ret:
             find_tuple_return_elem_ty(ast, else_br, var_name, fn_ret, depth + 1)
         }
         _ => ""
+    }
+}
+
+priv fn expr_uses_var_as_bytes(ast: Ast, sema: SemaResult, expr_id: u32, var_name: str, depth: u32) -> bool {
+    if expr_id == NO_ID || depth > 16 || expr_id.to_u64() >= ast.exprs.len() { return false }
+    match ast.exprs[expr_id.to_u64()].kind {
+        .MethodCall { receiver, method, args, .. } => {
+            let mr = span_str(ast.src, method)
+            if (mr == "extend_from_slice" || mr == "copy_from_slice" || mr == "push") && receiver != NO_ID && receiver.to_u64() < ast.exprs.len() && ast.exprs[receiver.to_u64()].kind is .Path { path: rp, .. } && span_str(ast.src, rp) == var_name {
+                return true
+            }
+            if expr_uses_var_as_bytes(ast, sema, receiver, var_name, depth + 1) { return true }
+            for i in 0..args.len {
+                let idx = (args.start + i).to_u64()
+                if idx < ast.id_pool.len() && expr_uses_var_as_bytes(ast, sema, ast.id_pool[idx], var_name, depth + 1) { return true }
+            }
+            false
+        }
+        .Call { callee, args } => {
+            if callee != NO_ID && callee.to_u64() < ast.exprs.len() && ast.exprs[callee.to_u64()].kind is .Path { path: cp, .. } {
+                let cn = strip_raw_ident(last_path_segment(span_str(ast.src, cp)))
+                if sema.fn_sigs.get_view(cn) is .Some(sig) {
+                    for i in 0..args.len {
+                        let idx = (args.start + i).to_u64()
+                        if idx < ast.id_pool.len() && i.to_u64() < sig.param_types.len() {
+                            let pt = sig.param_types[i.to_u64()]
+                            if pt == "[u8]" || pt == "Vec<u8>" {
+                                let au = unwrap_parens_id(ast, ast.id_pool[idx])
+                                while au != NO_ID && au.to_u64() < ast.exprs.len() {
+                                    match ast.exprs[au.to_u64()].kind {
+                                        .Unary { op, operand } if op is .Ref || op is .RefMut => { au = unwrap_parens_id(ast, operand) }
+                                        _ => break
+                                    }
+                                }
+                                if au != NO_ID && au.to_u64() < ast.exprs.len() && ast.exprs[au.to_u64()].kind is .Path { path: ap, .. } && span_str(ast.src, ap) == var_name {
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            false
+        }
+        .Block { stmts, tail, .. } => {
+            for i in 0..stmts.len {
+                let idx = (stmts.start + i).to_u64()
+                if idx < ast.id_pool.len() {
+                    let sid = ast.id_pool[idx]
+                    if sid.to_u64() < ast.stmts.len() {
+                        match ast.stmts[sid.to_u64()].kind {
+                            .Expr { expr, .. } => { if expr_uses_var_as_bytes(ast, sema, expr, var_name, depth + 1) { return true } }
+                            .Let { init, else_br, .. } => {
+                                if expr_uses_var_as_bytes(ast, sema, init, var_name, depth + 1) || expr_uses_var_as_bytes(ast, sema, else_br, var_name, depth + 1) { return true }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            expr_uses_var_as_bytes(ast, sema, tail, var_name, depth + 1)
+        }
+        _ => false
     }
 }
 

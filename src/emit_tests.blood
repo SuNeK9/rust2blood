@@ -5390,3 +5390,30 @@ test "emit and e2e blood check wave 31a ok_or tryop slice first untyped bin add"
         check_emitted_pkg("wave31a_ok_or_tryop_slice_first_untyped_bin", src)?
     }
 }
+
+test "emit wave 33a ext unwrap u8 byte vec literal suffix and split_at shadow guard" {
+    let src = """
+    #[test]
+    fn t_ext() {
+        let mut input = vec![0x64];
+        input.extend_from_slice(b"ab");
+        let out = vec![0, 1, 2];
+        let v = ext_read(out).unwrap();
+        let _ = v;
+    }
+
+    pub fn adler_shadow(bytes: &[u8]) -> u8 {
+        let (bytes, rem) = bytes.split_at(bytes.len() - bytes.len() % 4);
+        let _ = bytes;
+        rem.len() as u8
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {
+        fn_ret_types: ["ext_read=Result<u64, str>"]
+    })
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("[0x64u8]")
+    assert out.code.contains("ext_read(out).value()?")
+    assert out.code.contains("rem.len()")
+}
