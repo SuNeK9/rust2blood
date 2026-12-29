@@ -61,7 +61,7 @@ priv fn is_iter_chain_expr(ast: Ast, expr_id: u32) -> bool {
                 let m = span_str(ast.src, msp)
                 return match m {
                     "iter" | "into_iter" | "iter_mut" | "bytes" | "chars" | "char_indices"
-                    | "lines" | "split" | "split_whitespace" | "chunks" | "chunks_exact" | "windows"
+                    | "lines" | "split" | "split_whitespace" | "chunks" | "chunks_mut" | "chunks_exact" | "chunks_exact_mut" | "windows"
                     | "keys" | "into_keys" | "values" | "into_values"
                     | "copied" | "cloned" | "by_ref" | "fuse"
                     | "filter" | "filter_map" | "flat_map" | "inspect" | "map" | "enumerate"
@@ -446,12 +446,12 @@ priv fn collect_iter_chain(ast: Ast, start_expr: u32) -> (bool, u32, IterSrcKind
                     src_kind = .SplitWhitespace
                     found_source = true
                     break
-                } else if m == "chunks" && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
+                } else if (m == "chunks" || m == "chunks_mut") && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
                     source_expr = next_recv
                     src_kind = .Chunks { size: ast.id_pool[margs.start.to_u64()], exact: false }
                     found_source = true
                     break
-                } else if m == "chunks_exact" && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
+                } else if (m == "chunks_exact" || m == "chunks_exact_mut") && margs.len == 1 && margs.start.to_u64() < ast.id_pool.len() {
                     source_expr = next_recv
                     src_kind = .Chunks { size: ast.id_pool[margs.start.to_u64()], exact: true }
                     found_source = true
@@ -1106,7 +1106,8 @@ pub fn try_emit_chunks_exact_let(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, p
     let .MethodCall { receiver, method, turbofish: _, args } = ast.exprs[it.to_u64()].kind else {
         return false
     }
-    if span_str(ast.src, method) != "chunks_exact" || args.len != 1 || args.start.to_u64() >= ast.id_pool.len() {
+    let cm = span_str(ast.src, method)
+    if (cm != "chunks_exact" && cm != "chunks_exact_mut") || args.len != 1 || args.start.to_u64() >= ast.id_pool.len() {
         return false
     }
     let sz_expr = ast.id_pool[args.start.to_u64()]
@@ -1343,6 +1344,8 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
     let chain_others: Vec<u32> = []
     let has_zip = false
     let zip_others: Vec<u32> = []
+    let is_iter_mut = false
+    let is_chunks_mut = false
     let src_kind: IterSrcKind = .Normal
     let src_expr = NO_ID
     let matched_any = false
@@ -1416,13 +1419,15 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                 src_expr = receiver
                 matched_any = true
                 break
-            } else if m == "chunks" && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+            } else if (m == "chunks" || m == "chunks_mut") && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
                 src_kind = .Chunks { size: ast.id_pool[args.start.to_u64()], exact: false }
+                is_chunks_mut = m == "chunks_mut"
                 src_expr = receiver
                 matched_any = true
                 break
-            } else if m == "chunks_exact" && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+            } else if (m == "chunks_exact" || m == "chunks_exact_mut") && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
                 src_kind = .Chunks { size: ast.id_pool[args.start.to_u64()], exact: true }
+                is_chunks_mut = m == "chunks_exact_mut"
                 src_expr = receiver
                 matched_any = true
                 break
@@ -1459,6 +1464,9 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                 let (inner_src, is_bytes) = unwrap_as_bytes_receiver(ast, receiver)
                 src_kind = if is_bytes { .Bytes } else { .Normal }
                 src_expr = inner_src
+                if m == "iter_mut" && !is_bytes {
+                    is_iter_mut = true
+                }
                 matched_any = true
                 break
             }
@@ -1475,10 +1483,30 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
     if !matched_any || src_expr == NO_ID {
         return false
     }
-    // Only intercept when we actually transform the source or add enumerate/rev/take/skip/step/chain/zip
-    let needs_special = has_enum || has_rev || has_take || has_skip || has_step || has_chain || has_zip || !(src_kind is .Normal)
+    // Only intercept when we actually transform the source or add enumerate/rev/take/skip/step/chain/zip/iter_mut
+    let needs_special = has_enum || has_rev || has_take || has_skip || has_step || has_chain || has_zip || is_iter_mut || !(src_kind is .Normal)
     if !needs_special || (has_zip && has_rev) || (has_zip && has_chain) {
         return false
+    }
+
+    // Native Blood in-place mutable iteration: `for x in xs.iter_mut()` -> `for x in mut xs`
+    if is_iter_mut && !has_enum && !has_rev && !has_take && !has_skip && !has_step && !has_chain && !has_zip && (src_kind is .Normal) {
+        ctx.out.push_str("for ")
+        emit_pat(mut ctx, ast, sema, pat)
+        ctx.out.push_str(" in mut ")
+        emit_expr(mut ctx, ast, sema, src_expr)
+        ctx.out.push_str(" {\n")
+        ctx.indent += 1
+        let pbinds: Vec<str> = []
+        collect_pat_bindings(ast, pat, mut pbinds)
+        let saved_locals = if pbinds.len() > 0 { clone_locals_map(ctx.locals) } else { Map.new<str, str>() }
+        if pbinds.len() > 0 { insert_pat_locals(mut ctx, pbinds) }
+        emit_block_contents(mut ctx, ast, sema, body)
+        if pbinds.len() > 0 { ctx.locals = saved_locals }
+        ctx.indent -= 1
+        ctx.write_indent()
+        ctx.out.push_byte('}')
+        return true
     }
 
     let elem = ctx.fresh_tmp("fel")
@@ -1690,19 +1718,52 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
     } else {
     match src_kind {
         .Chunks { size, exact } => {
+            let src_ty = infer_expr_type(ast, sema, ctx.locals, src_expr)
+            let use_slice_mut = is_chunks_mut && src_ty.starts_with("Vec<")
             let csv = ctx.fresh_tmp("fcsrc")
             let csz = ctx.fresh_tmp("fcsz")
             let civ = ctx.fresh_tmp("fci")
-            ctx.write_indent()
-            ctx.out.push_str("let ${csv} = ")
-            emit_expr(mut ctx, ast, sema, src_expr)
-            ctx.out.push_byte('\n')
+            if !use_slice_mut {
+                ctx.write_indent()
+                ctx.out.push_str("let ${csv} = ")
+                emit_expr(mut ctx, ast, sema, src_expr)
+                ctx.out.push_byte('\n')
+            }
             ctx.write_indent()
             ctx.out.push_str("let ${csz} = ")
             emit_expr(mut ctx, ast, sema, size)
             ctx.out.push_byte('\n')
             ctx.push_line("let ${civ}: u64 = 0")
-            if exact {
+            if use_slice_mut {
+                if exact {
+                    ctx.write_indent()
+                    ctx.out.push_str("while ${civ} + ${csz} <= ")
+                    emit_expr(mut ctx, ast, sema, src_expr)
+                    ctx.out.push_str(".len() {\n")
+                    ctx.indent += 1
+                    ctx.write_indent()
+                    ctx.out.push_str("let ${elem} = ")
+                    emit_expr(mut ctx, ast, sema, src_expr)
+                    ctx.out.push_str(".items.slice_mut(${civ}, ${civ} + ${csz})\n")
+                } else {
+                    let cev = ctx.fresh_tmp("fcend")
+                    ctx.write_indent()
+                    ctx.out.push_str("while ${civ} < ")
+                    emit_expr(mut ctx, ast, sema, src_expr)
+                    ctx.out.push_str(".len() {\n")
+                    ctx.indent += 1
+                    ctx.write_indent()
+                    ctx.out.push_str("let ${cev} = if ${civ} + ${csz} < ")
+                    emit_expr(mut ctx, ast, sema, src_expr)
+                    ctx.out.push_str(".len() { ${civ} + ${csz} } else { ")
+                    emit_expr(mut ctx, ast, sema, src_expr)
+                    ctx.out.push_str(".len() }\n")
+                    ctx.write_indent()
+                    ctx.out.push_str("let ${elem} = ")
+                    emit_expr(mut ctx, ast, sema, src_expr)
+                    ctx.out.push_str(".items.slice_mut(${civ}, ${cev})\n")
+                }
+            } else if exact {
                 ctx.push_line("while ${civ} + ${csz} <= ${csv}.len() {")
                 ctx.indent += 1
                 ctx.push_line("let ${elem} = ${csv}[${civ}..(${civ} + ${csz})]")
@@ -5160,5 +5221,40 @@ test "iter wave28c bare map for loop and assert_lt_le_gt_ge macros e2e" {
     assert(!out.code.contains("unsupported macro: assert_gt!"))
     provide { std.sys.Host } {
         check_iter_e2e("wave28c_bare_map_assert_cmp", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave29b for iter_mut and chunks_mut chunks_exact_mut e2e" {
+    let src = """
+    pub struct HT { pub dict: Vec<u32> }
+
+    impl HT {
+        pub fn reposition(&mut self, offset: u32) {
+            for i in self.dict.iter_mut() {
+                *i = i.saturating_sub(offset);
+            }
+        }
+    }
+
+    pub fn stamp_chunks_mut(buf: &mut Vec<u8>) {
+        for c in buf.chunks_mut(2) {
+            c[0] = 99u8;
+        }
+        for c in buf.chunks_exact_mut(2) {
+            c[0] = 42u8;
+        }
+    }
+
+    pub fn count_chunks_mut(buf: &mut Vec<u8>) -> usize {
+        buf.chunks_mut(2).count() + buf.chunks_exact_mut(2).count()
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(out.code.contains("in mut val.dict"))
+    assert(out.code.contains(".items.slice_mut("))
+    assert(!out.code.contains(".chunks_mut("))
+    assert(!out.code.contains(".chunks_exact_mut("))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave29b_iter_mut_chunks_mut", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }
