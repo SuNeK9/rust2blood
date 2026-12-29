@@ -1125,6 +1125,18 @@ priv fn ws_is_all_caps_const(name: str) -> bool {
     has_upper
 }
 
+priv fn ws_collect_fn_ret_types(sema: SemaResult, mut seen: Set<str>, mut out: Vec<str>) {
+    for (fk, fsig) in sema.fn_sigs.entries() {
+        if fsig.is_method || fk.is_empty() || seen.contains(fk) {
+            continue
+        }
+        if !fsig.ret_type.is_empty() && fsig.ret_type != "()" {
+            let _ = seen.insert(fk.clone())
+            out.push("${fk}=${fsig.ret_type}")
+        }
+    }
+}
+
 pub fn ws_collect_emitted_assoc_consts(code: str, mut assoc_map: Map<str, str>, mut typed_map: Map<str, str>) {
     let lines = code.lines()
     for line in lines {
@@ -3000,6 +3012,8 @@ priv fn run_single_crate_into(
     let sc_trait_direct = Map.new<str, Vec<str>>()
     let sc_trait_supers = Map.new<str, Vec<str>>()
     let sc_trait_keys: Vec<str> = []
+    let sc_fn_ret_seen = Set.new<str>()
+    let sc_fn_ret_types: Vec<str> = []
     for ri in 0..rel_files.len() {
         let rel = rel_files[ri]
         if !opts.emit_tests && is_test_rs_file(rel) {
@@ -3012,6 +3026,7 @@ priv fn run_single_crate_into(
         let src = ws_strip_unavailable_dev_dep_blocks(ws_strip_no_std_cfg_std_io(ws_strip_disabled_features(ws_unwrap_cfg_if_fallback(raw_src), disabled_feats), is_no_std_crate), missing_dev_deps)
         let ast = parse_rust(move src)
         let sema = analyze_ast(ast)
+        ws_collect_fn_ret_types(sema, mut sc_fn_ret_seen, mut sc_fn_ret_types)
         let sl: u64 = 0
         for ci in 0..rel.len() {
             if rel.byte(ci) == '/' { sl = ci + 1 }
@@ -3177,6 +3192,7 @@ priv fn run_single_crate_into(
         local_defs: sc_local_defs,
         local_mods: local_mods,
         colliding_tests: sc_col_tests,
+        fn_ret_types: sc_fn_ret_types,
     }
     let ctx = EmitCtx.new(crate_t_opts)
 
@@ -4330,6 +4346,18 @@ pub fn run_workspace(
             crate_trait_assocs.insert(mpkg.clone(), t_entries)
         }
 
+        // Index free-function return types per crate for cross-file/cross-crate unary `!` disambiguation.
+        let crate_fn_rets = Map.new<str, Vec<str>>()
+        for i in 0..members.len() {
+            let mpkg = member_pkgs[i].clone()
+            let r_seen = Set.new<str>()
+            let r_list: Vec<str> = []
+            for fi in 0..parsed_by_idx[i].files.len() {
+                ws_collect_fn_ret_types(parsed_by_idx[i].files[fi].sema, mut r_seen, mut r_list)
+            }
+            crate_fn_rets.insert(mpkg, r_list)
+        }
+
         // 3-pass fixed point over `crate_globs` so 2-hop `pub use crate_b::*;` resolves `crate_a::Sym`.
         for _ in 0..3 {
             let changed_rx = false
@@ -4627,6 +4655,36 @@ pub fn run_workspace(
                     for ti in 0..dep_ta.len() { ta_assoc_list.push(dep_ta[ti].clone()) }
                 }
             }
+            let fn_ret_seen = Set.new<str>()
+            let fn_ret_list: Vec<str> = []
+            if crate_fn_rets.get_view(mpkg) is .Some(self_fr) {
+                for fi2 in 0..self_fr.len() {
+                    let entry = self_fr[fi2]
+                    let eq_p = entry.find("=") catch { NotFound => entry.len() }
+                    if eq_p > 0 && eq_p < entry.len() {
+                        let kv: view str = entry[0..eq_p]
+                        if !fn_ret_seen.contains(kv) {
+                            let _ = fn_ret_seen.insert(kv.to_owned())
+                            fn_ret_list.push(entry.clone())
+                        }
+                    }
+                }
+            }
+            for j in 0..sibling_deps.len() {
+                if crate_fn_rets.get_view(sibling_deps[j]) is .Some(dep_fr) {
+                    for fi2 in 0..dep_fr.len() {
+                        let entry = dep_fr[fi2]
+                        let eq_p = entry.find("=") catch { NotFound => entry.len() }
+                        if eq_p > 0 && eq_p < entry.len() {
+                            let kv: view str = entry[0..eq_p]
+                            if !fn_ret_seen.contains(kv) {
+                                let _ = fn_ret_seen.insert(kv.to_owned())
+                                fn_ret_list.push(entry.clone())
+                            }
+                        }
+                    }
+                }
+            }
             let mout = std.path.join(out_dir, mpkg)
             let self_local_defs: Vec<str> = []
             if crate_def_lists.get_view(mpkg) is .Some(sdl) {
@@ -4689,6 +4747,7 @@ pub fn run_workspace(
                 pre_macro_keys: pm_keys,
                 pre_macro_vals: pm_vals,
                 colliding_tests: col_tests_list,
+                fn_ret_types: fn_ret_list,
             }
             emit_opts_list.push(t_opts)
             emit_mouts.push(mout)

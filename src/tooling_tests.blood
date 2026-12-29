@@ -2268,3 +2268,24 @@ test "e2e wave 15c bridge verify Vec u8 i32 i64 u64 usize return" {
         assert rc == 0
     }
 }
+
+test "e2e wave 17c workspace cross-file fn_ret_types unary bitwise not" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave17c_fn_ret_types"
+        let in_dir = "${base}/crc_mini"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all("${in_dir}/src") catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[package]\nname = \"crc_mini\"\nversion = \"0.1.0\"\nedition = \"2021\"\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/baseline.rs", "pub(crate) fn update_slow(prev: u32, buf: &[u8]) -> u32 {\n    let mut acc = prev;\n    for b in buf {\n        acc = acc ^ (*b as u32);\n    }\n    acc\n}\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/combine.rs", "pub fn check_combine(state: u32, zeros: &[u8]) -> u32 {\n    !crate::baseline::update_slow(!state, zeros)\n}\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/lib.rs", "pub mod baseline;\npub mod combine;\n") catch { _ => {} }
+
+        let rep = run_workspace(in_dir, out_dir, WorkspaceOptions {
+            namespace_name: "crc_mini",
+            check: true,
+        }) catch { _ => { assert false; return } }
+        assert rep.check_ok
+        let combine_src = std.sys.Fs.read_text("${out_dir}/src/combine.blood") catch { _ => { assert false; return } }
+        assert combine_src.contains("~update_slow")
+    }
+}
