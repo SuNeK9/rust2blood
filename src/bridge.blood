@@ -87,7 +87,7 @@ pub fn is_abi_scalar(ty: str) -> bool {
 }
 
 pub fn is_abi_slice_elem(ty: str) -> bool {
-    ty == "u8" || ty == "u16" || ty == "u32" || ty == "u64"
+    ty == "bool" || ty == "u8" || ty == "u16" || ty == "u32" || ty == "u64"
         || ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64"
         || ty == "f32" || ty == "f64"
 }
@@ -364,6 +364,7 @@ pub fn abi_to_go_ctype(ty: str) -> str {
 pub fn abi_to_js_type(ty: str) -> str {
     if is_abi_imm_slice(ty) || is_abi_mut_slice(ty) {
         return match abi_slice_elem(ty) {
+            "bool" => "Uint8Array"
             "u8" => "Buffer"
             "u16" => "Uint16Array"
             "u32" => "Uint32Array"
@@ -599,6 +600,17 @@ pub fn rust_to_abi_type(raw: str) -> str {
     }
     if norm == "&str" || norm == "&'static str" || norm == "str" {
         "str"
+    } else if norm == "char" {
+        "u32"
+    } else if norm.starts_with("Vec<") && norm.ends_with(">") && norm.len() > 5 {
+        let ev: view str = norm[4..(norm.len() - 1)]
+        let elem = ev.trim()
+        if elem == "usize" { elem = "u64" }
+        else if elem == "isize" { elem = "i64" }
+        if is_abi_slice_elem(elem) {
+            return "[${elem}]"
+        }
+        return ""
     } else if norm == "usize" {
         "u64"
     } else if norm == "isize" {
@@ -660,6 +672,14 @@ priv fn parse_single_param(raw: str, is_rust: bool, fn_name: str) -> BridgeArg f
             orig_size = "usize"
         } else if rnorm == "isize" || rnorm == "&[isize]" || rnorm == "&mut [isize]" {
             orig_size = "isize"
+        } else if rnorm == "char" {
+            orig_size = "char"
+        } else if rnorm.starts_with("Vec<") && rnorm.ends_with(">") && rnorm.len() > 5 {
+            let ev: view str = rnorm[4..(rnorm.len() - 1)]
+            let elem = ev.trim()
+            if elem == "usize" { orig_size = "vec_usize" }
+            else if elem == "isize" { orig_size = "vec_isize" }
+            else { orig_size = "vec" }
         }
         ty = rust_to_abi_type(rhs_raw)
         if is_abi_mut_slice(ty) {
@@ -960,6 +980,10 @@ priv fn push_blood_decl(mut out: std.bytes.Bytes, f: BridgeFn, is_export: bool) 
                 call_buf.push_str("(std.text.from_utf8_slice(x")
                 call_buf.push_u64(i)
                 call_buf.push_str(") catch { std.Malformed { .. } => \"\" })")
+            } else if f.args[i].orig_size.starts_with("vec") {
+                call_buf.push_byte('x')
+                call_buf.push_u64(i)
+                call_buf.push_str(".to_vec()")
             } else {
                 call_buf.push_byte('x')
                 call_buf.push_u64(i)

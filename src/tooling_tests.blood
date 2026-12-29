@@ -2722,3 +2722,44 @@ test "e2e wave 38c bridge verify usize isize scalar and slice params" {
         assert rc == 0
     }
 }
+
+test "e2e wave 38d bridge verify bool slice vec param char param and nested path attr" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave38d_verify_and_path"
+        let src_path = "${base}/ext_sigs.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        pub fn count_true(flags: &[bool]) -> u64 {
+            let mut n: u64 = 0;
+            for i in 0..flags.len() {
+                if flags[i] { n += 1; }
+            }
+            n
+        }
+        pub fn sum_vec_i32(xs: Vec<i32>) -> i32 {
+            let mut acc: i32 = 0;
+            for i in 0..xs.len() {
+                acc = acc.wrapping_add(xs[i]);
+            }
+            acc
+        }
+        pub fn is_ascii_upper_code(c: char) -> bool {
+            (c as u32) >= 65 && (c as u32) <= 90
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir, "--verify", "--count", "6", "--namespace", "extsigs"])
+        assert rc == 0
+
+        let pbase = "${base}/pathpkg"
+        std.sys.Fs.make_dir_all("${pbase}/src/sub") catch { _ => {} }
+        std.sys.write_text("${pbase}/Cargo.toml", "[package]\nname = \"pathnested\"\nedition = \"2021\"\n") catch { _ => {} }
+        std.sys.write_text("${pbase}/src/lib.rs", "#[path = \"./sub/custom.rs\"]\npub mod api;\npub fn call() -> u32 { api::val() }\n") catch { _ => {} }
+        std.sys.write_text("${pbase}/src/sub/custom.rs", "#[path = \"leaf.rs\"]\nmod leaf;\npub fn val() -> u32 { leaf::NUM }\n") catch { _ => {} }
+        std.sys.write_text("${pbase}/src/sub/leaf.rs", "pub const NUM: u32 = 99;\n") catch { _ => {} }
+        let (_, rels) = ws_discover_rs_files_ex(pbase, Set.new<str>()) catch { _ => { assert false; return } }
+        assert ws_contains(rels, "sub/custom.rs")
+        assert ws_contains(rels, "sub/leaf.rs")
+    }
+}

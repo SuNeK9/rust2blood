@@ -1050,6 +1050,10 @@ priv fn ws_collect_mod_files(
     let mod_name = decl.name
     if decl.path_override.len() > 0 {
         let ov = decl.path_override.replace("\\", "/")
+        if ov.starts_with("./") && ov.len() > 2 {
+            let sv: view str = ov[2..ov.len()]
+            ov = sv.to_owned()
+        }
         let ov_rel = if prefix.len() == 0 { ov.clone() } else { "${prefix}/${ov}" }
         let ov_abs = std.path.join(dir, ov)
         let resolved_abs = ov_abs.clone()

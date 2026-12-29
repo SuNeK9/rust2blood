@@ -125,6 +125,20 @@ pub fn sample_int_vec_literal(elem: str, index: u64, mut rng: Rng) -> str {
     if index == 0 {
         return "Vec::<${elem}>::new()"
     }
+    if elem == "bool" {
+        if index == 1 { return "vec![false]" }
+        if index == 2 { return "vec![true]" }
+        if index == 3 { return "vec![false, true, false, true]" }
+        let blen = (rng.next_u64() % 16) + 1
+        let bbuf = std.bytes.Bytes.with_capacity(blen * 7 + 8)
+        bbuf.push_str("vec![")
+        for i in 0..blen {
+            if i > 0 { bbuf.push_str(", ") }
+            bbuf.push_str(if rng.next_u64() % 2 == 0 { "false" } else { "true" })
+        }
+        bbuf.push_byte(']')
+        return verify_bytes_str(move bbuf)
+    }
     if elem == "f32" || elem == "f64" {
         if index == 1 { return "vec![0.0${elem}]" }
         if index == 2 { return "vec![-1.5${elem}, 2.25${elem}]" }
@@ -180,6 +194,17 @@ pub fn sample_int_vec_literal(elem: str, index: u64, mut rng: Rng) -> str {
     }
     buf.push_byte(']')
     verify_bytes_str(move buf)
+}
+
+pub fn sample_char_literal(index: u64) -> str {
+    match index % 6 {
+        0 => "'a'"
+        1 => "'Z'"
+        2 => "'0'"
+        3 => "'\\n'"
+        4 => "'\\u{00e9}'"
+        _ => "'\\u{2603}'"
+    }
 }
 
 pub fn sample_str(index: u64) -> str {
@@ -460,6 +485,33 @@ priv fn emit_verify_main_body(
                 let aty = f.args[j].ty
                 let osz = f.args[j].orig_size
                 let lit = sample_literal_for(aty, s, opts.edges, mut rng)
+                if osz == "char" {
+                    let ch_lit = sample_char_literal(s)
+                    orig_args.push_str(ch_lit)
+                    bind_args.push_str("(")
+                    bind_args.push_str(ch_lit)
+                    bind_args.push_str(" as u32)")
+                    continue
+                }
+                if osz == "vec" {
+                    let vlit = sample_int_vec_literal(abi_slice_elem(aty), s, mut rng)
+                    orig_args.push_str(vlit.clone())
+                    bind_args.push_str("&")
+                    bind_args.push_str(vlit)
+                    continue
+                }
+                if osz == "vec_usize" || osz == "vec_isize" {
+                    let target = if osz == "vec_usize" { "usize" } else { "isize" }
+                    let vlit = sample_int_vec_literal(abi_slice_elem(aty), s, mut rng)
+                    orig_args.push_str("(")
+                    orig_args.push_str(vlit.clone())
+                    orig_args.push_str(").into_iter().map(|v| v as ")
+                    orig_args.push_str(target)
+                    orig_args.push_str(").collect::<Vec<_>>()")
+                    bind_args.push_str("&")
+                    bind_args.push_str(vlit)
+                    continue
+                }
                 if (osz == "usize" || osz == "isize") && is_abi_imm_slice(aty) {
                     orig_args.push_str("&(")
                     orig_args.push_str(lit)
