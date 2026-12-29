@@ -1117,7 +1117,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                     ctx.write_indent()
                     ctx.out.push_str("for _zch in ")
                     emit_expr(mut ctx, ast, sema, char_recv)
-                    ctx.out.push_str(".chars() { ${zv}.push(_zch) }\n")
+                    ctx.out.push_str(".chars() { let _zchv: u32 = _zch; ${zv}.push(_zchv) }\n")
                 } else {
                     ctx.write_indent()
                     ctx.out.push_str("let ${zv} = ")
@@ -1205,7 +1205,8 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         ctx.push_line("while ${civ} < ${csv}.len() {")
         ctx.indent += 1
         ctx.push_line("let ${cdv} = std.text.decode_char(${csv}, ${civ})")
-        ctx.push_line("let ${elem} = (${civ}, ${cdv}.c)")
+        ctx.push_line("let _cch: u32 = ${cdv}.c")
+        ctx.push_line("let ${elem} = (${civ}, _cch)")
         ctx.push_line("${civ} += ${cdv}.len")
     } else if chain.src_kind is .Chunks { size, exact } {
         let csv = ctx.fresh_tmp("csrc")
@@ -1303,7 +1304,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         ctx.write_indent()
         ctx.out.push_str("for _ch in ")
         emit_expr(mut ctx, ast, sema, chain.source)
-        ctx.out.push_str(".chars() { ${src_var}.push(_ch) }\n")
+        ctx.out.push_str(".chars() { let _chv: u32 = _ch; ${src_var}.push(_chv) }\n")
         ctx.push_line("let _ri = ${src_var}.len()")
         ctx.push_line("while _ri > 0 {")
         ctx.indent += 1
@@ -1365,20 +1366,25 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
             ctx.out.push_str(" {\n")
             ctx.indent += 1
         }
+    } else if source_is_chars {
+        let ch_raw = ctx.fresh_tmp("chraw")
+        ctx.write_indent()
+        ctx.out.push_str("for ${ch_raw} in ")
+        emit_expr(mut ctx, ast, sema, chain.source)
+        ctx.out.push_str(".chars() {\n")
+        ctx.indent += 1
+        ctx.push_line("let ${elem}: u32 = ${ch_raw}")
     } else {
         ctx.write_indent()
         ctx.out.push_str("for ")
         ctx.out.push_str(elem)
         ctx.out.push_str(" in ")
-        if source_is_bytes {
+        if chain.src_kind is .Bytes {
             ctx.out.push_str("std.bytes.of_str(")
             emit_expr(mut ctx, ast, sema, chain.source)
             ctx.out.push_byte(')')
         } else {
             emit_expr(mut ctx, ast, sema, chain.source)
-            if source_is_chars {
-                ctx.out.push_str(".chars()")
-            }
         }
         ctx.out.push_str(" {\n")
         ctx.indent += 1
@@ -1598,10 +1604,6 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                 }
             } else if collect_is_set {
                 ctx.push_line("${acc}.insert(${cur_elem})")
-            } else if source_is_chars && collect_elem_ty == "u32" {
-                let cv = ctx.fresh_tmp("chv")
-                ctx.push_line("let ${cv}: u32 = ${cur_elem}")
-                ctx.push_line("${acc}.push(${cv})")
             } else {
                 ctx.push_line("${acc}.push(${cur_elem})")
             }
@@ -2574,6 +2576,7 @@ test "iter wave4a fnv repeat range elem typing caesar result str and let init e2
     """
     let out = transpile_source(src.clone(), iter_test_opts())
     assert(out.code.contains(": u64 = 0"))
+    assert(out.code.contains(": u32 = _chraw"))
     assert(out.code.contains("std.text.push_scalar(mut "))
     assert(out.code.contains("= \"\""))
     // Verify try_emit_iter_let_init materializes non-terminal iter chain cleanly
