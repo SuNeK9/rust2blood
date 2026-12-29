@@ -1219,9 +1219,24 @@ priv fn ws_collect_disabled_mod_names(src: str, disabled: Set<str>, mut excluded
     let lines = src.lines()
     let i: u64 = 0
     while i < lines.len() {
-        let cfg_inner = ws_extract_cfg_inner(lines[i])
-        if !cfg_inner.is_empty() && ws_cfg_refs_any_feature(cfg_inner) && !ws_eval_cfg_expr(cfg_inner, disabled) {
-            let j = i + 1
+        let cfg_line = lines[i].trim()
+        let next_i = i + 1
+        if cfg_line.starts_with("#[cfg(") && ws_paren_delta(cfg_line) > 0 {
+            let acc = std.bytes.Bytes.with_capacity(128)
+            acc.push_str(cfg_line)
+            let depth = ws_paren_delta(cfg_line)
+            while next_i < lines.len() && depth > 0 {
+                acc.push_byte(' ')
+                let nxt = lines[next_i].trim()
+                acc.push_str(nxt)
+                depth += ws_paren_delta(nxt)
+                next_i += 1
+            }
+            cfg_line = ws_bytes_str(move acc)
+        }
+        let cfg_inner = ws_extract_cfg_inner(cfg_line)
+        if !cfg_inner.is_empty() && (ws_cfg_refs_any_feature(cfg_inner) || cfg_inner.contains("target_feature")) && !ws_eval_cfg_expr(cfg_inner, disabled) {
+            let j = next_i
             let pending_path = ""
             while j < lines.len() {
                 let tj = lines[j].trim()
@@ -1594,6 +1609,15 @@ priv fn ws_collect_fn_ret_types(sema: SemaResult, mut seen: Set<str>, mut out: V
         if !fsig.ret_type.is_empty() && fsig.ret_type != "()" {
             let _ = seen.insert(fk.clone())
             out.push("${fk}=${fsig.ret_type}")
+        }
+    }
+    for (mk, msig) in sema.method_sigs.entries() {
+        if mk.is_empty() || seen.contains(mk) {
+            continue
+        }
+        if !msig.ret_type.is_empty() && msig.ret_type != "()" {
+            let _ = seen.insert(mk.clone())
+            out.push("${mk}=${msig.ret_type}")
         }
     }
 }

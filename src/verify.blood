@@ -292,6 +292,19 @@ priv fn verify_result_suffixes(result_ty: str) -> (str, str) {
         if inner == "str" {
             return (".map(|v| v.to_string())", "")
         }
+        if is_abi_vec_return(inner) {
+            let elem = abi_vec_inner(inner)
+            if elem.starts_with("f") {
+                return (".map(|v| v.into_iter().map(|x| x.to_bits()).collect::<Vec<_>>())", ".map(|v| v.into_iter().map(|x| x.to_bits()).collect::<Vec<_>>())")
+            }
+            if elem == "u64" {
+                return (".map(|v| v.into_iter().map(|x| x as u64).collect::<Vec<_>>())", "")
+            }
+            if elem == "i64" {
+                return (".map(|v| v.into_iter().map(|x| x as i64).collect::<Vec<_>>())", "")
+            }
+            return ("", "")
+        }
         if inner.starts_with("f") {
             return (".map(|v| v.to_bits())", ".map(|v| v.to_bits())")
         }
@@ -308,6 +321,17 @@ priv fn verify_result_suffixes(result_ty: str) -> (str, str) {
         let err_t = abi_result_err(result_ty)
         let ok_map = if ok_t == "str" {
             ".map(|v| v.to_string())"
+        } else if is_abi_vec_return(ok_t) {
+            let elem = abi_vec_inner(ok_t)
+            if elem.starts_with("f") {
+                ".map(|v| v.into_iter().map(|x| x.to_bits()).collect::<Vec<_>>())"
+            } else if elem == "u64" {
+                ".map(|v| v.into_iter().map(|x| x as u64).collect::<Vec<_>>())"
+            } else if elem == "i64" {
+                ".map(|v| v.into_iter().map(|x| x as i64).collect::<Vec<_>>())"
+            } else {
+                ""
+            }
         } else if ok_t.starts_with("f") {
             ".map(|v| v.to_bits())"
         } else if ok_t == "u64" {
@@ -317,7 +341,13 @@ priv fn verify_result_suffixes(result_ty: str) -> (str, str) {
         } else {
             ""
         }
-        let bind_ok_map = if ok_t.starts_with("f") { ".map(|v| v.to_bits())" } else { "" }
+        let bind_ok_map = if ok_t.starts_with("f") {
+            ".map(|v| v.to_bits())"
+        } else if is_abi_vec_return(ok_t) && abi_vec_inner(ok_t).starts_with("f") {
+            ".map(|v| v.into_iter().map(|x| x.to_bits()).collect::<Vec<_>>())"
+        } else {
+            ""
+        }
         if err_t == "str" {
             return ("${ok_map}.map_err(|e| e.to_string())", bind_ok_map)
         }

@@ -3029,3 +3029,51 @@ test "e2e wave 44b bridge verify Option<String> and Result<String, E>" {
         assert dts_src.contains("): string | null;")
     }
 }
+
+test "wave 45b multiline cfg mod exclusion" {
+    let src = "mod swar;\n#[cfg(all(\n    target_arch = \"aarch64\",\n    target_feature = \"neon\",\n))]\nmod neon;\n"
+    let excluded = Set.new<str>()
+    ws_collect_disabled_mod_names(src, Set.new<str>(), mut excluded)
+    assert excluded.contains("neon")
+    assert !excluded.contains("swar")
+}
+
+test "e2e wave 45b bridge verify Option<Vec<T>> and Result<Vec<T>, E>" {
+    assert parse_abi_return_type("Option<Vec<i32>>") == "Option<Vec<i32>>"
+    assert parse_abi_return_type("Result<Vec<usize>, i32>") == "Result<Vec<u64>, i32>"
+    assert parse_abi_return_type("Result<Vec<i64>, &'static str>") == "Result<Vec<i64>, str>"
+
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave45b_opt_res_vec_verify"
+        let src_path = "${base}/opt_res_vec.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        pub fn maybe_pair(n: i32) -> Option<Vec<i32>> {
+            if n == 0 { None } else { Some(vec![n, n.wrapping_add(1)]) }
+        }
+        pub fn range_or_err(n: i32) -> Result<Vec<u64>, i32> {
+            if n < 0 { Err(n) } else { Ok(vec![n as u64, (n as u64).wrapping_mul(2)]) }
+        }
+        pub fn pair_or_msg(n: i64) -> Result<Vec<i64>, &'static str> {
+            if n < 0 { Err("neg") } else { Ok(vec![n, n.wrapping_add(1)]) }
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir.clone(), "--verify", "--count", "8", "--namespace", "orvmod"])
+        assert rc == 0
+
+        let rs_src = std.sys.Fs.read_text("${out_dir}/bindings.rs") catch { _ => { assert false; return } }
+        assert rs_src.contains("-> Result<Option<Vec<i32>>, i32>")
+        assert rs_src.contains("-> Result<Result<Vec<u64>, i32>, i32>")
+        assert rs_src.contains("-> Result<Result<Vec<i64>, String>, i32>")
+
+        let go_src = std.sys.Fs.read_text("${out_dir}/bindings.go") catch { _ => { assert false; return } }
+        assert go_src.contains("([]int32,bool,error)")
+        assert go_src.contains("([]uint64,error)")
+
+        let dts_src = std.sys.Fs.read_text("${out_dir}/node/index.d.ts") catch { _ => { assert false; return } }
+        assert dts_src.contains("): number[] | null;")
+        assert dts_src.contains("): bigint[];")
+    }
+}
