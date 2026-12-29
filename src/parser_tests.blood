@@ -311,3 +311,27 @@ pub fn match_guard_struct(x: i32) {
     let ast = parse_rust(src)
     assert ast.parse_errors.len() == 0
 }
+
+test "parse wave3a let chains slice patterns and c-strings" {
+    let src = """
+pub fn let_chains_and_slices(a: Option<i32>, b: Option<i32>, xs: &[i32]) -> i32 {
+    let _msg = c"hi";
+    let _raw = cr#"a "b""#;
+    if let Some(x) = a && let Some(y) = b && x > y {
+        return x - y;
+    }
+    while let Some(x) = a && let Some(y) = b {
+        if x == y { break; }
+    }
+    match xs {
+        [] => 0,
+        [only] => *only,
+        [first, second, ..] => first + second,
+        [head, rest @ ..] => head + rest.len() as i32,
+    }
+}
+"""
+    let ast = parse_rust(src)
+    assert ast.parse_errors.len() == 0
+    assert ast.fns.len() == 1
+}

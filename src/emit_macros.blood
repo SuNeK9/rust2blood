@@ -121,17 +121,25 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
             emit_matches_macro(mut ctx, ast, sema, body_start, body_end, args)
         }
         "dbg" => {
-            ctx.out.push_str("dbg(")
-            for i in 0..args.len {
-                if i > 0 {
-                    ctx.out.push_str(", ")
+            if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                ctx.out.push_str("dbg(")
+                emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
+                ctx.out.push_byte(')')
+            } else {
+                ctx.out.push_byte('(')
+                for i in 0..args.len {
+                    if i > 0 {
+                        ctx.out.push_str(", ")
+                    }
+                    let idx = (args.start + i).to_u64()
+                    if idx < ast.id_pool.len() {
+                        ctx.out.push_str("dbg(")
+                        emit_expr(mut ctx, ast, sema, ast.id_pool[idx])
+                        ctx.out.push_byte(')')
+                    }
                 }
-                let idx = (args.start + i).to_u64()
-                if idx < ast.id_pool.len() {
-                    emit_expr(mut ctx, ast, sema, ast.id_pool[idx])
-                }
+                ctx.out.push_byte(')')
             }
-            ctx.out.push_byte(')')
         }
         "panic" => {
             ctx.out.push_str("assert(false)")

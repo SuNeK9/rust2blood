@@ -205,10 +205,10 @@ pub fn lex(src: str) -> Vec<Token> {
                 }
             }
         }
-        // C-strings c"..." / cr"..." / cr#"..."# (Rust 2021+)
+        // C-strings c"..." / cr"..." / cr#"..."# (Rust 2021+/2024)
         if b == 'c' && i + 1 < n && src.byte(i + 1) == '"' {
             let end_pos = lex_quoted(src, i + 1, '"', n)
-            toks.push(Token { kind: .StrLit, start: start.to_u32(), end: end_pos.to_u32() })
+            toks.push(Token { kind: .StrLit, start: (start + 1).to_u32(), end: end_pos.to_u32() })
             i = end_pos
             continue
         }

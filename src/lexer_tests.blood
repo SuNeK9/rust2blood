@@ -56,3 +56,21 @@ test "lex multiline string continuation and escaped byte literals" {
     assert found_bstr
     assert byte_count == 3
 }
+
+test "lex edition 2024 c-strings strip c prefix" {
+    let src = "let a = c\"hello\"; let b = cr\"raw\"; let d = cr#\"a \"b\"\"#;"
+    let toks = lex(src)
+    let str_lits: Vec<str> = []
+    let raw_lits: Vec<str> = []
+    for t in toks {
+        if t.kind is .StrLit {
+            str_lits.push(tok_text(src, t).to_owned())
+        }
+        if t.kind is .RawStrLit {
+            raw_lits.push(tok_text(src, t).to_owned())
+        }
+    }
+    assert str_lits.len() == 1
+    assert str_lits[0] == "\"hello\""
+    assert raw_lits.len() == 2
+}

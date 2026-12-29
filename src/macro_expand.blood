@@ -639,6 +639,7 @@ priv fn me_match_seq(
     move singles: Map<str, str>,
     move reps: Map<str, Vec<str>>,
     move nested_reps: Map<str, Vec<Vec<str>>>,
+    outer_sep: str,
     mut fuel: u32,
 ) -> MatchResult {
     if fuel == 0 {
@@ -697,8 +698,8 @@ priv fn me_match_seq(
                 let iter_singles = me_clone_singles(singles)
                 let iter_inner_reps = Map.new<str, Vec<str>>()
                 let iter_inner_nested = Map.new<str, Vec<Vec<str>>>()
-                let iter_res = me_match_seq(matcher, m_pos + 2, sub_end, input, iter_pos, i_end, move iter_singles, move iter_inner_reps, move iter_inner_nested, mut fuel)
-                if !iter_res.ok || iter_res.i_pos == cur_pos {
+                let iter_res = me_match_seq(matcher, m_pos + 2, sub_end, input, iter_pos, i_end, move iter_singles, move iter_inner_reps, move iter_inner_nested, sep, mut fuel)
+                if !iter_res.ok || iter_res.i_pos <= iter_pos {
                     // Allow trailing separator if present when repetition stops
                     break
                 }
@@ -736,18 +737,24 @@ priv fn me_match_seq(
             if count < min_count {
                 return MatchResult { ok: false, i_pos, singles, reps, nested_reps }
             }
-            return me_match_seq(matcher, after, m_end, input, cur_pos, i_end, move singles, move cur_reps, move cur_nested, mut fuel)
+            return me_match_seq(matcher, after, m_end, input, cur_pos, i_end, move singles, move cur_reps, move cur_nested, outer_sep, mut fuel)
         }
         // Metavariable: `$name:frag`
         if m_pos + 3 < m_end && me_is_ident_tok(matcher[m_pos + 1]) && matcher[m_pos + 2] == ":" && me_is_ident_tok(matcher[m_pos + 3]) {
             let vname = matcher[m_pos + 1]
             let frag = matcher[m_pos + 3]
-            let next_lit = if m_pos + 4 < m_end && matcher[m_pos + 4] != "$" { matcher[m_pos + 4] } else { "" }
+            let next_lit = if m_pos + 4 < m_end && matcher[m_pos + 4] != "$" {
+                matcher[m_pos + 4].clone()
+            } else if m_pos + 4 >= m_end {
+                outer_sep.clone()
+            } else {
+                ""
+            }
             if me_match_frag(frag, input, i_pos, i_end, next_lit) is .Some(next_i) {
                 let captured = me_join_tokens(me_tok_slice(input, i_pos, next_i))
                 let next_singles = me_clone_singles(singles)
                 next_singles.insert(vname.clone(), captured)
-                return me_match_seq(matcher, m_pos + 4, m_end, input, next_i, i_end, move next_singles, move reps, move nested_reps, mut fuel)
+                return me_match_seq(matcher, m_pos + 4, m_end, input, next_i, i_end, move next_singles, move reps, move nested_reps, outer_sep, mut fuel)
             }
             return MatchResult { ok: false, i_pos, singles, reps, nested_reps }
         }
@@ -756,7 +763,7 @@ priv fn me_match_seq(
     if i_pos >= i_end || input[i_pos] != mt {
         return MatchResult { ok: false, i_pos, singles, reps, nested_reps }
     }
-    me_match_seq(matcher, m_pos + 1, m_end, input, i_pos + 1, i_end, move singles, move reps, move nested_reps, mut fuel)
+    me_match_seq(matcher, m_pos + 1, m_end, input, i_pos + 1, i_end, move singles, move reps, move nested_reps, outer_sep, mut fuel)
 }
 
 priv fn me_extract_ignore_var(template: Vec<str>, brace_pos: u64, hi: u64) -> Option<(str, u64)> {
@@ -962,7 +969,7 @@ pub fn expand_macro_call(def: MacroRuleDef, args_src: str) -> Option<str> {
         let reps = Map.new<str, Vec<str>>()
         let nested = Map.new<str, Vec<Vec<str>>>()
         let fuel: u32 = 65536
-        let res = me_match_seq(arm.matcher, 0, arm.matcher.len(), input, 0, input.len(), move singles, move reps, move nested, mut fuel)
+        let res = me_match_seq(arm.matcher, 0, arm.matcher.len(), input, 0, input.len(), move singles, move reps, move nested, "", mut fuel)
         if res.ok && res.i_pos == input.len() {
             let out_toks: Vec<str> = []
             let budget: u64 = 524288
