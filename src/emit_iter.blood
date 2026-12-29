@@ -133,7 +133,7 @@ pub fn try_emit_iter_let_init(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr
     if !found_source || source_expr == NO_ID || stages.is_empty() {
         return false
     }
-    let eff_ty = if !target_ty.is_empty() && target_ty != "_" {
+    let eff_ty = if !target_ty.is_empty() && !has_infer_placeholder(target_ty) {
         target_ty.clone()
     } else if src_kind is .Chars {
         "Vec<u32>"
@@ -407,6 +407,169 @@ priv fn unwrap_result_or_option_inner(ty: str) -> str {
     ""
 }
 
+priv fn unpack_some_pat(ast: Ast, pat_id: u32) -> (bool, u32) {
+    if pat_id == NO_ID || pat_id.to_u64() >= ast.pats.len() {
+        return (false, NO_ID)
+    }
+    if ast.pats[pat_id.to_u64()].kind is .TupleStruct { path, elems } {
+        let p = strip_self_prefix(span_str(ast.src, path))
+        if p == "Some" && elems.len == 1 && elems.start.to_u64() < ast.id_pool.len() {
+            return (true, ast.id_pool[elems.start.to_u64()])
+        }
+    }
+    (false, NO_ID)
+}
+
+priv fn unpack_next_call(ast: Ast, expr_id: u32) -> (u32, str) {
+    let e = unwrap_parens_id(ast, expr_id)
+    if e == NO_ID || e.to_u64() >= ast.exprs.len() {
+        return (NO_ID, "")
+    }
+    if ast.exprs[e.to_u64()].kind is .MethodCall { receiver, method, turbofish: _, args } {
+        let m = span_str(ast.src, method)
+        if (m == "next" || m == "next_back") && args.len == 0 {
+            return (unwrap_parens_id(ast, receiver), m)
+        }
+    }
+    (NO_ID, "")
+}
+
+priv fn same_vec_receiver(ast: Ast, a: u32, b: u32) -> bool {
+    if a == NO_ID || b == NO_ID || a.to_u64() >= ast.exprs.len() || b.to_u64() >= ast.exprs.len() {
+        return false
+    }
+    if ast.exprs[a.to_u64()].kind is .Path { path: pa, turbofish: _ } && ast.exprs[b.to_u64()].kind is .Path { path: pb, turbofish: _ } {
+        return span_str(ast.src, pa) == span_str(ast.src, pb)
+    }
+    false
+}
+
+pub fn try_emit_while_let_vec_iter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat: u32, scrutinee: u32, body: u32) -> bool {
+    if pat == NO_ID || pat.to_u64() >= ast.pats.len() {
+        return false
+    }
+    let sc = unwrap_parens_id(ast, scrutinee)
+    if sc == NO_ID || sc.to_u64() >= ast.exprs.len() {
+        return false
+    }
+    // Two-pointer double-ended form: `while let (Some(c1), Some(c2)) = (v.next(), v.next_back())`
+    if ast.pats[pat.to_u64()].kind is .Tuple { elems: pelems } && ast.exprs[sc.to_u64()].kind is .Tuple { elems: eelems } {
+        if pelems.len == 2 && eelems.len == 2
+            && (pelems.start + 1).to_u64() < ast.id_pool.len()
+            && (eelems.start + 1).to_u64() < ast.id_pool.len() {
+            let (ok1, p1) = unpack_some_pat(ast, ast.id_pool[pelems.start.to_u64()])
+            let (ok2, p2) = unpack_some_pat(ast, ast.id_pool[(pelems.start + 1).to_u64()])
+            let (r1, m1) = unpack_next_call(ast, ast.id_pool[eelems.start.to_u64()])
+            let (r2, m2) = unpack_next_call(ast, ast.id_pool[(eelems.start + 1).to_u64()])
+            let is_front_back = m1 == "next" && m2 == "next_back"
+            let is_back_front = m1 == "next_back" && m2 == "next"
+            if ok1 && ok2 && (is_front_back || is_back_front) && same_vec_receiver(ast, r1, r2) {
+                let lo = ctx.fresh_tmp("itlo")
+                let hi = ctx.fresh_tmp("ithi")
+                let p_front = if is_front_back { p1 } else { p2 }
+                let p_back = if is_front_back { p2 } else { p1 }
+                ctx.out.push_str("{\n")
+                ctx.indent += 1
+                ctx.push_line("let ${lo}: u64 = 0")
+                ctx.write_indent()
+                ctx.out.push_str("let ${hi}: u64 = ")
+                emit_expr(mut ctx, ast, sema, r1)
+                ctx.out.push_str(".len()\n")
+                ctx.push_line("while ${lo} + 1 < ${hi} {")
+                ctx.indent += 1
+                ctx.push_line("${hi} -= 1")
+                ctx.write_indent()
+                ctx.out.push_str("let ")
+                emit_pat(mut ctx, ast, sema, p_front)
+                ctx.out.push_str(" = ")
+                emit_expr(mut ctx, ast, sema, r1)
+                ctx.out.push_str("[${lo}]\n")
+                ctx.write_indent()
+                ctx.out.push_str("let ")
+                emit_pat(mut ctx, ast, sema, p_back)
+                ctx.out.push_str(" = ")
+                emit_expr(mut ctx, ast, sema, r1)
+                ctx.out.push_str("[${hi}]\n")
+                ctx.push_line("${lo} += 1")
+                let pbinds: Vec<str> = []
+                collect_pat_bindings(ast, pat, mut pbinds)
+                let saved_locals = if pbinds.len() > 0 { clone_locals_map(ctx.locals) } else { Map.new<str, str>() }
+                if pbinds.len() > 0 { insert_pat_locals(mut ctx, pbinds) }
+                emit_block_contents(mut ctx, ast, sema, body)
+                if pbinds.len() > 0 { ctx.locals = saved_locals }
+                ctx.indent -= 1
+                ctx.push_line("}")
+                ctx.indent -= 1
+                ctx.write_indent()
+                ctx.out.push_byte('}')
+                return true
+            }
+        }
+    }
+    // Single-ended form: `while let Some(x) = v.next()` / `v.next_back()`
+    let (ok, inner_pat) = unpack_some_pat(ast, pat)
+    let (recv, m) = unpack_next_call(ast, sc)
+    if ok && recv != NO_ID && (m == "next" || m == "next_back") {
+        let is_vec_local = false
+        if recv.to_u64() < ast.exprs.len() && ast.exprs[recv.to_u64()].kind is .Path { path: rp, turbofish: _ } {
+            let rname = span_str(ast.src, rp)
+            if ctx.locals.get_view(rname) is .Some(lty) {
+                if lty.starts_with("Vec<") || lty.starts_with("[") {
+                    is_vec_local = true
+                }
+            }
+        }
+        if !is_vec_local {
+            return false
+        }
+        let idx = ctx.fresh_tmp("iti")
+        ctx.out.push_str("{\n")
+        ctx.indent += 1
+        if m == "next" {
+            ctx.push_line("let ${idx}: u64 = 0")
+            ctx.write_indent()
+            ctx.out.push_str("while ${idx} < ")
+            emit_expr(mut ctx, ast, sema, recv)
+            ctx.out.push_str(".len() {\n")
+            ctx.indent += 1
+            ctx.write_indent()
+            ctx.out.push_str("let ")
+            emit_pat(mut ctx, ast, sema, inner_pat)
+            ctx.out.push_str(" = ")
+            emit_expr(mut ctx, ast, sema, recv)
+            ctx.out.push_str("[${idx}]\n")
+            ctx.push_line("${idx} += 1")
+        } else {
+            ctx.write_indent()
+            ctx.out.push_str("let ${idx}: u64 = ")
+            emit_expr(mut ctx, ast, sema, recv)
+            ctx.out.push_str(".len()\n")
+            ctx.push_line("while ${idx} > 0 {")
+            ctx.indent += 1
+            ctx.push_line("${idx} -= 1")
+            ctx.write_indent()
+            ctx.out.push_str("let ")
+            emit_pat(mut ctx, ast, sema, inner_pat)
+            ctx.out.push_str(" = ")
+            emit_expr(mut ctx, ast, sema, recv)
+            ctx.out.push_str("[${idx}]\n")
+        }
+        let pbinds: Vec<str> = []
+        collect_pat_bindings(ast, pat, mut pbinds)
+        let saved_locals = if pbinds.len() > 0 { clone_locals_map(ctx.locals) } else { Map.new<str, str>() }
+        if pbinds.len() > 0 { insert_pat_locals(mut ctx, pbinds) }
+        emit_block_contents(mut ctx, ast, sema, body)
+        if pbinds.len() > 0 { ctx.locals = saved_locals }
+        ctx.indent -= 1
+        ctx.push_line("}")
+        ctx.indent -= 1
+        ctx.write_indent()
+        ctx.out.push_byte('}')
+        return true
+    }
+    false
+}
+
 priv fn is_iter_terminal(m: str) -> bool {
     match m {
         "sum" | "product" | "count" | "fold" | "try_fold" | "any" | "all" | "find" | "position" | "min" | "max" | "nth" | "last" | "collect" | "for_each" => true
@@ -632,11 +795,32 @@ pub fn try_emit_for_step_by(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat: u
     true
 }
 
+priv fn has_infer_placeholder(ty: str) -> bool {
+    let t = ty.trim()
+    if t.is_empty() || t == "_" {
+        return true
+    }
+    let n = t.len()
+    for i in 0..n {
+        if t.byte(i) == '_' {
+            let prev_ident = i > 0 && is_ident_byte(t.byte(i - 1))
+            let next_ident = i + 1 < n && is_ident_byte(t.byte(i + 1))
+            if !prev_ident && !next_ident {
+                return true
+            }
+        }
+    }
+    false
+}
+
 priv fn vec_elem_ty(ty: str) -> str {
     let t = ty.trim()
     if t.starts_with("Vec<") && t.ends_with(">") && t.len() > 5 {
         let inner: view str = t[4..(t.len() - 1)]
-        return inner.to_owned().trim()
+        let s = inner.to_owned().trim()
+        if !has_infer_placeholder(s) {
+            return s
+        }
     }
     ""
 }
@@ -940,19 +1124,19 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
 
     let collect_ty = ""
     if chain.terminal == "collect" {
-        if !chain.target_ty.is_empty() && chain.target_ty != "_" {
+        if !chain.target_ty.is_empty() && !has_infer_placeholder(chain.target_ty) {
             collect_ty = chain.target_ty.clone()
         } else if chain.term_turbofish.len == 1 && chain.term_turbofish.start.to_u64() < ast.id_pool.len() {
             let tid = ast.id_pool[chain.term_turbofish.start.to_u64()]
             let mapped = map_rust_type(ast, sema, tid)
-            if !mapped.is_empty() && mapped != "_" {
+            if !mapped.is_empty() && !has_infer_placeholder(mapped) {
                 collect_ty = mapped
             }
-        } else if ctx.current_fn_ret.starts_with("Vec<") || ctx.current_fn_ret == "str" || ctx.current_fn_ret.starts_with("Set<") {
+        } else if (ctx.current_fn_ret.starts_with("Vec<") || ctx.current_fn_ret == "str" || ctx.current_fn_ret.starts_with("Set<")) && !has_infer_placeholder(ctx.current_fn_ret) {
             collect_ty = ctx.current_fn_ret.clone()
         } else {
             let inner = unwrap_result_or_option_inner(ctx.current_fn_ret)
-            if inner.starts_with("Vec<") || inner.starts_with("Set<") || (inner == "str" && (source_is_chars || source_is_bytes)) {
+            if !has_infer_placeholder(inner) && (inner.starts_with("Vec<") || inner.starts_with("Set<") || (inner == "str" && (source_is_chars || source_is_bytes))) {
                 collect_ty = inner
             }
         }
@@ -974,7 +1158,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
     if (chain.terminal == "sum" || chain.terminal == "product") && chain.term_turbofish.len == 1 && chain.term_turbofish.start.to_u64() < ast.id_pool.len() {
         let tid = ast.id_pool[chain.term_turbofish.start.to_u64()]
         let mapped = map_rust_type(ast, sema, tid)
-        if !mapped.is_empty() && mapped != "_" {
+        if !mapped.is_empty() && !has_infer_placeholder(mapped) {
             acc_ty = mapped
         }
     }
@@ -1159,11 +1343,16 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                 "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "f32" | "f64" => ": Vec<${ctx.current_fn_ret}>"
                 _ => ""
             }
-        } else if !collect_elem_ty.is_empty() {
+        } else if !collect_elem_ty.is_empty() && !has_infer_placeholder(collect_elem_ty) {
             ": Vec<${collect_elem_ty}>"
         } else if ctx.current_fn_ret.starts_with("Option<") && ctx.current_fn_ret.ends_with(">") && ctx.current_fn_ret.len() > 8 {
             let inner: view str = ctx.current_fn_ret[7..(ctx.current_fn_ret.len() - 1)]
-            ": Vec<${inner.to_owned().trim()}>"
+            let is_s = inner.to_owned().trim()
+            if !has_infer_placeholder(is_s) {
+                ": Vec<${is_s}>"
+            } else {
+                ""
+            }
         } else {
             ""
         }
@@ -2597,4 +2786,34 @@ test "iter wave4a fnv repeat range elem typing caesar result str and let init e2
     provide { std.sys.Host } {
         check_iter_e2e("wave4a_fnv_caesar", src) catch { std.sys.IoError { .. } => assert(false) }
     }
+}
+
+test "iter wave5b infer placeholder omission and two-pointer while let vec iter" {
+    // Never emit Vec<_> or Option<_>
+    let src = """
+    pub fn collect_infer(xs: &[u8]) -> Vec<u8> {
+        let ys: Vec<_> = xs.iter().copied().collect();
+        ys
+    }
+    """
+    let out = transpile_source(src, iter_test_opts())
+    assert(!out.code.contains("Vec<_>"))
+    assert(!out.code.contains("Option<_>"))
+    // Direct test of try_emit_while_let_vec_iter for double-ended palindrome loop
+    let wl_ast = parse_rust("fn p(chars: &[u32]) -> bool { while let (Some(c1), Some(c2)) = (chars.next(), chars.next_back()) { if c1 != c2 { return false; } } true }")
+    let wl_sema = analyze_ast(wl_ast)
+    let wl_ctx = EmitCtx.new(iter_test_opts())
+    let lowered = false
+    for ei in 0..wl_ast.exprs.len() {
+        if wl_ast.exprs[ei].kind is .WhileLet { label: _, pat, scrutinee, body } {
+            lowered = try_emit_while_let_vec_iter(mut wl_ctx, wl_ast, wl_sema, pat, scrutinee, body)
+        }
+    }
+    let wl_code = wl_ctx.out.to_str() catch { std.Malformed => { assert(false); "" } }
+    assert(lowered)
+    assert(wl_code.contains("+ 1 <"))
+    assert(wl_code.contains("let c1 = chars["))
+    assert(wl_code.contains("let c2 = chars["))
+    assert(!wl_code.contains(".next()"))
+    assert(!wl_code.contains(".next_back()"))
 }
