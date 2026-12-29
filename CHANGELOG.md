@@ -2,6 +2,34 @@
 
 All notable changes to `rust2blood` are documented in this file.
 
+## [v0.1.10] - 2026-12-29
+
+### Added & Hardened
+- **227 commits since `v0.1.9`, closing issues `#32–#37`:**
+  - `#32`: Parenthesized `??` when lowering `.unwrap_or()` inside binary expressions.
+  - `#33`: Iterator chain fusion with `.copied()` and `.cloned()`.
+  - `#34`: `str.bytes().map(u32::from).sum()` lowering without `for _ in s` / `u32.r#from(...)`.
+  - `#35`: Preserved integer local types and literal suffixes for Blood `0.0.26` inference.
+  - `#36`: Const paths in `match` or-patterns no longer emitted as enum variant checks (`is .CONST`).
+  - `#37`: Workspace mode preserves `use ... as alias;` imports, accepts single-crate `Cargo.toml`, and runs `--verify`.
+- **Universal C-ABI bridge & live `--verify` across all 6 hosts (Blood, C, Rust, Python, Go, Node-API/`.d.ts`):**
+  - Tagged payload enums (all 3 Rust variant forms: unit, tuple, and struct variants) via flat `u32` tag + distinct typed scalar slots (`<= 8` payload slots, zero bit-cast/UB), covering by-value, `&T`, `&mut T` (zeroed-slot writeback), `Option<T>` param/return, `Result<T, E>` return, `Result<T, TaggedEnum>` structured error ADTs, inherent `impl TaggedEnum` methods, and SoA `&[T]`/`Vec<T>`/`&mut [T]`/`Vec<T>` returns.
+  - Flat/tuple/1-level-nested structs, SoA struct slices/`Vec`/`&mut`/fixed arrays/`Option`, unit enums, inherent `impl` methods, bare `()` unit returns, and `Result<...|(), E>`.
+  - Packed UTF-8 `&[&str]`/`&[String]`/`Vec<&str>`/`Vec<String>` params and `Vec<String>`/`Option<Vec<String>>`/`Result<Vec<String>, E>` returns, `Option<&[&str|String]>`/`Option<Vec<&str|String>>`, and `&mut Vec<String>`.
+  - Numeric & string `HashMap`/`BTreeMap` (including `Map<String, String>`) and `HashSet`/`BTreeSet` params and returns (sorted on return).
+- **Iterators, `CustomIter`, macros & formatting (`Rust 2021/2024`, `1.87+/1.88+`):**
+  - `map.iter_mut()` / `values_mut()`, `map_windows`, `Vec::extract_if` (1-arg & 2-arg), `map.extract_if` / `set.extract_if`, `str::split_inclusive` (`.rev()`), closure `slice.split_inclusive.rev()`, `array_chunks::remainder()`, `str::encode_utf16()` (with surrogate pairs), `Iterator::try_find`, `slice.chunk_by_mut`, `rchunks_mut`, `rchunks_exact_mut`, 3-way nested `.zip()`, and `CustomIter.enumerate().rev()`.
+  - Qualified macros (`alloc::vec!`, `alloc::format!`, `std::format!`, `core::write!`, `core::writeln!`, `std::print!`/`println!`/`eprint!`/`eprintln!`), aligned alternate-form hex/bin/oct (`{:#>10x}`), scientific notation width/alignment/sign (`{:>12.2e}`, `{:+10.2E}`), `{:02x?}`/`{:02X?}` byte-slice debug hex, Rust 2021 inline captured vars, and `macro_rules!` generating `impl` methods.
+- **Workspace & Cargo support:**
+  - `--lib`, `--features` / `--no-default-features`, `--test`, `--no-tests` (`#[cfg(test)]` / `#[cfg(all(test, ...))]` stripping via `ws_eval_cfg_expr`), dev-dep stripping, recursive `#[cfg]`, `cfg_if!`, `no_std`, and cross-file metadata.
+- **Real-world crate transpilation & emission (`0ce203a`):**
+  - Assoc-type primitive trait impls, supertrait path stripping, `Iter<T>` field writeback, `as Self` casts, `get_unchecked(offset..)` range lowering, and `u128::from` same-type elision — flipping `subtle`, `base32`, `percent_encoding`, and `dtolnay/itoa` (`13/24` `--no-tests`).
+- **Verified `v0.1.10` release gate (`0ce203a`, `rust2blood 0.1.10 (pure Blood v0.0.26)`, `8.7M` binary):**
+  - **Repository gates:** `blood check --all-errors`: `ok: check`; `blood lint`: `0` errors (`822` warnings, `56` advice); `blood test --all-reaching`: **`435/435` PASS** (`334` executed, `101` cached, `0` failed, `0` skipped, `0` refused); `blood build --release`: `ok: built`.
+  - **End-to-end suites (vs `917aca9` baseline):** Suite A **`11/11`** check (was `4/11`) + **`11/11` `--verify` vs `rustc`** (was `6/11`); Suite B **`10/10`** (was `2/10`); Suite C **`19/36` FULL / `20/36` `--no-tests`** (`9.5×` baseline `2/36`).
+  - **24 GitHub crates:** `24/24` translate (`ws_rc=0`); **`9/24` FULL `blood check`**, **`13/24` `--no-tests` (`54.2%`)**, **`45/45` live native crate tests PASS (`0` fail)**.
+  - **Known literal caveats:** `dtolnay/itoa` has `1` blocked stub (`div_rem_1e16` u128), unsigned live parity passes (`0/42/255u8`, `99u32`, `987654321u64`, `std.u64.MAX`), while signed `i*_write` subslice writeback and `Buffer.format` `I::MAX_STR_LEN` remain follow-ups. `sha1-smol` passes `4/4` 20/20B SHA-1 vectors vs `hashlib.sha1`, while `Digest.from_str` roundtrip still fails at runtime.
+
 ## [v0.1.9] - 2026-12-28
 
 ### Added & Hardened
