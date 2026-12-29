@@ -4270,3 +4270,48 @@ test "emit and e2e blood check wave 5a bool cast ops bounds is_alnum map_err pat
         check_emitted_pkg("wave5a_bool_cast_ops_map_err_copy", src)?
     }
 }
+
+test "emit and e2e blood check wave 6a endian bytes try_into bitnot bool from range copy and io bounds" {
+    let src = """
+    use std::io::Write;
+    use std::ops::Add;
+    use std::iter::FromIterator;
+
+    pub fn load_word(bytes: &[u8], i: usize) -> u64 {
+        u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap())
+    }
+
+    pub fn write_word(ring: &mut [u8], w: usize, x: u64) {
+        let bs = x.to_ne_bytes();
+        ring[8 * w..8 * w + 8].copy_from_slice(&bs);
+    }
+
+    pub fn bit_inv(prev: u32) -> u32 {
+        !prev
+    }
+
+    pub fn cost_eq(a: u8, b: u8) -> usize {
+        usize::from(a != b)
+    }
+
+    pub fn split_half(buf: &[u8]) -> (&[u8], &[u8]) {
+        buf.split_at(buf.len() / 2)
+    }
+
+    pub fn add_out<T: Add<Output = T> + Copy>(x: T) -> T { x }
+    pub fn write_pass<W: Write>(w: W) -> W { w }
+    pub fn collect_pass<T: FromIterator<char>>(x: T) -> T { x }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("std.bytes.load_u64_le(bytes[i..i + 8], 0)")
+    assert out.code.contains("~prev")
+    assert out.code.contains("ring[(8 * w) + _ci_")
+    assert !out.code.contains("io.Write")
+    assert !out.code.contains("FromIterator")
+    assert !out.code.contains(": Add")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave6a_endian_bitnot_copy_io_bounds", src)?
+    }
+}

@@ -132,6 +132,7 @@ pub struct EmitCtx {
     pub local_consts: Set<str>
     pub inferred_local_types: Map<str, str>
     pub borrowed_noncopy_params: Set<str>
+    pub in_test_fn: bool
     pub opts: TranspileOptions
 }
 
@@ -488,6 +489,7 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         local_consts: Set.new<str>()
         inferred_local_types: Map.new<str, str>()
         borrowed_noncopy_params: Set.new<str>()
+        in_test_fn: false
         opts: TranspileOptions {
             namespace_name: opts.namespace_name.clone()
             emit_tests: opts.emit_tests
@@ -556,6 +558,7 @@ pub fn EmitCtx.reset_for_file(mut ctx: EmitCtx) {
     ctx.local_consts.clear()
     ctx.inferred_local_types.clear()
     ctx.borrowed_noncopy_params.clear()
+    ctx.in_test_fn = false
     if ctx.dirty_local_mods {
         let s = Set.new<str>()
         for lm in ctx.base_local_mod_set.items() { let _ = s.insert(lm.clone()) }
@@ -1563,7 +1566,10 @@ priv fn strip_assoc_in_bound(raw: str) -> str {
     raw.clone()
 }
 
-priv fn is_rust_only_std_bound(t: str) -> bool {
+priv fn is_rust_only_std_bound(raw_t: str) -> bool {
+    let lt = raw_t.find("<") catch { NotFound => raw_t.len() }
+    let t_v: view str = raw_t[0..lt]
+    let t = t_v.trim()
     if t == "Send" || t == "Sync" || t == "Sized" || t == "?Sized" || t == "Unpin"
         || t == "RefUnwindSafe" || t == "UnwindSafe" || t == "Any" || t == "DerefMut"
         || t == "IntoIterator" || t == "Iterator" || t == "Debug" || t == "Display"
@@ -1579,6 +1585,11 @@ priv fn is_rust_only_std_bound(t: str) -> bool {
         || t == "ops::Add" || t == "ops::Sub" || t == "ops::Mul" || t == "ops::Div"
         || t == "std::ops::Add" || t == "std::ops::Sub" || t == "std::ops::Mul" || t == "std::ops::Div"
         || t == "core::ops::Add" || t == "core::ops::Sub" || t == "core::ops::Mul" || t == "core::ops::Div"
+        || t == "io::Write" || t == "io.Write" || t == "std::io::Write" || t == "std.io.Write"
+        || t == "io::Read" || t == "io.Read" || t == "std::io::Read" || t == "std.io.Read"
+        || t == "io::BufRead" || t == "io.BufRead" || t == "std::io::BufRead" || t == "std.io.BufRead" || t == "BufRead"
+        || t == "iter::FromIterator" || t == "iter.FromIterator" || t == "std::iter::FromIterator" || t == "core::iter::FromIterator"
+        || t == "Borrow" || t == "std::borrow::Borrow" || t == "core::borrow::Borrow"
         || t == "fmt::Display" || t == "fmt::Debug" || t == "fmt::Write"
         || t == "std::fmt::Display" || t == "std::fmt::Debug" || t == "std::fmt::Write"
         || t == "core::fmt::Display" || t == "core::fmt::Debug" || t == "core::fmt::Write"
@@ -3490,6 +3501,8 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     let saved_local_fn_renames = std.mem.replace(mut ctx.local_fn_renames, Map.new<str, str>())
     let saved_inferred_locals = std.mem.replace(mut ctx.inferred_local_types, Map.new<str, str>())
     let saved_borrowed_nc = std.mem.replace(mut ctx.borrowed_noncopy_params, Set.new<str>())
+    let saved_in_test_fn = ctx.in_test_fn
+    ctx.in_test_fn = fn_d.derives.is_test
     ctx.current_fn_name = raw_name.clone()
     let saved_self_ident = ctx.self_ident.clone()
     let has_val_param = false
@@ -3680,6 +3693,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
         ctx.local_fn_renames = saved_local_fn_renames
         ctx.inferred_local_types = saved_inferred_locals
         ctx.borrowed_noncopy_params = saved_borrowed_nc
+        ctx.in_test_fn = saved_in_test_fn
         ctx.self_ident = saved_self_ident
         return rep
     }
@@ -3840,6 +3854,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     ctx.local_fn_renames = saved_local_fn_renames
     ctx.inferred_local_types = saved_inferred_locals
     ctx.borrowed_noncopy_params = saved_borrowed_nc
+    ctx.in_test_fn = saved_in_test_fn
     ctx.self_ident = saved_self_ident
     FnReport {
         rust_name: raw_name
