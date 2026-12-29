@@ -1126,6 +1126,8 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
     let skip_expr = NO_ID
     let has_chain = false
     let chain_others: Vec<u32> = []
+    let has_zip = false
+    let zip_others: Vec<u32> = []
     let src_kind: IterSrcKind = .Normal
     let src_expr = NO_ID
     let matched_any = false
@@ -1144,6 +1146,12 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
             } else if m == "chain" && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
                 has_chain = true
                 chain_others.push(ast.id_pool[args.start.to_u64()])
+                matched_any = true
+                cur = receiver
+                continue
+            } else if m == "zip" && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                has_zip = true
+                zip_others.push(ast.id_pool[args.start.to_u64()])
                 matched_any = true
                 cur = receiver
                 continue
@@ -1242,9 +1250,9 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
     if !matched_any || src_expr == NO_ID {
         return false
     }
-    // Only intercept when we actually transform the source or add enumerate/rev/take/skip/chain
-    let needs_special = has_enum || has_rev || has_take || has_skip || has_chain || !(src_kind is .Normal)
-    if !needs_special {
+    // Only intercept when we actually transform the source or add enumerate/rev/take/skip/chain/zip
+    let needs_special = has_enum || has_rev || has_take || has_skip || has_chain || has_zip || !(src_kind is .Normal)
+    if !needs_special || (has_zip && has_rev) || (has_zip && has_chain) {
         return false
     }
 
@@ -1254,7 +1262,7 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
     let taken_var = ctx.fresh_tmp("ftake")
     let src_unwrap = unwrap_parens_id(ast, src_expr)
     let src_is_range = (src_kind is .Normal) && src_unwrap != NO_ID && src_unwrap.to_u64() < ast.exprs.len() && ast.exprs[src_unwrap.to_u64()].kind is .Range { .. }
-    let wrap_block = has_enum || has_rev || has_take || has_skip || has_chain || src_is_range || (src_kind is .Chunks { .. }) || (src_kind is .Windows { .. }) || (src_kind is .CharIndices) || (src_kind is .SplitWhitespace)
+    let wrap_block = has_enum || has_rev || has_take || has_skip || has_chain || has_zip || src_is_range || (src_kind is .Chunks { .. }) || (src_kind is .Windows { .. }) || (src_kind is .CharIndices) || (src_kind is .SplitWhitespace)
     if wrap_block {
         ctx.out.push_str("{\n")
         ctx.indent += 1
@@ -1267,6 +1275,77 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
     }
     if has_take {
         ctx.push_line("let ${taken_var}: u64 = 0")
+    }
+
+    let fzip_vars: Vec<str> = []
+    let fzip_idx_vars: Vec<str> = []
+    let fzip_end_vars: Vec<str> = []
+    let fzip_is_range: Vec<bool> = []
+    let fzip_is_incl: Vec<bool> = []
+    if has_zip {
+        let zi = zip_others.len()
+        while zi > 0 {
+            zi -= 1
+            let other = zip_others[zi]
+            let zv = ctx.fresh_tmp("fzsrc")
+            let ziv = ctx.fresh_tmp("fzidx")
+            let zev = ctx.fresh_tmp("fzend")
+            let o_id = unwrap_parens_id(ast, other)
+            if o_id != NO_ID && o_id.to_u64() < ast.exprs.len() && ast.exprs[o_id.to_u64()].kind is .Range { lo, hi, inclusive } {
+                ctx.write_indent()
+                ctx.out.push_str("let ${ziv} = ")
+                if lo != NO_ID { emit_expr(mut ctx, ast, sema, lo) } else { ctx.out.push_byte('0') }
+                ctx.out.push_byte('\n')
+                ctx.write_indent()
+                ctx.out.push_str("let ${zev} = ")
+                if hi != NO_ID { emit_expr(mut ctx, ast, sema, hi) } else { ctx.out.push_byte('0') }
+                ctx.out.push_byte('\n')
+                fzip_vars.push(zv)
+                fzip_idx_vars.push(ziv)
+                fzip_end_vars.push(zev)
+                fzip_is_range.push(true)
+                fzip_is_incl.push(inclusive)
+            } else {
+                let is_other_chars = false
+                let is_other_bytes = false
+                let recv_id = NO_ID
+                if o_id != NO_ID && o_id.to_u64() < ast.exprs.len() {
+                    if ast.exprs[o_id.to_u64()].kind is .MethodCall { receiver: cr, method: cm, turbofish: _, args: ca } {
+                        let mname = span_str(ast.src, cm)
+                        if mname == "chars" && ca.len == 0 {
+                            is_other_chars = true
+                            recv_id = cr
+                        } else if mname == "bytes" && ca.len == 0 {
+                            is_other_bytes = true
+                            recv_id = cr
+                        }
+                    }
+                }
+                if is_other_chars {
+                    ctx.push_line("let ${zv}: Vec<u32> = []")
+                    ctx.write_indent()
+                    ctx.out.push_str("for _fzch in ")
+                    emit_expr(mut ctx, ast, sema, recv_id)
+                    ctx.out.push_str(".chars() { let _fzchv: u32 = _fzch; ${zv}.push(_fzchv) }\n")
+                } else if is_other_bytes {
+                    ctx.write_indent()
+                    ctx.out.push_str("let ${zv} = std.bytes.of_str(")
+                    emit_expr(mut ctx, ast, sema, recv_id)
+                    ctx.out.push_str(")\n")
+                } else {
+                    ctx.write_indent()
+                    ctx.out.push_str("let ${zv} = ")
+                    emit_iter_source_expr(mut ctx, ast, sema, other)
+                    ctx.out.push_byte('\n')
+                }
+                ctx.push_line("let ${ziv}: u64 = 0")
+                fzip_vars.push(zv)
+                fzip_idx_vars.push(ziv)
+                fzip_end_vars.push(zev)
+                fzip_is_range.push(false)
+                fzip_is_incl.push(false)
+            }
+        }
     }
 
     if has_chain {
@@ -1496,6 +1575,26 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
     }
     }
 
+    if has_zip {
+        for zi in 0..fzip_vars.len() {
+            let zv = fzip_vars[zi]
+            let ziv = fzip_idx_vars[zi]
+            let zev = fzip_end_vars[zi]
+            let znext = ctx.fresh_tmp("fz")
+            if fzip_is_range[zi] {
+                let cmp = if fzip_is_incl[zi] { "<=" } else { "<" }
+                ctx.push_line("if !(${ziv} ${cmp} ${zev}) { break }")
+                ctx.push_line("let ${znext} = (${elem}, ${ziv})")
+                ctx.push_line("${ziv} += 1")
+            } else {
+                ctx.push_line("if ${ziv} >= ${zv}.len() { break }")
+                ctx.push_line("let ${znext} = (${elem}, ${zv}[${ziv}])")
+                ctx.push_line("${ziv} += 1")
+            }
+            elem = znext
+        }
+    }
+
     if has_skip {
         ctx.write_indent()
         ctx.out.push_str("if ${skip_var} < ")
@@ -1526,7 +1625,20 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
     let pbinds: Vec<str> = []
     collect_pat_bindings(ast, pat, mut pbinds)
     let saved_locals = if pbinds.len() > 0 { clone_locals_map(ctx.locals) } else { Map.new<str, str>() }
-    if pbinds.len() > 0 { insert_pat_locals(mut ctx, pbinds) }
+    if pbinds.len() > 0 {
+        insert_pat_locals(mut ctx, pbinds)
+        if has_enum && pat != NO_ID && pat.to_u64() < ast.pats.len() {
+            if ast.pats[pat.to_u64()].kind is .Tuple { elems } && elems.len == 2 && elems.start.to_u64() < ast.id_pool.len() {
+                let first_pat = ast.id_pool[elems.start.to_u64()]
+                if first_pat != NO_ID && first_pat.to_u64() < ast.pats.len() {
+                    if ast.pats[first_pat.to_u64()].kind is .Ident { name, is_mut: _, is_ref: _, subpat: _ } {
+                        let idx_name = escape_blood_ident(span_str(ast.src, name))
+                        ctx.locals.insert(idx_name, "u64")
+                    }
+                }
+            }
+        }
+    }
     emit_block_contents(mut ctx, ast, sema, body)
     if pbinds.len() > 0 { ctx.locals = saved_locals }
     ctx.indent -= 1
@@ -4318,5 +4430,50 @@ test "iter wave16a for chain stored range array slice rev enumerate e2e" {
     assert(!out.code.contains(".chain("))
     provide { std.sys.Host } {
         check_iter_e2e("wave16a_for_chain", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave18b for zip enum nested tuple matches guard concat const e2e" {
+    let src = """
+    const TAG: &str = concat!("hi", r#"_raw"#, "_", stringify!(foo::bar));
+    const IS_UNIX: bool = cfg!(unix);
+
+    pub fn sum_zip_enum(xs: &[i64], ys: &[i64]) -> i64 {
+        let mut s = 0i64;
+        for (i, (a, b)) in xs.iter().zip(ys.iter()).enumerate() {
+            s += i as i64 + a * b;
+        }
+        s
+    }
+
+    pub fn sum_zip_triple(xs: &[i64], ys: &[i64], zs: &[i64]) -> i64 {
+        let mut s = 0i64;
+        for ((a, b), c) in xs.iter().zip(ys.iter()).zip(zs.iter()) {
+            s += a + b + c;
+        }
+        s
+    }
+
+    pub fn sum_zip_chars_range(s: &str) -> u64 {
+        let mut acc = 0u64;
+        for (i, (c, j)) in s.chars().zip(0u64..10).enumerate() {
+            acc += i as u64 + c as u64 + j;
+        }
+        acc
+    }
+
+    pub fn check_matches_guards(x: i32, opt: Option<i32>) -> bool {
+        let a = matches!(x, v @ 1..=10 | 20..=30 if v % 2 == 0);
+        let b = matches!(opt, Some(v) if(v > 0));
+        let _ = (TAG, IS_UNIX);
+        a && b
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(!out.code.contains(".zip("))
+    assert(out.code.contains("hi_raw_foo::bar"))
+    assert(out.code.contains("const IS_UNIX: bool = true"))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave18b_zip_enum_matches_concat", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }
