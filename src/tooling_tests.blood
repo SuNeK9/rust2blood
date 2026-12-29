@@ -2222,3 +2222,32 @@ test "e2e wave 14c bridge verify Option usize u64 bool Result u64 i64 str and St
         assert rc == 0
     }
 }
+
+test "e2e wave 15c bridge verify Vec u8 i32 i64 u64 usize return" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave15c_vec_verify"
+        let src_path = "${base}/vec_abi.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        pub fn vec_bytes(xs: &[u8]) -> Vec<u8> {
+            xs.to_vec()
+        }
+        pub fn vec_i32(n: i32) -> Vec<i32> {
+            vec![n, n + 1, n * 2]
+        }
+        pub fn vec_i64(n: i64) -> Vec<i64> {
+            vec![n, -n]
+        }
+        pub fn vec_u64(n: u64) -> Vec<u64> {
+            vec![0, n, n + 10]
+        }
+        pub fn vec_usize(s: &str) -> Vec<usize> {
+            vec![s.len(), s.chars().count()]
+        }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir, "--verify", "--count", "6", "--namespace", "vecabi"])
+        assert rc == 0
+    }
+}

@@ -178,6 +178,19 @@ priv fn verify_result_suffixes(result_ty: str) -> (str, str) {
     if result_ty == "str" {
         return (".to_string()", "")
     }
+    if is_abi_vec_return(result_ty) {
+        let inner = abi_vec_inner(result_ty)
+        if inner.starts_with("f") {
+            return (".into_iter().map(|v| v.to_bits()).collect::<Vec<_>>()", ".into_iter().map(|v| v.to_bits()).collect::<Vec<_>>()")
+        }
+        if inner == "u64" {
+            return (".into_iter().map(|v| v as u64).collect::<Vec<_>>()", "")
+        }
+        if inner == "i64" {
+            return (".into_iter().map(|v| v as i64).collect::<Vec<_>>()", "")
+        }
+        return ("", "")
+    }
     if is_abi_option(result_ty) {
         let inner = abi_option_inner(result_ty)
         if inner.starts_with("f") {
