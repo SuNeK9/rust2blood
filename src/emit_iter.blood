@@ -1465,6 +1465,10 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
         }
         if matched_any {
             src_expr = cur
+        } else if expr_map_kind(ast, sema, ctx.locals, cur) != 0 {
+            src_kind = .MapEntries
+            src_expr = cur
+            matched_any = true
         }
         break
     }
@@ -5122,5 +5126,39 @@ test "iter wave26c rfold tuple closure binder typing e2e" {
     assert(!out.code.contains("std.u64.checked_add("))
     provide { std.sys.Host } {
         check_iter_e2e("wave26c_rfold_tuple_binder_ty", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave28c bare map for loop and assert_lt_le_gt_ge macros e2e" {
+    let src = """
+    use std::collections::HashMap;
+
+    pub fn sum_bare_map(m: &HashMap<u64, i64>) -> i64 {
+        let mut s = 0i64;
+        for (k, v) in m {
+            if k > 0 {
+                s += v;
+            }
+        }
+        s
+    }
+
+    pub fn check_bounds(a: i64, b: i64) {
+        assert_lt!(a, b);
+        assert_le!(a, b);
+        assert_gt!(b, a);
+        assert_ge!(b, a);
+        debug_assert_lt!(a, b);
+        debug_assert_le!(a, b);
+        debug_assert_gt!(b, a);
+        debug_assert_ge!(b, a);
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(out.code.contains(".entries()"))
+    assert(!out.code.contains("unsupported macro: assert_lt!"))
+    assert(!out.code.contains("unsupported macro: assert_gt!"))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave28c_bare_map_assert_cmp", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }

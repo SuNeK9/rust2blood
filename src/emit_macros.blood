@@ -139,6 +139,10 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
         "assert" | "debug_assert" => emit_assert_macro(mut ctx, ast, sema, args)
         "assert_eq" | "debug_assert_eq" => emit_assert_cmp_macro(mut ctx, ast, sema, args, "!=")
         "assert_ne" | "debug_assert_ne" => emit_assert_cmp_macro(mut ctx, ast, sema, args, "==")
+        "assert_lt" | "debug_assert_lt" => emit_assert_cmp_macro(mut ctx, ast, sema, args, ">=")
+        "assert_le" | "debug_assert_le" => emit_assert_cmp_macro(mut ctx, ast, sema, args, ">")
+        "assert_gt" | "debug_assert_gt" => emit_assert_cmp_macro(mut ctx, ast, sema, args, "<=")
+        "assert_ge" | "debug_assert_ge" => emit_assert_cmp_macro(mut ctx, ast, sema, args, "<")
         "unimplemented" => {
             ctx.out.push_str("assert(false)")
         }
