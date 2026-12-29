@@ -5187,3 +5187,45 @@ test "emit and e2e blood check wave 26a checked_add unwrap mut vec return clone 
         check_emitted_pkg("wave26a_checked_unwrap_vec_clone_raw_parts", src)?
     }
 }
+
+test "emit and e2e blood check wave 27a tuple or parens default let infer swap_bytes rotate_left wrapping cast" {
+    let src = """
+    const K_A: u16 = 1;
+    const K_B: u16 = 2;
+
+    pub fn or_prec(a: u16, c: char) -> bool {
+        match (a, c) {
+            (K_A | K_B, 'x') => true,
+            _ => false,
+        }
+    }
+
+    pub fn def_u64(flag: bool, x: u64) -> u64 {
+        let mut r = Default::default();
+        if flag {
+            r = x.wrapping_add(1);
+        } else {
+            r = 0u64;
+        }
+        r
+    }
+
+    pub fn rot_swap(lo: u32) -> u32 {
+        lo.swap_bytes().rotate_left(13)
+    }
+
+    pub fn wrap_cast(x: u64) -> u64 {
+        (0u64.wrapping_sub(x)) as u64
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("((_m_0.0 == K_A) || (_m_0.0 == K_B)) && (_m_0.1 == 'x')")
+    assert out.code.contains("let r: u64 = 0")
+    assert out.code.contains("std.u32.rotate_left(std.u32.swap_bytes(lo), 13)")
+    assert !out.code.contains(".to_u64()")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave27a_tuple_or_parens_default_rot_wrap", src)?
+    }
+}
