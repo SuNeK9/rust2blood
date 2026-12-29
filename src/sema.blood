@@ -222,9 +222,9 @@ priv fn map_rust_type_depth(ast: Ast, sema: SemaResult, ty_id: u32, depth: u32) 
                 "VecDeque" => {
                     if args.len >= 1 {
                         let a0 = map_rust_type_depth(ast, sema, pool_id(ast, args, 0), depth + 1)
-                        return format_generic_1("Vec", a0)
+                        return format_generic_1("std.VecDeque", a0)
                     }
-                    return "Vec<u64>"
+                    return "std.VecDeque<u64>"
                 }
                 "Range" => {
                     return "std.Range"
@@ -2076,8 +2076,9 @@ priv fn infer_std_method_ret(recv_t: str, method: str) -> str {
         "to_string" => "str"
         "to_owned" => "str"
         "trim" => "str"
-        "to_lowercase" => "str"
-        "to_uppercase" => "str"
+        "to_lowercase" | "to_ascii_lowercase" => "str"
+        "to_uppercase" | "to_ascii_uppercase" => "str"
+        "is_multiple_of" => "bool"
         "replace" => "str"
         "clone" => recv_t.clone()
         "abs" => recv_t.clone()
@@ -2088,10 +2089,11 @@ priv fn infer_std_method_ret(recv_t: str, method: str) -> str {
         "floor" => if is_float_blood_type(recv_t) { recv_t.clone() } else { "f64" }
         "ceil" => if is_float_blood_type(recv_t) { recv_t.clone() } else { "f64" }
         "round" => if is_float_blood_type(recv_t) { recv_t.clone() } else { "f64" }
-        "count_ones" => "u32"
+        "count_ones" | "count_zeros" => "u32"
         "leading_zeros" => "u32"
         "trailing_zeros" => "u32"
         "is_ascii" => "bool"
+        "is_ascii_lowercase" | "is_ascii_uppercase" => "bool"
         "is_ascii_digit" => "bool"
         "is_ascii_alphabetic" => "bool"
         "is_ascii_alphanumeric" => "bool"

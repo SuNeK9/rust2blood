@@ -4045,3 +4045,73 @@ test "emit and e2e blood check issue 36 const paths in match and inline mod scop
         check_emitted_pkg("issue36_const_match_and_inline_mod", src)?
     }
 }
+
+test "emit and e2e blood check wave 2 std types derives methods tuple destruct and hooks" {
+    let src = """
+    use std::collections::{HashMap, HashSet, VecDeque};
+
+    #[derive(Copy, Clone, Eq, PartialEq, Hash, Default, Ord, PartialOrd)]
+    pub struct Score(pub u32);
+
+    pub fn generic_max<T: PartialOrd>(a: T, b: T) -> T {
+        if a > b { a } else { b }
+    }
+
+    pub fn unpack_score(s: Score) -> u32 {
+        let Score(n) = s;
+        n
+    }
+
+    pub fn bit_and_endian(x: u32, raw: &[u8]) -> u32 {
+        let a = x.count_ones() + x.count_zeros() + x.leading_zeros() + x.trailing_zeros() + u32::BITS;
+        let b = u32::from_le_bytes(raw);
+        let c = if x.is_multiple_of(4) { 1u32 } else { 0u32 };
+        std::cmp::min(a, std::cmp::max(b, c))
+    }
+
+    pub fn text_and_ascii(s: &str, ch: char) -> bool {
+        let _u = s.to_uppercase();
+        let _l = s.to_lowercase();
+        let _b = b'0';
+        let _nl = b'\n';
+        let _bs = b"ab\\
+            cd";
+        ch.is_ascii_lowercase() || ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch.is_ascii_whitespace()
+    }
+
+    pub fn collections_ops(mut a: Vec<u32>, b: Vec<u32>, mut m: HashMap<u32, u32>, k: u32) -> u64 {
+        a.extend(b);
+        m.entry(k).or_insert(7u32);
+        let mut dq: VecDeque<u32> = VecDeque::new();
+        dq.push_back(1u32);
+        let mut hs: HashSet<u32> = HashSet::new();
+        hs.insert(2u32);
+        let sum: u64 = 0;
+        for i in (0u64..10u64).step_by(2u64) {
+            let _ = i;
+        }
+        sum + a.len() as u64 + dq.len() as u64 + hs.len() as u64 + m.len() as u64
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("@derive(Copy, Eq, Hash, Default, Ord)")
+    assert out.code.contains("pub fn generic_max<T: Ord>")
+    assert out.code.contains(".f0")
+    assert out.code.contains("std.u32.popcount(")
+    assert out.code.contains("std.u32.leading_zeros(")
+    assert out.code.contains("std.u32.trailing_zeros(")
+    assert out.code.contains("32u32")
+    assert out.code.contains("std.bytes.load_u32_le(")
+    assert out.code.contains("std.text.upper(")
+    assert out.code.contains("std.text.lower(")
+    assert out.code.contains("48u8")
+    assert out.code.contains("10u8")
+    assert out.code.contains("\"abcd\"")
+    assert out.code.contains("std.VecDeque.new()")
+    assert out.code.contains("Set.new()")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave2_std_methods_derives_hooks", src)?
+    }
+}

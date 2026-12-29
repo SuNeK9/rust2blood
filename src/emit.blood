@@ -1083,7 +1083,8 @@ priv fn EmitCtx.emit_type_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty
                     || sema.structs.contains_str(base_name) || sema.enums.contains_str(base_name)
                 if is_known_generic {
                     let mapped_base = match base_name {
-                        "ThinVec" | "VecDeque" => "Vec"
+                        "ThinVec" => "Vec"
+                        "VecDeque" => "std.VecDeque"
                         "HashMap" | "FxHashMap" | "FxIndexMap" | "IndexMap" => "Map"
                         "BTreeMap" => "std.OrderedMap"
                         "HashSet" | "FxHashSet" | "FxIndexSet" | "IndexSet" | "BTreeSet" => "Set"
@@ -1240,7 +1241,7 @@ pub fn map_primitive_or_path(raw: str) -> str {
         "BTreeMap" => "OrderedMap"
         "HashSet" => "Set"
         "BTreeSet" => "Set"
-        "VecDeque" => "Vec"
+        "VecDeque" => "std.VecDeque"
         _ => escape_blood_ident(seg)
     }
 }
@@ -1572,8 +1573,6 @@ priv fn is_rust_only_std_bound(t: str) -> bool {
         || t == "std::fmt::Display" || t == "std::fmt::Debug" || t == "std::fmt::Write"
         || t == "core::fmt::Display" || t == "core::fmt::Debug" || t == "core::fmt::Write"
         || t == "fmt.Display" || t == "fmt.Debug" || t == "fmt.Write"
-        || t == "hash::Hash" || t == "std::hash::Hash" || t == "core::hash::Hash"
-        || t == "hash.Hash"
     {
         return true
     }
@@ -1615,7 +1614,14 @@ priv fn strip_lifetime_bounds(bounds: str) -> str {
             continue
         }
         let mapped = match ntrim {
-            "PartialEq" => "Eq"
+            "PartialEq" | "std::cmp::PartialEq" | "core::cmp::PartialEq" => "Eq"
+            "Eq" | "std::cmp::Eq" | "core::cmp::Eq" => "Eq"
+            "PartialOrd" | "std::cmp::PartialOrd" | "core::cmp::PartialOrd" => "Ord"
+            "Ord" | "std::cmp::Ord" | "core::cmp::Ord" => "Ord"
+            "Hash" | "std::hash::Hash" | "core::hash::Hash" | "hash::Hash" | "hash.Hash" => "Hash"
+            "Default" | "std::default::Default" | "core::default::Default" => "Default"
+            "Clone" | "std::clone::Clone" | "core::clone::Clone" => "Clone"
+            "Copy" | "std::marker::Copy" | "core::marker::Copy" => "Copy"
             "Display" => "Show"
             _ => ntrim.replace("::", ".").replace("<Self.", "<").replace(", Self.", ", ").replace("<String>", "<str>").replace(", String>", ", str>").replace("<String,", "<str,")
         }
@@ -1640,19 +1646,19 @@ priv fn should_derive_eq(d: DeriveFlags) -> bool {
     d.eq || d.partial_eq
 }
 
-priv fn emit_derive_attr(mut ctx: EmitCtx, copy: bool, eq: bool) {
-    if !copy && !eq {
+priv fn emit_derive_attr(mut ctx: EmitCtx, copy: bool, eq: bool, hash: bool, default_impl: bool, ord: bool) {
+    if !copy && !eq && !hash && !default_impl && !ord {
         return
     }
+    let parts: Vec<str> = []
+    if copy { parts.push("Copy") }
+    if eq { parts.push("Eq") }
+    if hash { parts.push("Hash") }
+    if default_impl { parts.push("Default") }
+    if ord { parts.push("Ord") }
     ctx.write_indent()
     ctx.out.push_str("@derive(")
-    if copy && eq {
-        ctx.out.push_str("Copy, Eq")
-    } else if copy {
-        ctx.out.push_str("Copy")
-    } else {
-        ctx.out.push_str("Eq")
-    }
+    ctx.out.push_str(std.text.join(parts, ", "))
     ctx.out.push_str(")\n")
 }
 
@@ -1677,7 +1683,7 @@ pub fn emit_struct_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, s_id: u32)
         derive_copy = derive_copy || info.is_copy
         derive_eq = derive_eq || info.is_eq
     }
-    emit_derive_attr(mut ctx, derive_copy, derive_eq)
+    emit_derive_attr(mut ctx, derive_copy, derive_eq, st.derives.hash, st.derives.default_impl, st.derives.ord || st.derives.partial_ord)
     ctx.write_indent()
     emit_vis(mut ctx, st.vis)
     ctx.out.push_str("struct ")
@@ -1752,7 +1758,7 @@ pub fn emit_enum_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, e_id: u32) {
         derive_eq = derive_eq || info.is_eq
         is_fieldless = info.is_fieldless
     }
-    emit_derive_attr(mut ctx, derive_copy, derive_eq)
+    emit_derive_attr(mut ctx, derive_copy, derive_eq, en.derives.hash, en.derives.default_impl, en.derives.ord || en.derives.partial_ord)
     ctx.write_indent()
     emit_vis(mut ctx, en.vis)
     ctx.out.push_str("enum ")
