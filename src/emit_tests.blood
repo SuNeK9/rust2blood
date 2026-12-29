@@ -5229,3 +5229,45 @@ test "emit and e2e blood check wave 27a tuple or parens default let infer swap_b
         check_emitted_pkg("wave27a_tuple_or_parens_default_rot_wrap", src)?
     }
 }
+
+test "emit and e2e blood check wave 28a bool bitor assign nested wrapping self tuple field default uninit" {
+    let src = """
+    pub struct Acc {
+        pub large: bool,
+        pub v: (u32, u32, u32, u32),
+    }
+
+    impl Acc {
+        pub fn step(&mut self, n: usize, seed: u32) {
+            self.large |= (n >= 16) | (seed >= 16);
+            self.v.0 = seed.wrapping_add(1).wrapping_add(2);
+        }
+    }
+
+    pub fn init_u64(flag: bool, seed: u64) -> u64 {
+        let mut result;
+        if flag {
+            let mut v = seed;
+            loop {
+                v = v.wrapping_add(1);
+                if v > 0 { break; }
+            }
+            result = v.wrapping_add(2);
+        } else {
+            result = seed.wrapping_add(5);
+        }
+        result
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("val.large = val.large ||")
+    assert out.code.contains(" || ")
+    assert !out.code.contains("val.v.f0")
+    assert out.code.contains("std.u32.wrapping_add(std.u32.wrapping_add(seed, 1), 2)")
+    assert out.code.contains("let result: u64 = 0")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave28a_bool_bitor_wrapping_self_tup_uninit", src)?
+    }
+}

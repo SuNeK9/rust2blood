@@ -1112,6 +1112,25 @@ pub fn emit_expr(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32) {
                                 }
                             }
                         }
+                        .Field { target: ft, field: ff } => {
+                            if !ctx.current_self_ty.is_empty() && ft != NO_ID && ft.to_u64() < ast.exprs.len() {
+                                if ast.exprs[ft.to_u64()].kind is .Path { path: ftp, .. } {
+                                    let ftn = span_str(ast.src, ftp)
+                                    if ftn == "self" || ftn == ctx.self_ident {
+                                        let sbase = strip_generic_args(ctx.current_self_ty)
+                                        let ffn = span_str(ast.src, ff)
+                                        if sema.structs.get_view(sbase) is .Some(sinfo) {
+                                            for fi in 0..sinfo.fields.len() {
+                                                if sinfo.fields[fi] == ffn && fi < sinfo.field_types.len() {
+                                                    tty = sinfo.field_types[fi].clone()
+                                                    break
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -2190,6 +2209,18 @@ priv fn emit_binary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: BinOp, lhs
             return
         }
     }
+    if op is .BitOrAssign || op is .BitAndAssign {
+        let lt_b = numeric_expr_known_type(ast, sema, ctx.locals, ctx.current_self_ty, lhs, 0)
+        let rt_b = numeric_expr_known_type(ast, sema, ctx.locals, ctx.current_self_ty, rhs, 0)
+        if lt_b == "bool" || rt_b == "bool" {
+            emit_expr(mut ctx, ast, sema, lhs)
+            ctx.out.push_str(" = ")
+            emit_expr(mut ctx, ast, sema, lhs)
+            ctx.out.push_str(if op is .BitOrAssign { " || " } else { " && " })
+            emit_expr(mut ctx, ast, sema, rhs)
+            return
+        }
+    }
     let op_str = match op {
         .Add => " + "
         .Sub => " - "
@@ -2280,10 +2311,12 @@ priv fn emit_binary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: BinOp, lhs
     }
     let saved_bw = ctx.bitwise_int_ctx
     let is_bw_op = op is .BitAnd || op is .BitOr || op is .BitXor
-    if is_bw_op && !saved_bw {
-        let blt = infer_expr_type(ast, sema, ctx.locals, lhs)
-        let brt = infer_expr_type(ast, sema, ctx.locals, rhs)
-        if is_int_blood_type(blt) || is_int_blood_type(brt) {
+    if is_bw_op {
+        let blt = numeric_expr_known_type(ast, sema, ctx.locals, ctx.current_self_ty, lhs, 0)
+        let brt = numeric_expr_known_type(ast, sema, ctx.locals, ctx.current_self_ty, rhs, 0)
+        if (op is .BitAnd || op is .BitOr) && (blt == "bool" || brt == "bool") {
+            op_str = if op is .BitOr { " || " } else { " && " }
+        } else if !saved_bw && (is_int_blood_type(blt) || is_int_blood_type(brt)) {
             ctx.bitwise_int_ctx = true
         }
     }
@@ -5430,7 +5463,10 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
             }
         }
         "wrapping_add" | "wrapping_sub" | "wrapping_mul" => {
-            let recv_ty = infer_expr_type(ast, sema, ctx.locals, receiver)
+            let recv_ty = numeric_expr_known_type(ast, sema, ctx.locals, ctx.current_self_ty, receiver, 0)
+            if recv_ty.is_empty() {
+                recv_ty = infer_expr_type(ast, sema, ctx.locals, receiver)
+            }
             let eff_ty = if is_numeric_blood_type(recv_ty) {
                 recv_ty
             } else if is_numeric_blood_type(ctx.current_fn_ret) {
@@ -8103,7 +8139,10 @@ priv fn find_first_assign_ty(ast: Ast, sema: SemaResult, locals: Map<str, str>, 
         .Binary { op, lhs, rhs } => {
             if op is .Assign && lhs != NO_ID && lhs.to_u64() < ast.exprs.len() {
                 if ast.exprs[lhs.to_u64()].kind is .Path { path: lp, .. } && span_str(ast.src, lp) == var_name {
-                    let rt = infer_expr_type(ast, sema, locals, rhs)
+                    let rt = numeric_expr_known_type(ast, sema, locals, "", rhs, 0)
+                    if rt.is_empty() {
+                        rt = infer_expr_type(ast, sema, locals, rhs)
+                    }
                     if !rt.is_empty() && !rt.contains("_") && rt != "()" {
                         return rt
                     }
