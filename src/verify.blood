@@ -203,6 +203,9 @@ pub fn sample_literal_for(ty: str, index: u64, edges: bool, mut rng: Rng) -> str
     if ty == "[u8]" || ty == "&[u8]" {
         return sample_byte_slice(index, mut rng)
     }
+    if is_abi_imm_slice(ty) {
+        return "&${sample_int_vec_literal(abi_slice_elem(ty), index, mut rng)}"
+    }
     if edges {
         let e = edge_literal_for(ty, index)
         if e is .Some(lit) {

@@ -85,30 +85,43 @@ pub fn is_abi_scalar(ty: str) -> bool {
     }
 }
 
+pub fn is_abi_slice_elem(ty: str) -> bool {
+    ty == "u8" || ty == "u16" || ty == "u32" || ty == "u64"
+        || ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64"
+        || ty == "f32" || ty == "f64"
+}
+
 pub fn is_abi_mut_slice(ty: str) -> bool {
-    ty == "mut [u8]" || ty == "mut [u16]" || ty == "mut [u32]" || ty == "mut [u64]"
-        || ty == "mut [i8]" || ty == "mut [i16]" || ty == "mut [i32]" || ty == "mut [i64]"
-        || ty == "mut [f32]" || ty == "mut [f64]"
+    if ty.starts_with("mut [") && ty.ends_with("]") && ty.len() > 6 {
+        let ev: view str = ty[5..(ty.len() - 1)]
+        return is_abi_slice_elem(ev.trim())
+    }
+    false
+}
+
+pub fn is_abi_imm_slice(ty: str) -> bool {
+    if ty.starts_with("[") && ty.ends_with("]") && ty.len() > 2 {
+        let ev: view str = ty[1..(ty.len() - 1)]
+        return is_abi_slice_elem(ev.trim())
+    }
+    false
 }
 
 pub fn abi_slice_elem(ty: str) -> str {
-    match ty {
-        "[u8]" | "mut [u8]" | "str" => "u8"
-        "mut [u16]" => "u16"
-        "mut [u32]" => "u32"
-        "mut [u64]" => "u64"
-        "mut [i8]" => "i8"
-        "mut [i16]" => "i16"
-        "mut [i32]" => "i32"
-        "mut [i64]" => "i64"
-        "mut [f32]" => "f32"
-        "mut [f64]" => "f64"
-        _ => "u8"
+    if ty == "str" { return "u8" }
+    if is_abi_mut_slice(ty) {
+        let ev: view str = ty[5..(ty.len() - 1)]
+        return ev.trim()
     }
+    if is_abi_imm_slice(ty) {
+        let ev: view str = ty[1..(ty.len() - 1)]
+        return ev.trim()
+    }
+    "u8"
 }
 
 pub fn is_abi_slice(ty: str) -> bool {
-    ty == "[u8]" || ty == "str" || is_abi_mut_slice(ty)
+    ty == "str" || is_abi_imm_slice(ty) || is_abi_mut_slice(ty)
 }
 
 pub fn is_abi_option(ty: str) -> bool {
@@ -255,37 +268,30 @@ pub fn abi_to_c_type(ty: str) -> str {
         "u64" => "uint64_t"
         "f32" => "float"
         "f64" => "double"
-        "[u8]" | "str" => "const uint8_t *"
-        "mut [u8]" => "uint8_t *"
-        "mut [u16]" => "uint16_t *"
-        "mut [u32]" => "uint32_t *"
-        "mut [u64]" => "uint64_t *"
-        "mut [i8]" => "int8_t *"
-        "mut [i16]" => "int16_t *"
-        "mut [i32]" => "int32_t *"
-        "mut [i64]" => "int64_t *"
-        "mut [f32]" => "float *"
-        "mut [f64]" => "double *"
-        _ => "int64_t"
+        "str" => "const uint8_t *"
+        _ => {
+            if is_abi_mut_slice(ty) {
+                "${abi_to_c_type(abi_slice_elem(ty))} *"
+            } else if is_abi_imm_slice(ty) {
+                "const ${abi_to_c_type(abi_slice_elem(ty))} *"
+            } else {
+                "int64_t"
+            }
+        }
     }
 }
 
 pub fn abi_to_rust_type(ty: str) -> str {
-    match ty {
-        "[u8]" => "&[u8]"
-        "mut [u8]" => "&mut [u8]"
-        "mut [u16]" => "&mut [u16]"
-        "mut [u32]" => "&mut [u32]"
-        "mut [u64]" => "&mut [u64]"
-        "mut [i8]" => "&mut [i8]"
-        "mut [i16]" => "&mut [i16]"
-        "mut [i32]" => "&mut [i32]"
-        "mut [i64]" => "&mut [i64]"
-        "mut [f32]" => "&mut [f32]"
-        "mut [f64]" => "&mut [f64]"
-        "str" => "&str"
-        _ => ty.clone()
+    if ty == "str" {
+        return "&str"
     }
+    if is_abi_mut_slice(ty) {
+        return "&mut [${abi_slice_elem(ty)}]"
+    }
+    if is_abi_imm_slice(ty) {
+        return "&[${abi_slice_elem(ty)}]"
+    }
+    ty.clone()
 }
 
 pub fn abi_to_ctypes(ty: str) -> str {
@@ -318,18 +324,15 @@ pub fn abi_to_go_type(ty: str) -> str {
         "u64" => "uint64"
         "f32" => "float32"
         "f64" => "float64"
-        "[u8]" | "mut [u8]" => "[]byte"
-        "mut [u16]" => "[]uint16"
-        "mut [u32]" => "[]uint32"
-        "mut [u64]" => "[]uint64"
-        "mut [i8]" => "[]int8"
-        "mut [i16]" => "[]int16"
-        "mut [i32]" => "[]int32"
-        "mut [i64]" => "[]int64"
-        "mut [f32]" => "[]float32"
-        "mut [f64]" => "[]float64"
         "str" => "string"
-        _ => "int64"
+        _ => {
+            if is_abi_imm_slice(ty) || is_abi_mut_slice(ty) {
+                let elem = abi_slice_elem(ty)
+                if elem == "u8" { "[]byte" } else { "[]${abi_to_go_type(elem)}" }
+            } else {
+                "int64"
+            }
+        }
     }
 }
 
@@ -346,32 +349,34 @@ pub fn abi_to_go_ctype(ty: str) -> str {
         "u64" => "uint64_t"
         "f32" => "float"
         "f64" => "double"
-        "[u8]" | "mut [u8]" | "str" => "uint8_t"
-        "mut [u16]" => "uint16_t"
-        "mut [u32]" => "uint32_t"
-        "mut [u64]" => "uint64_t"
-        "mut [i8]" => "int8_t"
-        "mut [i16]" => "int16_t"
-        "mut [i32]" => "int32_t"
-        "mut [i64]" => "int64_t"
-        "mut [f32]" => "float"
-        "mut [f64]" => "double"
-        _ => "int64_t"
+        "str" => "uint8_t"
+        _ => {
+            if is_abi_imm_slice(ty) || is_abi_mut_slice(ty) {
+                abi_to_go_ctype(abi_slice_elem(ty))
+            } else {
+                "int64_t"
+            }
+        }
     }
 }
 
 pub fn abi_to_js_type(ty: str) -> str {
+    if is_abi_imm_slice(ty) || is_abi_mut_slice(ty) {
+        return match abi_slice_elem(ty) {
+            "u8" => "Buffer"
+            "u16" => "Uint16Array"
+            "u32" => "Uint32Array"
+            "u64" => "BigUint64Array"
+            "i8" => "Int8Array"
+            "i16" => "Int16Array"
+            "i32" => "Int32Array"
+            "i64" => "BigInt64Array"
+            "f32" => "Float32Array"
+            "f64" => "Float64Array"
+            _ => "Buffer"
+        }
+    }
     match ty {
-        "[u8]" | "mut [u8]" => "Buffer"
-        "mut [u16]" => "Uint16Array"
-        "mut [u32]" => "Uint32Array"
-        "mut [u64]" => "BigUint64Array"
-        "mut [i8]" => "Int8Array"
-        "mut [i16]" => "Int16Array"
-        "mut [i32]" => "Int32Array"
-        "mut [i64]" => "BigInt64Array"
-        "mut [f32]" => "Float32Array"
-        "mut [f64]" => "Float64Array"
         "str" => "string"
         "i64" | "u64" => "bigint"
         _ => "number"
@@ -571,29 +576,27 @@ priv fn normalize_spaces(raw: str) -> str {
 
 pub fn rust_to_abi_type(raw: str) -> str {
     let norm = normalize_spaces(raw)
-    if norm == "&[u8]" {
-        "[u8]"
-    } else if norm == "&mut [u8]" {
-        "mut [u8]"
-    } else if norm == "&mut [u16]" {
-        "mut [u16]"
-    } else if norm == "&mut [u32]" {
-        "mut [u32]"
-    } else if norm == "&mut [u64]" {
-        "mut [u64]"
-    } else if norm == "&mut [i8]" {
-        "mut [i8]"
-    } else if norm == "&mut [i16]" {
-        "mut [i16]"
-    } else if norm == "&mut [i32]" {
-        "mut [i32]"
-    } else if norm == "&mut [i64]" {
-        "mut [i64]"
-    } else if norm == "&mut [f32]" {
-        "mut [f32]"
-    } else if norm == "&mut [f64]" {
-        "mut [f64]"
-    } else if norm == "&str" || norm == "&'static str" || norm == "str" {
+    if norm.starts_with("&mut [") && norm.ends_with("]") && norm.len() > 7 {
+        let ev: view str = norm[6..(norm.len() - 1)]
+        let elem = ev.trim()
+        if elem == "usize" { elem = "u64" }
+        else if elem == "isize" { elem = "i64" }
+        if is_abi_slice_elem(elem) {
+            return "mut [${elem}]"
+        }
+        return ""
+    }
+    if norm.starts_with("&[") && norm.ends_with("]") && norm.len() > 3 {
+        let ev: view str = norm[2..(norm.len() - 1)]
+        let elem = ev.trim()
+        if elem == "usize" { elem = "u64" }
+        else if elem == "isize" { elem = "i64" }
+        if is_abi_slice_elem(elem) {
+            return "[${elem}]"
+        }
+        return ""
+    }
+    if norm == "&str" || norm == "&'static str" || norm == "str" {
         "str"
     } else if norm == "usize" {
         "u64"
