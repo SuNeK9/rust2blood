@@ -334,7 +334,7 @@ priv fn closure_first_param_is_wild(ast: Ast, closure_id: u32) -> bool {
     false
 }
 
-priv fn range_elem_ty_annot(ast: Ast, ctx: EmitCtx, lo: u32, hi: u32, chain: IterChain) -> str {
+priv fn range_elem_ty_annot(ast: Ast, ctx: EmitCtx, lo: u32, hi: u32, chain: IterChain, collect_ty: str, collect_elem_ty: str) -> str {
     let (lo_ok, lo_neg) = int_lit_is_unsuffixed(ast, lo)
     let (hi_ok, _) = int_lit_is_unsuffixed(ast, hi)
     if !lo_ok || !hi_ok {
@@ -388,11 +388,53 @@ priv fn range_elem_ty_annot(ast: Ast, ctx: EmitCtx, lo: u32, hi: u32, chain: Ite
         }
     }
     if chain.terminal == "collect" {
-        if chain.target_ty.is_empty() || has_infer_placeholder(chain.target_ty) {
+        let has_elem_transform = false
+        for st in chain.stages {
+            if st is .Map { .. } || st is .FilterMap { .. } || st is .FlatMap { .. } || st is .Enumerate || st is .Zip { .. } {
+                has_elem_transform = true
+                break
+            }
+        }
+        if !has_elem_transform {
+            match collect_elem_ty {
+                "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" => return ": ${collect_elem_ty}"
+                _ => {}
+            }
+        } else {
+            // If the first map casts the element (e.g. `i as u64`), default the unsuffixed range var to Rust's `i32`
+            if chain.stages.len() > 0 && chain.stages[0] is .Map { closure } {
+                let (_, b) = unpack_closure1(ast, closure)
+                if b != NO_ID && expr_has_cast(ast, b) {
+                    return if lo_neg { ": i64" } else { ": i32" }
+                }
+            }
+        }
+        if collect_ty.is_empty() || has_infer_placeholder(collect_ty) {
             return if lo_neg { ": i64" } else { ": i32" }
         }
     }
     ""
+}
+
+priv fn expr_has_cast(ast: Ast, expr_id: u32) -> bool {
+    if expr_id == NO_ID || expr_id.to_u64() >= ast.exprs.len() {
+        return false
+    }
+    match ast.exprs[expr_id.to_u64()].kind {
+        .Cast { .. } => true
+        .Binary { op: _, lhs, rhs } => expr_has_cast(ast, lhs) || expr_has_cast(ast, rhs)
+        .Unary { op: _, operand } => expr_has_cast(ast, operand)
+        .Paren { inner } => expr_has_cast(ast, inner)
+        .Call { callee, args } => {
+            if expr_has_cast(ast, callee) { return true }
+            for i in 0..args.len {
+                let idx = (args.start + i).to_u64()
+                if idx < ast.id_pool.len() && expr_has_cast(ast, ast.id_pool[idx]) { return true }
+            }
+            false
+        }
+        _ => false
+    }
 }
 
 priv fn unwrap_result_or_option_inner(ty: str) -> str {
@@ -1811,7 +1853,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         ctx.push_line("let ${elem} = ${wsv}[${wst}..${wiv}]")
     } else if has_rev && src_is_range {
         if ast.exprs[src_unwrap.to_u64()].kind is .Range { lo, hi, inclusive } {
-            let r_annot = range_elem_ty_annot(ast, ctx, lo, hi, chain)
+            let r_annot = range_elem_ty_annot(ast, ctx, lo, hi, chain, collect_ty, collect_elem_ty)
             let lo_var = ctx.fresh_tmp("rlo")
             ctx.write_indent()
             ctx.out.push_str("let ${lo_var} = ")
@@ -1860,7 +1902,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
     } else if src_is_range {
         if ast.exprs[src_unwrap.to_u64()].kind is .Range { lo, hi, inclusive } {
             range_mode = true
-            let r_annot = range_elem_ty_annot(ast, ctx, lo, hi, chain)
+            let r_annot = range_elem_ty_annot(ast, ctx, lo, hi, chain, collect_ty, collect_elem_ty)
             range_hi_var = ctx.fresh_tmp("end")
             ctx.write_indent()
             ctx.out.push_str("let ")
@@ -3308,4 +3350,29 @@ test "iter wave9c custom FromIterator collect bails cleanly and untyped range co
     """
     let out = transpile_source(src, iter_test_opts())
     assert(out.code.contains(".collect("))
+}
+
+test "iter wave10a range collect turbofish Vec<usize> matches elem type e2e" {
+    let src = """
+    pub fn make_usize_vec() -> Vec<usize> {
+        (0..10).collect::<Vec<usize>>()
+    }
+
+    pub fn make_rev_u64_vec() -> Vec<u64> {
+        (0..5).rev().collect::<Vec<u64>>()
+    }
+
+    pub fn make_mapped_vec() -> Vec<u64> {
+        (0..5).map(|i| i as u64 * 2).collect::<Vec<u64>>()
+    }
+
+    #[test]
+    fn check_kmp_style_tuple_collect() {
+        let xs = (0..4).collect::<Vec<usize>>();
+        assert_eq!(xs.len(), 4);
+    }
+    """
+    provide { std.sys.Host } {
+        check_iter_e2e("wave10a_range_collect_turbofish", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
 }
