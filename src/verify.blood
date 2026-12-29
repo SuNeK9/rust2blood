@@ -125,6 +125,28 @@ pub fn sample_int_vec_literal(elem: str, index: u64, mut rng: Rng) -> str {
     if index == 0 {
         return "Vec::<${elem}>::new()"
     }
+    if elem == "f32" || elem == "f64" {
+        if index == 1 { return "vec![0.0${elem}]" }
+        if index == 2 { return "vec![-1.5${elem}, 2.25${elem}]" }
+        if index == 3 { return "vec![0.0${elem}, -0.0${elem}, 3.5${elem}]" }
+        let slen = (rng.next_u64() % 16) + 1
+        let fbuf = std.bytes.Bytes.with_capacity(slen * 8 + 8)
+        fbuf.push_str("vec![")
+        for i in 0..slen {
+            if i > 0 { fbuf.push_str(", ") }
+            let v = rng.range_i64(-20, 20)
+            if v < 0 {
+                fbuf.push_byte('-')
+                fbuf.push_u64((0 - v).to_u64())
+            } else {
+                fbuf.push_u64(v.to_u64())
+            }
+            fbuf.push_str(".5")
+            if i == 0 { fbuf.push_str(elem) }
+        }
+        fbuf.push_byte(']')
+        return verify_bytes_str(move fbuf)
+    }
     if index == 1 {
         return "vec![0${elem}]"
     }
@@ -358,11 +380,20 @@ priv fn emit_verify_main_body(
                 out.push_str("\");\n")
                 for j in 0..f.args.len() {
                     if is_abi_mut_slice(f.args[j].ty) {
-                        out.push_str("                assert_eq!(__orig_a")
-                        out.push_u64(j)
-                        out.push_str(", __bind_a")
-                        out.push_u64(j)
-                        out.push_str(", \"")
+                        let elem = abi_slice_elem(f.args[j].ty)
+                        if elem == "f32" || elem == "f64" {
+                            out.push_str("                assert_eq!(__orig_a")
+                            out.push_u64(j)
+                            out.push_str(".iter().map(|v| v.to_bits()).collect::<Vec<_>>(), __bind_a")
+                            out.push_u64(j)
+                            out.push_str(".iter().map(|v| v.to_bits()).collect::<Vec<_>>(), \"")
+                        } else {
+                            out.push_str("                assert_eq!(__orig_a")
+                            out.push_u64(j)
+                            out.push_str(", __bind_a")
+                            out.push_u64(j)
+                            out.push_str(", \"")
+                        }
                         out.push_str(f.name)
                         out.push_str(" mut slice arg ")
                         out.push_u64(j)

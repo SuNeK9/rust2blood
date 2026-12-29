@@ -2498,3 +2498,59 @@ test "e2e wave 29c bridge verify mut slice u8 i32 i64 u64 in-place parity" {
         assert rc == 0
     }
 }
+
+test "e2e wave 31b bridge verify u16 u32 f32 f64 across mut slice vec option result" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_wave31b_all_prims_verify"
+        let src_path = "${base}/all_prims.rs"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all(base) catch { _ => {} }
+        let rs = """
+        pub fn add_u16_slice(buf: &mut [u16], d: u16) -> u16 {
+            let mut sum: u16 = 0;
+            for i in 0..buf.len() {
+                buf[i] = buf[i].wrapping_add(d);
+                sum = sum.wrapping_add(buf[i]);
+            }
+            sum
+        }
+        pub fn add_u32_slice(buf: &mut [u32], d: u32) -> u32 {
+            let mut sum: u32 = 0;
+            for i in 0..buf.len() {
+                buf[i] = buf[i].wrapping_add(d);
+                sum = sum.wrapping_add(buf[i]);
+            }
+            sum
+        }
+        pub fn scale_f32_slice(buf: &mut [f32], k: f32) -> f32 {
+            let mut sum: f32 = 0.0;
+            for i in 0..buf.len() {
+                buf[i] = buf[i] * k;
+                sum += buf[i];
+            }
+            sum
+        }
+        pub fn scale_f64_slice(buf: &mut [f64], k: f64) -> f64 {
+            let mut sum: f64 = 0.0;
+            for i in 0..buf.len() {
+                buf[i] = buf[i] * k;
+                sum += buf[i];
+            }
+            sum
+        }
+        pub fn vec_u16(x: u16) -> Vec<u16> { vec![x, x.wrapping_add(1)] }
+        pub fn vec_u32(x: u32) -> Vec<u32> { vec![x, x.wrapping_add(2)] }
+        pub fn vec_f32(x: f32) -> Vec<f32> { vec![x, x + 1.0] }
+        pub fn vec_f64(x: f64) -> Vec<f64> { vec![x, x + 2.0] }
+        pub fn opt_u16(x: u16) -> Option<u16> { if x > 0 { Some(x) } else { None } }
+        pub fn opt_u32(x: u32) -> Option<u32> { if x > 0 { Some(x) } else { None } }
+        pub fn opt_f32(x: f32) -> Option<f32> { if x == 0.0 { None } else { Some(x) } }
+        pub fn opt_f64(x: f64) -> Option<f64> { if x == 0.0 { None } else { Some(x) } }
+        pub fn res_u32_str(x: u32) -> Result<u32, &'static str> { if x > 0 { Ok(x) } else { Err("zero") } }
+        pub fn res_f64_str(x: f64) -> Result<f64, &'static str> { if x >= 0.0 { Ok(x) } else { Err("neg") } }
+        """
+        std.sys.write_text(src_path, rs) catch { _ => {} }
+        let rc = run_cli(["translate", src_path, out_dir, "--verify", "--count", "6", "--namespace", "allprims"])
+        assert rc == 0
+    }
+}
