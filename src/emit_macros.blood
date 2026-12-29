@@ -1359,9 +1359,33 @@ priv fn emit_format_ids(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ids: Vec<u
     if fmt_id.to_u64() < ast.exprs.len() {
         let fe = ast.exprs[fmt_id.to_u64()]
         if fe.kind is .StrLit { span, is_raw: _ } {
+            let named_args = Map.new<str, u32>()
+            let pos_ids: Vec<u32> = []
+            for ai in 1..ids.len() {
+                let aid = ids[ai]
+                let au = unwrap_parens_id(ast, aid)
+                let is_named = false
+                if au != NO_ID && au.to_u64() < ast.exprs.len() {
+                    if ast.exprs[au.to_u64()].kind is .Binary { op, lhs, rhs } && op is .Assign {
+                        let lu = unwrap_parens_id(ast, lhs)
+                        if lu != NO_ID && lu.to_u64() < ast.exprs.len() {
+                            if ast.exprs[lu.to_u64()].kind is .Path { path: lp, turbofish: _ } {
+                                let nm = span_str(ast.src, lp).trim()
+                                if is_fmt_ident(nm) {
+                                    named_args.insert(nm, rhs)
+                                    is_named = true
+                                }
+                            }
+                        }
+                    }
+                }
+                if !is_named {
+                    pos_ids.push(aid)
+                }
+            }
             let fmt_raw = strip_str_continuations(span_str(ast.src, span))
             let out = std.bytes.Bytes.with_capacity(fmt_raw.len() + 32)
-            let arg_idx: u64 = 1
+            let arg_idx: u64 = 0
             let i: u64 = 0
             let len = fmt_raw.len()
             while i < len {
@@ -1402,21 +1426,35 @@ priv fn emit_format_ids(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ids: Vec<u
                         spec = sp_s
                     }
                     if is_fmt_ident(target) {
-                        let t_ty = if ctx.locals.get_view(target) is .Some(tv) { tv.to_owned() } else { "" }
-                        let rendered_arg = format_with_rust_spec(target, t_ty, spec)
-                        out.push_byte('$')
-                        out.push_byte('{')
-                        out.push_str(rendered_arg)
-                        out.push_byte('}')
+                        if named_args.get_view(target) is .Some(n_id) {
+                            let arg_ty = infer_expr_type(ast, sema, ctx.locals, n_id)
+                            let tmp_buf = std.bytes.Bytes.with_capacity(32)
+                            let saved = std.mem.replace(mut ctx.out, tmp_buf)
+                            emit_expr(mut ctx, ast, sema, n_id)
+                            let arg_str = ctx.out.to_str() catch { std.Malformed => "" }
+                            ctx.out = saved
+                            let rendered_arg = format_with_rust_spec(arg_str, arg_ty, spec)
+                            out.push_byte('$')
+                            out.push_byte('{')
+                            out.push_str(rendered_arg)
+                            out.push_byte('}')
+                        } else {
+                            let t_ty = if ctx.locals.get_view(target) is .Some(tv) { tv.to_owned() } else { "" }
+                            let rendered_arg = format_with_rust_spec(target, t_ty, spec)
+                            out.push_byte('$')
+                            out.push_byte('{')
+                            out.push_str(rendered_arg)
+                            out.push_byte('}')
+                        }
                     } else {
                         let is_pos = is_fmt_digits(target)
                         let pick_idx = if is_pos {
-                            1 + (std.num.parse_u64(target) catch { _ => arg_idx })
+                            std.num.parse_u64(target) catch { _ => arg_idx }
                         } else {
                             arg_idx
                         }
-                        if pick_idx < ids.len() {
-                            let arg_id = ids[pick_idx]
+                        if pick_idx < pos_ids.len() {
+                            let arg_id = pos_ids[pick_idx]
                             let arg_ty = infer_expr_type(ast, sema, ctx.locals, arg_id)
                             let tmp_buf = std.bytes.Bytes.with_capacity(32)
                             let saved = std.mem.replace(mut ctx.out, tmp_buf)
