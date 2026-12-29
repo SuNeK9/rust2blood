@@ -891,6 +891,11 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
         }
     }
     let has_enum = false
+    let has_rev = false
+    let has_take = false
+    let take_expr = NO_ID
+    let has_skip = false
+    let skip_expr = NO_ID
     let src_kind: IterSrcKind = .Normal
     let src_expr = NO_ID
     let matched_any = false
@@ -903,6 +908,23 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
             let m = span_str(ast.src, method)
             if m == "enumerate" && args.len == 0 {
                 has_enum = true
+                matched_any = true
+                cur = receiver
+                continue
+            } else if m == "rev" && args.len == 0 {
+                has_rev = true
+                matched_any = true
+                cur = receiver
+                continue
+            } else if m == "take" && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                has_take = true
+                take_expr = ast.id_pool[args.start.to_u64()]
+                matched_any = true
+                cur = receiver
+                continue
+            } else if m == "skip" && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                has_skip = true
+                skip_expr = ast.id_pool[args.start.to_u64()]
                 matched_any = true
                 cur = receiver
                 continue
@@ -965,15 +987,19 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
     if !matched_any || src_expr == NO_ID {
         return false
     }
-    // Only intercept when we actually transform the source or add enumerate
-    let needs_special = has_enum || !(src_kind is .Normal)
+    // Only intercept when we actually transform the source or add enumerate/rev/take/skip
+    let needs_special = has_enum || has_rev || has_take || has_skip || !(src_kind is .Normal)
     if !needs_special {
         return false
     }
 
     let elem = ctx.fresh_tmp("fel")
     let eidx = ctx.fresh_tmp("feidx")
-    let wrap_block = has_enum || (src_kind is .Chunks { .. }) || (src_kind is .Windows { .. }) || (src_kind is .CharIndices) || (src_kind is .SplitWhitespace)
+    let skip_var = ctx.fresh_tmp("fskip")
+    let taken_var = ctx.fresh_tmp("ftake")
+    let src_unwrap = unwrap_parens_id(ast, src_expr)
+    let src_is_range = (src_kind is .Normal) && src_unwrap != NO_ID && src_unwrap.to_u64() < ast.exprs.len() && ast.exprs[src_unwrap.to_u64()].kind is .Range { .. }
+    let wrap_block = has_enum || has_rev || has_take || has_skip || src_is_range || (src_kind is .Chunks { .. }) || (src_kind is .Windows { .. }) || (src_kind is .CharIndices) || (src_kind is .SplitWhitespace)
     if wrap_block {
         ctx.out.push_str("{\n")
         ctx.indent += 1
@@ -981,7 +1007,90 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
     if has_enum {
         ctx.push_line("let ${eidx}: u64 = 0")
     }
+    if has_skip {
+        ctx.push_line("let ${skip_var}: u64 = 0")
+    }
+    if has_take {
+        ctx.push_line("let ${taken_var}: u64 = 0")
+    }
 
+    if has_rev && src_is_range {
+        if ast.exprs[src_unwrap.to_u64()].kind is .Range { lo, hi, inclusive } {
+            let rlo = ctx.fresh_tmp("frlo")
+            ctx.write_indent()
+            ctx.out.push_str("let ${rlo} = ")
+            if lo != NO_ID { emit_expr(mut ctx, ast, sema, lo) } else { ctx.out.push_byte('0') }
+            ctx.out.push_byte('\n')
+            ctx.write_indent()
+            ctx.out.push_str("let ${elem} = ")
+            if hi != NO_ID { emit_expr(mut ctx, ast, sema, hi) } else { ctx.out.push_byte('0') }
+            ctx.out.push_byte('\n')
+            if inclusive { ctx.push_line("${elem} += 1") }
+            ctx.push_line("while ${elem} > ${rlo} {")
+            ctx.indent += 1
+            ctx.push_line("${elem} -= 1")
+        }
+    } else if has_rev && (src_kind is .Chars) {
+        let rsv = ctx.fresh_tmp("frsrc")
+        let rri = ctx.fresh_tmp("fri")
+        ctx.push_line("let ${rsv}: Vec<u32> = []")
+        ctx.write_indent()
+        ctx.out.push_str("for _frch in ")
+        emit_expr(mut ctx, ast, sema, src_expr)
+        ctx.out.push_str(".chars() { let _frchv: u32 = _frch; ${rsv}.push(_frchv) }\n")
+        ctx.push_line("let ${rri}: u64 = ${rsv}.len()")
+        ctx.push_line("while ${rri} > 0 {")
+        ctx.indent += 1
+        ctx.push_line("${rri} -= 1")
+        ctx.push_line("let ${elem} = ${rsv}[${rri}]")
+    } else if has_rev && ((src_kind is .Bytes) || (src_kind is .Normal)) {
+        let rsv = ctx.fresh_tmp("frsrc")
+        let rri = ctx.fresh_tmp("fri")
+        ctx.write_indent()
+        ctx.out.push_str("let ${rsv} = ")
+        if src_kind is .Bytes {
+            ctx.out.push_str("std.bytes.of_str(")
+            emit_expr(mut ctx, ast, sema, src_expr)
+            ctx.out.push_byte(')')
+        } else {
+            emit_expr(mut ctx, ast, sema, src_expr)
+        }
+        ctx.out.push_byte('\n')
+        ctx.push_line("let ${rri}: u64 = ${rsv}.len()")
+        ctx.push_line("while ${rri} > 0 {")
+        ctx.indent += 1
+        ctx.push_line("${rri} -= 1")
+        ctx.push_line("let ${elem} = ${rsv}[${rri}]")
+    } else if src_is_range {
+        if ast.exprs[src_unwrap.to_u64()].kind is .Range { lo, hi, inclusive } {
+            let rhi = ctx.fresh_tmp("frhi")
+            let rcmp = if inclusive { "<=" } else { "<" }
+            let rfirst = ctx.fresh_tmp("frfirst")
+            let hi_ty = if hi != NO_ID { infer_expr_type(ast, sema, ctx.locals, hi) } else { "" }
+            let r_annot = match hi_ty {
+                "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" => ": ${hi_ty}"
+                _ => ""
+            }
+            let (lo_unsuf, _) = int_lit_is_unsuffixed(ast, lo)
+            if !lo_unsuf {
+                r_annot = ""
+            }
+            ctx.write_indent()
+            ctx.out.push_str("let ${rhi} = ")
+            if hi != NO_ID { emit_expr(mut ctx, ast, sema, hi) } else { ctx.out.push_byte('0') }
+            ctx.out.push_byte('\n')
+            ctx.write_indent()
+            ctx.out.push_str("let ${elem}${r_annot} = ")
+            if lo != NO_ID { emit_expr(mut ctx, ast, sema, lo) } else { ctx.out.push_byte('0') }
+            ctx.out.push_byte('\n')
+            ctx.push_line("let ${rfirst} = true")
+            ctx.push_line("while true {")
+            ctx.indent += 1
+            ctx.push_line("if !${rfirst} { ${elem} += 1 }")
+            ctx.push_line("${rfirst} = false")
+            ctx.push_line("if !(${elem} ${rcmp} ${rhi}) { break }")
+        }
+    } else {
     match src_kind {
         .Chunks { size, exact } => {
             let csv = ctx.fresh_tmp("fcsrc")
@@ -1083,6 +1192,21 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
             ctx.out.push_str(" {\n")
             ctx.indent += 1
         }
+    }
+    }
+
+    if has_skip {
+        ctx.write_indent()
+        ctx.out.push_str("if ${skip_var} < ")
+        emit_expr(mut ctx, ast, sema, skip_expr)
+        ctx.out.push_str(" { ${skip_var} += 1; continue }\n")
+    }
+    if has_take {
+        ctx.write_indent()
+        ctx.out.push_str("if ${taken_var} >= ")
+        emit_expr(mut ctx, ast, sema, take_expr)
+        ctx.out.push_str(" { break }\n")
+        ctx.push_line("${taken_var} += 1")
     }
 
     if has_enum {
@@ -3429,5 +3553,57 @@ test "iter wave11 cycle take over range slice and bytes e2e" {
     assert(out.code.contains("while _taken_"))
     provide { std.sys.Host } {
         check_iter_e2e("wave11_cycle_take", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter wave12b for-loop rev skip take enumerate over range slice chars bytes e2e" {
+    let src = """
+    pub fn rev_enum_slice(xs: &[i64]) -> i64 {
+        let mut acc = 0i64;
+        for (i, &x) in xs.iter().rev().enumerate() {
+            acc += (i as i64) * x;
+        }
+        acc
+    }
+
+    pub fn rev_enum_chars(s: &str) -> usize {
+        let mut n = 0usize;
+        for (i, c) in s.chars().rev().enumerate() {
+            if i < 3 && c != '\\0' {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    pub fn skip_take_enum_bytes(s: &str) -> u32 {
+        let mut sum = 0u32;
+        for (i, b) in s.bytes().skip(1).take(3).enumerate() {
+            sum += (i as u32) + (b as u32);
+        }
+        sum
+    }
+
+    pub fn rev_skip_take_range(n: usize) -> usize {
+        let mut acc = 0usize;
+        for (i, v) in (0..n).rev().enumerate() {
+            if v % 2 == 0 {
+                continue;
+            }
+            acc += i + v;
+        }
+        for (i, v) in (0..n).skip(2).take(4).enumerate() {
+            acc += i + v;
+        }
+        acc
+    }
+    """
+    let out = transpile_source(src.clone(), iter_test_opts())
+    assert(!out.code.contains(".rev()"))
+    assert(!out.code.contains(".skip("))
+    assert(!out.code.contains(".take("))
+    assert(!out.code.contains(".enumerate()"))
+    provide { std.sys.Host } {
+        check_iter_e2e("wave12b_for_rev_skip_take", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }
