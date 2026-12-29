@@ -1905,9 +1905,63 @@ priv fn format_named_captures_to_blood(locals: Map<str, str>, fmt_raw: str) -> s
 }
 
 priv fn format_with_rust_spec(arg_str: str, arg_ty: str, spec: str) -> str {
+    let lead_space = spec.starts_with(" ")
     let s = spec.trim()
-    if s.is_empty() || s == "?" || s == "#?" {
+    if s.is_empty() && !lead_space || s == "?" || s == "#?" {
         return arg_str.clone()
+    }
+    if s.ends_with("x?") || s.ends_with("X?") {
+        let inner_v: view str = s[0..(s.len() - 1)]
+        let inner_s = inner_v.to_owned()
+        let is_seq = arg_ty.starts_with("Vec<") || arg_ty.starts_with("[")
+        if is_seq {
+            let last_h = inner_s.byte(inner_s.len() - 1)
+            let case_tok = if last_h == 'X' { "std.enc.Case.Upper" } else { "std.enc.Case.Lower" }
+            let rest_v: view str = inner_s[0..(inner_s.len() - 1)]
+            let rest = rest_v.trim()
+            let alt = rest.starts_with("#")
+            if alt {
+                let av: view str = rest[1..rest.len()]
+                rest = av.trim()
+            }
+            let ws = rest
+            if ws.starts_with("0") && ws.len() > 1 {
+                let wv: view str = ws[1..ws.len()]
+                ws = wv.trim()
+            }
+            let width: u64 = if !ws.is_empty() && is_fmt_digits(ws) {
+                std.num.parse_u64(ws) catch { _ => 0 }
+            } else {
+                0
+            }
+            let pfx_code = if alt {
+                if last_h == 'X' { "_hb.push_str(\"0X\"); " } else { "_hb.push_str(\"0x\"); " }
+            } else {
+                ""
+            }
+            let inner_w = if alt { if width >= 2 { width - 2 } else { 0 } } else { width }
+            return "{ let _hb = std.text.Builder.new(); _hb.push_byte('['); let _hi: u64 = 0; for _he in ${arg_str} { if _hi > 0 { _hb.push_str(\", \") }; ${pfx_code}_hb.push_hex((_he).to_u64(), ${inner_w}, ${case_tok}); _hi += 1 }; _hb.push_byte(']'); _hb.finish() }"
+        }
+        return format_with_rust_spec(arg_str, arg_ty, inner_s)
+    }
+    if lead_space {
+        let zero_pad = false
+        let ws = s.clone()
+        if ws.starts_with("0") && ws.len() > 1 {
+            zero_pad = true
+            let wv: view str = ws[1..ws.len()]
+            ws = wv.trim()
+        }
+        if ws.is_empty() {
+            return "{ let _fs = \"$${${arg_str}}\"; if _fs.starts_with(\"-\") { _fs } else { \" $${_fs}\" } }"
+        }
+        if is_fmt_digits(ws) {
+            let width = std.num.parse_u64(ws) catch { _ => 0 }
+            if zero_pad {
+                return "{ let _fs = \"$${${arg_str}}\"; let _fb = std.text.Builder.new(); if _fs.starts_with(\"-\") { _fb.push_byte('-'); let _rest: view str = _fs[1.._fs.len()]; while _fb.len() + _rest.len() < ${width} { _fb.push_byte('0') }; _fb.push_str(_rest) } else { _fb.push_byte(' '); while _fb.len() + _fs.len() < ${width} { _fb.push_byte('0') }; _fb.push_str(_fs) }; _fb.finish() }"
+            }
+            return "{ let _fs = \"$${${arg_str}}\"; let _fb = std.text.Builder.new(); if _fs.starts_with(\"-\") { while _fb.len() + _fs.len() < ${width} { _fb.push_byte(' ') }; _fb.push_str(_fs) } else { let _ps = \" $${_fs}\"; while _fb.len() + _ps.len() < ${width} { _fb.push_byte(' ') }; _fb.push_str(_ps) }; _fb.finish() }"
+        }
     }
     let last = s.byte(s.len() - 1)
     if last == 'x' || last == 'X' || last == 'b' || last == 'o' {
