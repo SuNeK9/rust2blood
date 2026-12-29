@@ -133,6 +133,7 @@ pub struct EmitCtx {
     pub inferred_local_types: Map<str, str>
     pub borrowed_noncopy_params: Set<str>
     pub in_test_fn: bool
+    pub root_fn_ret_types: Map<str, str>
     pub opts: TranspileOptions
 }
 
@@ -490,6 +491,7 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         inferred_local_types: Map.new<str, str>()
         borrowed_noncopy_params: Set.new<str>()
         in_test_fn: false
+        root_fn_ret_types: Map.new<str, str>()
         opts: TranspileOptions {
             namespace_name: opts.namespace_name.clone()
             emit_tests: opts.emit_tests
@@ -559,6 +561,7 @@ pub fn EmitCtx.reset_for_file(mut ctx: EmitCtx) {
     ctx.inferred_local_types.clear()
     ctx.borrowed_noncopy_params.clear()
     ctx.in_test_fn = false
+    ctx.root_fn_ret_types.clear()
     if ctx.dirty_local_mods {
         let s = Set.new<str>()
         for lm in ctx.base_local_mod_set.items() { let _ = s.insert(lm.clone()) }
@@ -2112,8 +2115,20 @@ pub fn emit_const_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, c_id: u32) 
     ctx.out.push_str("const ")
     ctx.out.push_str(cname)
     if cd.ty != NO_ID {
-        ctx.out.push_str(": ")
+        let tbuf = std.bytes.Bytes.with_capacity(32)
+        let saved_t = std.mem.replace(mut ctx.out, tbuf)
         ctx.emit_type(ast, sema, cd.ty)
+        let rt = std.mem.replace(mut ctx.out, saved_t).to_str() catch { std.Malformed => "" }
+        let rtrim = rt.trim()
+        ctx.out.push_str(": ")
+        if rtrim.starts_with("[") && rtrim.ends_with("]") && !rtrim.contains(";") && rtrim.contains("str") {
+            let inner_v: view str = rtrim[1..(rtrim.len() - 1)]
+            ctx.out.push_str("Vec<")
+            ctx.out.push_str(inner_v)
+            ctx.out.push_byte('>')
+        } else {
+            ctx.out.push_str(rt)
+        }
     }
     ctx.out.push_str(" = ")
     if cd.value != NO_ID {
@@ -5915,6 +5930,13 @@ pub fn join_mod_path(parts: Vec<str>, sep: str) -> str {
 
 pub fn transpile_parsed_with_ctx(mut ctx: EmitCtx, ast: Ast, sema: SemaResult) -> TranspileOutput {
     // Pre-register root-level const and fn names so inline mods colliding with root get mangled cleanly.
+    if ctx.root_fn_ret_types.is_empty() {
+        for (fk, fsig) in sema.fn_sigs.entries() {
+            if !fsig.ret_type.is_empty() {
+                ctx.root_fn_ret_types.insert(fk.clone(), fsig.ret_type.clone())
+            }
+        }
+    }
     for item_id in ast.root_items {
         if item_id.to_u64() < ast.items.len() {
             match ast.items[item_id.to_u64()].kind {

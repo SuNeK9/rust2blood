@@ -2785,6 +2785,47 @@ priv fn emit_arg_list(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, args: IdRang
         if needs_mut {
             ctx.out.push_str("mut ")
         }
+        if !needs_mut && aid != NO_ID && aid.to_u64() < ast.exprs.len() {
+            let eff_aid = aid
+            while eff_aid != NO_ID && eff_aid.to_u64() < ast.exprs.len() {
+                match ast.exprs[eff_aid.to_u64()].kind {
+                    .Unary { op, operand } if op is .Ref || op is .RefMut => { eff_aid = operand }
+                    .Paren { inner } => { eff_aid = inner }
+                    _ => break
+                }
+            }
+            if eff_aid != NO_ID && eff_aid.to_u64() < ast.exprs.len() && ast.exprs[eff_aid.to_u64()].kind is .Array { elems } && elems.len > 0 && elems.start.to_u64() < ast.id_pool.len() {
+                let e0 = ast.id_pool[elems.start.to_u64()]
+                if is_untyped_int_expr(ast, e0) {
+                    let param_concrete = false
+                    if !fn_name.is_empty() {
+                        if sema.fn_sigs.get_view(fn_name) is .Some(sig) && i.to_u64() < sig.param_types.len() {
+                            let pt = sig.param_types[i.to_u64()]
+                            if pt.contains("u8") || pt.contains("u16") || pt.contains("u32") || pt.contains("u64")
+                                || pt.contains("i8") || pt.contains("i16") || pt.contains("i32") || pt.contains("i64")
+                            {
+                                param_concrete = true
+                            }
+                        }
+                    }
+                    if !param_concrete {
+                        ctx.out.push_byte('[')
+                        for ei in 0..elems.len {
+                            if ei > 0 { ctx.out.push_str(", ") }
+                            let eidx = (elems.start + ei).to_u64()
+                            if eidx < ast.id_pool.len() {
+                                emit_expr(mut ctx, ast, sema, ast.id_pool[eidx])
+                                if ei == 0 {
+                                    ctx.out.push_str("i32")
+                                }
+                            }
+                        }
+                        ctx.out.push_byte(']')
+                        continue
+                    }
+                }
+            }
+        }
         emit_expr(mut ctx, ast, sema, aid)
     }
 }
@@ -3388,6 +3429,18 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
         }
         "unwrap" | "expect" => {
             let rty = infer_expr_type(ast, sema, ctx.locals, receiver)
+            if rty.is_empty() && receiver != NO_ID && receiver.to_u64() < ast.exprs.len() {
+                if ast.exprs[receiver.to_u64()].kind is .Call { callee: uc, args: _ } {
+                    if uc != NO_ID && uc.to_u64() < ast.exprs.len() {
+                        if ast.exprs[uc.to_u64()].kind is .Path { path: up, turbofish: _ } {
+                            let ubase = strip_raw_ident(last_path_segment(span_str(ast.src, up)))
+                            if ctx.root_fn_ret_types.get_view(ubase) is .Some(urt) {
+                                rty = urt.to_owned()
+                            }
+                        }
+                    }
+                }
+            }
             if rty.starts_with("Result<") {
                 if ctx.in_test_fn {
                     emit_expr(mut ctx, ast, sema, receiver)
@@ -4476,6 +4529,19 @@ priv fn emit_for(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat: u32, iter: u
             } else {
                 emit_expr(mut ctx, ast, sema, iter)
             }
+        } else if ie.kind is .Array { elems } && elems.len > 0 && elems.start.to_u64() < ast.id_pool.len() && is_untyped_int_expr(ast, ast.id_pool[elems.start.to_u64()]) {
+            ctx.out.push_byte('[')
+            for ei in 0..elems.len {
+                if ei > 0 { ctx.out.push_str(", ") }
+                let eidx = (elems.start + ei).to_u64()
+                if eidx < ast.id_pool.len() {
+                    emit_expr(mut ctx, ast, sema, ast.id_pool[eidx])
+                    if ei == 0 {
+                        ctx.out.push_str("u64")
+                    }
+                }
+            }
+            ctx.out.push_byte(']')
         } else {
             emit_expr(mut ctx, ast, sema, iter)
         }

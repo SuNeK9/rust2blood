@@ -4315,3 +4315,35 @@ test "emit and e2e blood check wave 6a endian bytes try_into bitnot bool from ra
         check_emitted_pkg("wave6a_endian_bitnot_copy_io_bounds", src)?
     }
 }
+
+test "emit and e2e blood check wave 7a generic array ref literal const vec str and for array u64" {
+    let src = """
+    pub const CASES: &[(&str, usize)] = &[("", 0), ("hi", 2)];
+
+    pub fn first_eq<T: Eq>(x: T, xs: &[T]) -> bool {
+        xs.len() > 0 && xs[0] == x
+    }
+
+    pub fn sum_offsets() -> usize {
+        let mut s: usize = 0;
+        for i in [0, 8] {
+            s += i;
+        }
+        s
+    }
+
+    #[test]
+    fn test_generic_arr() {
+        assert!(first_eq(1, &[1, 2, 3]));
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("Vec<(str, u64)>")
+    assert out.code.contains("[0u64, 8]")
+    assert out.code.contains("[1i32, 2, 3]")
+    provide { std.sys.Host } {
+        check_emitted_pkg("wave7a_generic_arr_const_vec_for", src)?
+    }
+}
